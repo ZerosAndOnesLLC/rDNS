@@ -7,7 +7,7 @@ up, what CI expects, and the conventions the codebase follows.
 ## Getting help and talking to us
 
 Questions about using rDNS, ideas you want to discuss before writing code, or
-help with a PR: join the [Zeros and Ones Discord](https://discord.gg/rkgcbQW93).
+help with a PR: join the [Zeros and Ones Discord](https://discord.gg/VXCQvUSk4Q).
 For bigger changes, it's worth checking there or opening an issue first so we
 can agree on the approach.
 

@@ -9,7 +9,7 @@ baseurl: "/rDNS"
 repository: ZerosAndOnesLLC/rDNS
 
 # Community Discord invite. Must be a never-expiring invite.
-discord: "https://discord.gg/rkgcbQW93"
+discord: "https://discord.gg/VXCQvUSk4Q"
 
 permalink: pretty
 
@@ -25,7 +25,7 @@ twitter:
 social:
   links:
     - https://github.com/ZerosAndOnesLLC/rDNS
-    - https://discord.gg/rkgcbQW93
+    - https://discord.gg/VXCQvUSk4Q
 
 plugins:
   - jekyll-sitemap
