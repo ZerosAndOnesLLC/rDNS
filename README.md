@@ -164,7 +164,7 @@ Client → UDP/TCP/TLS Listener → Query Router
 
 - **Tokio async** multi-threaded runtime
 - **DashMap** sharded concurrent cache
-- **rustls** for TLS (no OpenSSL dependency)
+- **rustls** with the **aws-lc-rs** provider for TLS (no OpenSSL, no `ring`); DoT clients that support it negotiate the post-quantum hybrid key exchange X25519MLKEM768
 - Zone data held in memory, loaded from files or PostgreSQL
 - PostgreSQL LISTEN/NOTIFY for real-time zone reload
 

@@ -34,6 +34,12 @@ struct Args {
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
+    // Make aws-lc-rs the process-wide rustls provider before any TLS use.
+    // If another dependency ever compiles in a second provider, rustls can no
+    // longer pick one automatically and `ServerConfig::builder()` panics.
+    // Err means one is already installed, which is fine.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
     let cfg = config::Config::load(&args.config)?;
 
     if args.check_config {
