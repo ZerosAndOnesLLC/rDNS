@@ -32,6 +32,8 @@ tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
 thiserror = "2"
 anyhow = "1"
 dashmap = "6"
+# aws-lc-rs is the only rustls provider compiled in (sqlx uses it too), and
+# `prefer-post-quantum` (a rustls default) offers X25519MLKEM768 first.
 rustls = "0.23"
 tokio-rustls = "0.26"
 rustls-pki-types = { version = "1.16", features = ["std"] }
@@ -55,5 +57,5 @@ postgres = ["dep:sqlx"]
 
 [dependencies.sqlx]
 version = "0.9"
-features = ["runtime-tokio", "tls-rustls-ring", "postgres"]
+features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres"]
 optional = true

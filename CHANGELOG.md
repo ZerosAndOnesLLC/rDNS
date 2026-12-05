@@ -4,6 +4,20 @@ All notable changes to rDNS are documented in this file. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- Building with `--features postgres` no longer makes the DNS-over-TLS listener
+  panic at startup. sqlx pulled in rustls' `ring` provider next to the default
+  `aws-lc-rs` one, and with two providers compiled rustls cannot choose one.
+  sqlx now uses `tls-rustls-aws-lc-rs`, the server installs aws-lc-rs as the
+  process-wide provider at startup, and the DoT acceptor pins it explicitly
+  ([#104](https://github.com/ZerosAndOnesLLC/rDNS/issues/104)).
+
+### Security
+- TLS now uses only the aws-lc-rs provider, so DoT clients that support it
+  negotiate the post-quantum hybrid key exchange X25519MLKEM768.
+
 ## [1.19.0] - 2026-11-24
 
 ### Added

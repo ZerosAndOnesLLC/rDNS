@@ -44,9 +44,16 @@ pub fn build_tls_acceptor(cert_path: &Path, key_path: &Path) -> anyhow::Result<T
     let key = PrivateKeyDer::from_pem_file(key_path)
         .map_err(|e| anyhow::anyhow!("Failed to read key {}: {}", key_path.display(), e))?;
 
-    let config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)?;
+    // Pin the aws-lc-rs provider explicitly rather than relying on the
+    // process default, so the acceptor never depends on which rustls
+    // providers happen to be compiled in. aws-lc-rs is also the provider
+    // that offers the X25519MLKEM768 post-quantum hybrid key exchange.
+    let config = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)?;
 
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
