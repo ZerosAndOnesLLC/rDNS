@@ -9,6 +9,7 @@ use crate::protocol::name::DnsName;
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Upper bound on cached names.
@@ -44,6 +45,8 @@ struct Entry {
 pub struct KeyCache {
     entries: RwLock<HashMap<DnsName, Entry>>,
     refetched: RwLock<HashMap<DnsName, Instant>>,
+    hits: AtomicU64,
+    misses: AtomicU64,
 }
 
 impl KeyCache {
@@ -52,9 +55,39 @@ impl KeyCache {
     }
 
     pub fn get(&self, name: &DnsName) -> Option<ZoneTrust> {
-        let entries = self.entries.read();
-        let e = entries.get(name)?;
-        (e.expires > Instant::now()).then(|| e.trust.clone())
+        let found = {
+            let entries = self.entries.read();
+            entries
+                .get(name)
+                .filter(|e| e.expires > Instant::now())
+                .map(|e| e.trust.clone())
+        };
+        let counter = if found.is_some() {
+            &self.hits
+        } else {
+            &self.misses
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        found
+    }
+
+    /// Drop everything learnt (`rdns-control flush-dnssec`). Returns how
+    /// many entries there were.
+    pub fn clear(&self) -> usize {
+        self.refetched.write().clear();
+        let mut entries = self.entries.write();
+        let n = entries.len();
+        entries.clear();
+        n
+    }
+
+    /// Entries, hits and misses, for metrics.
+    pub fn stats(&self) -> crate::resolver::metrics::KeyCacheStats {
+        crate::resolver::metrics::KeyCacheStats {
+            entries: self.entries.read().len() as u64,
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+        }
     }
 
     pub fn insert(&self, name: DnsName, trust: ZoneTrust, ttl: u32) {

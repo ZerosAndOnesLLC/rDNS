@@ -22,6 +22,10 @@ enum Command {
     FlushCache,
     /// Flush cache entries for a specific domain
     FlushName { name: String },
+    /// Show DNSSEC validation state and counters
+    DnssecStatus,
+    /// Flush the DNSSEC key cache and cached bogus (SERVFAIL) answers
+    FlushDnssec,
     /// Ping the server
     Ping,
     /// Show server version
@@ -35,6 +39,8 @@ fn main() {
         Command::Stats => "stats".to_string(),
         Command::FlushCache => "flush-cache".to_string(),
         Command::FlushName { name } => format!("flush-name {}", name),
+        Command::DnssecStatus => "dnssec-status".to_string(),
+        Command::FlushDnssec => "flush-dnssec".to_string(),
         Command::Ping => "ping".to_string(),
         Command::Version => "version".to_string(),
     };

@@ -18,6 +18,64 @@ pub const VALIDATION_IMPLEMENTED: bool = false;
 /// Default tolerance on RRSIG inception / expiration.
 pub const DEFAULT_CLOCK_SKEW_SECS: u64 = 300;
 
+/// Names that are negative trust anchors by default
+/// (`dnssec_builtin_insecure_domains`, plan M3): special-use and private
+/// names the public DNS proves nonexistent (or never delegates), which
+/// local servers commonly answer. Validating them would turn every such
+/// private answer into SERVFAIL. See [`builtin_insecure_domains`] for the
+/// full list, which adds the private reverse ranges.
+const BUILTIN_INSECURE_NAMES: &[&str] = &[
+    // RFC 6761 / 6762 special-use names.
+    "local",
+    "localhost",
+    "invalid",
+    "test",
+    // RFC 8375 home networks; ICANN's private-use TLD (2024).
+    "home.arpa",
+    "internal",
+    // Never delegated in practice (ICANN name-collision deferral for
+    // home / corp / mail; `lan` is the common router default).
+    "lan",
+    "home",
+    "corp",
+    "mail",
+    // Reverse zones of private and special address space: RFC 1918
+    // 10/8 and 192.168/16, RFC 3927 link-local, RFC 4193 ULA (fc00::/7),
+    // RFC 4291 link-local (fe80::/10). 172.16/12 and RFC 6598 100.64/10
+    // are generated below.
+    "10.in-addr.arpa",
+    "168.192.in-addr.arpa",
+    "254.169.in-addr.arpa",
+    "c.f.ip6.arpa",
+    "d.f.ip6.arpa",
+    "8.e.f.ip6.arpa",
+    "9.e.f.ip6.arpa",
+    "a.e.f.ip6.arpa",
+    "b.e.f.ip6.arpa",
+];
+
+/// The built-in negative trust anchors.
+pub fn builtin_insecure_domains() -> Vec<String> {
+    let mut names: Vec<String> = BUILTIN_INSECURE_NAMES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    names.extend((16..=31).map(|o| format!("{o}.172.in-addr.arpa")));
+    names.extend((64..=127).map(|o| format!("{o}.100.in-addr.arpa")));
+    names
+}
+
+/// No correct clock reads earlier than this (2026-12-01T00:00:00Z, before
+/// this code was written). A clock behind it — typically a board without
+/// an RTC before NTP sync — would make every signature look not yet valid.
+const EARLIEST_PLAUSIBLE_TIME: u64 = 1_796_083_200;
+
+/// Whether a system clock reading of `now` (Unix seconds) is certainly
+/// wrong.
+pub fn clock_is_implausible(now: u64) -> bool {
+    now < EARLIEST_PLAUSIBLE_TIME
+}
+
 /// Validator configuration.
 #[derive(Debug, Clone)]
 pub struct ValidatorSettings {
@@ -58,14 +116,32 @@ impl ValidatorSettings {
             Some(path) => TrustAnchors::from_file(path)?,
             None => TrustAnchors::builtin(),
         };
-        let insecure_domains = cfg
+        // Configured NTAs, forward zones that opted out of validation,
+        // and (unless switched off) the built-in private names.
+        let builtin = if cfg.dnssec_builtin_insecure_domains {
+            builtin_insecure_domains()
+        } else {
+            Vec::new()
+        };
+        let opted_out = cfg
+            .forward_zones
+            .iter()
+            .filter(|z| !z.dnssec)
+            .map(|z| z.name.as_str());
+        let mut insecure_domains: Vec<DnsName> = Vec::new();
+        for d in cfg
             .insecure_domains
             .iter()
-            .map(|d| {
-                DnsName::from_str(d)
-                    .map_err(|e| anyhow::anyhow!("insecure_domains: bad name {d:?}: {e}"))
-            })
-            .collect::<anyhow::Result<_>>()?;
+            .map(String::as_str)
+            .chain(opted_out)
+            .chain(builtin.iter().map(String::as_str))
+        {
+            let name = DnsName::from_str(d)
+                .map_err(|e| anyhow::anyhow!("insecure_domains: bad name {d:?}: {e}"))?;
+            if !insecure_domains.contains(&name) {
+                insecure_domains.push(name);
+            }
+        }
         Ok(Self {
             enabled: cfg.dnssec,
             allow_sha1: cfg.dnssec_allow_sha1,
@@ -154,6 +230,26 @@ impl DnssecValidator {
         &self.inner.keys
     }
 
+    /// Log loudly at startup when the system clock can't be right: every
+    /// signed answer would be Bogus (SERVFAIL), including the NTP server's
+    /// name (plan M3).
+    pub fn warn_if_clock_wrong(&self) {
+        let now = self.clock().now;
+        if clock_is_implausible(now) {
+            tracing::error!(
+                unix_time = now,
+                "System clock is set before 2026-12-01: DNSSEC signatures will not validate \
+                 and signed names will answer SERVFAIL until the clock is fixed. Give NTP a \
+                 static server address or add its domain to insecure_domains."
+            );
+        }
+    }
+
+    /// The negative trust anchors in force.
+    pub fn insecure_domains(&self) -> &[DnsName] {
+        &self.inner.settings.insecure_domains
+    }
+
     /// Whether `name` is under a negative trust anchor.
     pub fn nta_covers(&self, name: &DnsName) -> bool {
         self.inner
@@ -167,6 +263,15 @@ impl DnssecValidator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn implausible_clock() {
+        assert!(clock_is_implausible(0));
+        assert!(clock_is_implausible(1_700_000_000));
+        assert!(!clock_is_implausible(EARLIEST_PLAUSIBLE_TIME));
+        let now = Clock::system(0).now;
+        assert!(!clock_is_implausible(now), "this machine's clock: {now}");
+    }
+
     #[test]
     fn negative_trust_anchors_cover_subdomains() {
         let v = DnssecValidator::with_settings(ValidatorSettings {
@@ -190,8 +295,46 @@ mod tests {
         let s = ValidatorSettings::from_config(&cfg.resolver).unwrap();
         assert!(s.enabled && s.allow_sha1);
         assert_eq!(s.clock_skew_secs, 60);
-        assert_eq!(s.insecure_domains.len(), 2);
+        // "lan" is also built in: listed once.
+        assert_eq!(
+            s.insecure_domains.len(),
+            1 + builtin_insecure_domains().len()
+        );
         assert_eq!(s.anchors.closest(&DnsName::root()).unwrap().1.len(), 2);
+        let v = DnssecValidator::with_settings(s);
+        let name = |x: &str| DnsName::from_str(x).unwrap();
+        for private in [
+            "printer.lan",
+            "nas.home.arpa",
+            "5.0.168.192.in-addr.arpa",
+            "1.0.20.172.in-addr.arpa",
+            "9.9.100.100.in-addr.arpa",
+            "x.corp.example",
+        ] {
+            assert!(v.nta_covers(&name(private)), "{private}");
+        }
+        for public in [
+            "example.com",
+            "1.0.32.172.in-addr.arpa",
+            "1.1.128.100.in-addr.arpa",
+            "corp.example.com",
+        ] {
+            assert!(!v.nta_covers(&name(public)), "{public}");
+        }
+
+        // Builtins off; a forward zone opting out of validation.
+        let cfg = crate::config::Config::parse_allowing_unreleased_dnssec(
+            "[server]\nmode = \"resolver\"\n[resolver]\ndnssec = true\n\
+             dnssec_builtin_insecure_domains = false\n\
+             [[resolver.forward_zones]]\nname = \"corp.example.com\"\nforwarders = [\"10.0.0.1\"]\ndnssec = false\n\
+             [[resolver.forward_zones]]\nname = \"signed.example.com\"\nforwarders = [\"10.0.0.2\"]\n",
+        )
+        .unwrap();
+        let v =
+            DnssecValidator::with_settings(ValidatorSettings::from_config(&cfg.resolver).unwrap());
+        assert!(v.nta_covers(&name("db.corp.example.com")));
+        assert!(!v.nta_covers(&name("www.signed.example.com")));
+        assert!(!v.nta_covers(&name("printer.lan")));
 
         let cfg = crate::config::Config::parse_allowing_unreleased_dnssec(
             "[server]\nmode = \"resolver\"\n[resolver]\ntrust_anchor_file = \"/nonexistent/anchors\"\n",

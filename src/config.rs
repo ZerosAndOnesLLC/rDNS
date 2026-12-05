@@ -153,11 +153,27 @@ pub struct ResolverConfig {
     pub trust_anchor_file: Option<PathBuf>,
 
     /// Negative trust anchors (RFC 7646): domains (and everything below
-    /// them) that are never DNSSEC-validated.
+    /// them) that are never DNSSEC-validated. Use for private names that
+    /// sit under a signed public parent (e.g. `corp.example.com` served
+    /// only inside the network): the public parent proves they don't
+    /// exist, so validated answers for them would be Bogus (SERVFAIL).
     #[serde(default)]
     pub insecure_domains: Vec<String>,
 
+    /// Also treat the built-in special-use and private names as negative
+    /// trust anchors (`dnssec::validator::BUILTIN_INSECURE_DOMAINS`:
+    /// `local`, `home.arpa`, `internal`, `lan`, RFC 1918 / ULA reverse
+    /// zones, …). The public DNS proves these don't exist, so a private
+    /// server answering them would otherwise be Bogus.
+    #[serde(default = "default_true")]
+    pub dnssec_builtin_insecure_domains: bool,
+
     /// Tolerance, in seconds, on RRSIG inception / expiration times.
+    /// Validation depends on the system clock: a clock that is far off
+    /// (e.g. a board without an RTC before NTP sync) makes every signed
+    /// answer Bogus — including the NTP server's name, so the clock can't
+    /// fix itself through this resolver. Give such hosts a static NTP
+    /// address or an insecure_domains entry for the NTP pool's domain.
     #[serde(default = "default_dnssec_clock_skew_secs")]
     pub dnssec_clock_skew_secs: u64,
 
@@ -206,6 +222,13 @@ pub struct ForwardZoneConfig {
     pub name: String,
     /// Upstream DNS servers for this domain (IP or IP:port).
     pub forwarders: Vec<String>,
+    /// DNSSEC-validate answers for this zone (when `resolver.dnssec` is
+    /// on). Default true. Set false for a private zone whose servers
+    /// aren't part of the public chain of trust: the zone then becomes a
+    /// negative trust anchor and is queried without DO, so servers that
+    /// don't speak EDNS / DNSSEC still work.
+    #[serde(default = "default_true")]
+    pub dnssec: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -388,6 +411,7 @@ impl Default for ResolverConfig {
             dnssec: false,
             trust_anchor_file: None,
             insecure_domains: Vec::new(),
+            dnssec_builtin_insecure_domains: true,
             dnssec_clock_skew_secs: default_dnssec_clock_skew_secs(),
             dnssec_allow_sha1: false,
             qname_minimization: true,

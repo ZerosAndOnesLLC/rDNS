@@ -100,6 +100,22 @@ impl TrustAnchors {
         Ok(Self { anchors })
     }
 
+    /// One line per anchor: owner, key tag, algorithm, digest type.
+    pub fn describe(&self) -> Vec<String> {
+        self.anchors
+            .iter()
+            .map(|a| {
+                format!(
+                    "{} DS {} {} {}",
+                    a.owner,
+                    a.ds.key_tag,
+                    u8::from(a.ds.algorithm),
+                    u8::from(a.ds.digest_type)
+                )
+            })
+            .collect()
+    }
+
     /// The anchor DS records of the closest anchored zone at or above
     /// `name`, with that zone's name.
     pub fn closest(&self, name: &DnsName) -> Option<(DnsName, Vec<Ds>)> {

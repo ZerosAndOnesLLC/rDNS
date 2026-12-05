@@ -56,6 +56,9 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     let dnssec_validator = DnssecValidator::with_settings(
         crate::dnssec::validator::ValidatorSettings::from_config(&cfg.resolver)?,
     );
+    if dnssec_validator.is_enabled() {
+        dnssec_validator.warn_if_clock_wrong();
+    }
 
     // Resolver uses the cache's stale-answer TTL regardless of whether
     // serve-stale is on — if the cache has no stale entries, the resolver
@@ -229,9 +232,12 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     // Start control socket (with RPZ + block events for stats-json / watch /
     // tail-blocks / top-blocked / reload-rpz commands).
     {
-        let control = crate::control::ControlServer::new(cache.clone())
+        let mut control = crate::control::ControlServer::new(cache.clone())
             .with_rpz(rpz_engine_arc.clone())
             .with_events(block_events.clone());
+        if let Some(r) = &resolver {
+            control = control.with_resolver(r.clone());
+        }
         let socket_path = cfg.control.socket.clone();
         handles.push(tokio::spawn(async move {
             if let Err(e) = control.serve(&socket_path).await {
@@ -262,8 +268,9 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     if cfg.metrics.enabled {
         let addr = cfg.metrics.address;
         let cache = cache.clone();
+        let resolver = resolver.clone();
         handles.push(tokio::spawn(async move {
-            if let Err(e) = crate::metrics::serve(addr, cache).await {
+            if let Err(e) = crate::metrics::serve(addr, cache, resolver).await {
                 tracing::error!(%addr, error = %e, "Metrics endpoint failed");
             }
         }));

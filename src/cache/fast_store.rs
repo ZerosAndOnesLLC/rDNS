@@ -221,6 +221,21 @@ impl FastCacheStore {
             .fetch_add(total as u64, Ordering::Relaxed);
     }
 
+    /// Drop every DNSSEC-Bogus (SERVFAIL) entry; returns how many.
+    pub fn flush_bogus(&self) -> usize {
+        let mut total = 0usize;
+        for shard in &self.inner.shards {
+            let mut s = shard.write();
+            let before = s.len();
+            s.retain(|_, e| !e.is_bogus());
+            total += before - s.len();
+        }
+        self.inner
+            .evictions
+            .fetch_add(total as u64, Ordering::Relaxed);
+        total
+    }
+
     pub fn flush_name(&self, name: &crate::protocol::name::DnsName) {
         for shard in &self.inner.shards {
             let mut s = shard.write();

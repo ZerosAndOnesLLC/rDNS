@@ -10,7 +10,7 @@ use crate::protocol::name::DnsName;
 use crate::protocol::record::{RecordClass, RecordType};
 use parking_lot::Mutex;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Upstream queries one client query may cause, across all nested lookups
@@ -80,9 +80,33 @@ pub struct WaitCell {
     pub waiting_on: Mutex<Option<LookupKey>>,
 }
 
+/// A per-client-query budget (plan C3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Budget {
+    UpstreamQueries,
+    Verifications,
+    Nsec3Hashes,
+    Deadline,
+}
+
+impl Budget {
+    const ALL: [Budget; 4] = [
+        Budget::UpstreamQueries,
+        Budget::Verifications,
+        Budget::Nsec3Hashes,
+        Budget::Deadline,
+    ];
+
+    fn bit(self) -> u8 {
+        1 << (self as u8)
+    }
+}
+
 pub struct QueryCtx {
     pub client: ClientFlags,
     deadline: Instant,
+    /// Budgets that ran out (bit per [`Budget`]), for metrics.
+    exhausted: AtomicU8,
     upstream_left: AtomicU32,
     verifications_left: AtomicU32,
     nsec3_hashes_left: AtomicU32,
@@ -101,6 +125,7 @@ impl QueryCtx {
         Self {
             client,
             deadline: Instant::now() + deadline,
+            exhausted: AtomicU8::new(0),
             upstream_left: AtomicU32::new(max_upstream),
             verifications_left: AtomicU32::new(MAX_VERIFICATIONS),
             nsec3_hashes_left: AtomicU32::new(MAX_NSEC3_HASHES),
@@ -116,16 +141,40 @@ impl QueryCtx {
     pub fn remaining(&self) -> anyhow::Result<Duration> {
         let left = self.deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
+            self.mark(Budget::Deadline);
             anyhow::bail!("query deadline exceeded");
         }
         Ok(left)
+    }
+
+    fn mark(&self, budget: Budget) {
+        self.exhausted.fetch_or(budget.bit(), Ordering::Relaxed);
+    }
+
+    /// The budgets this query ran out of.
+    pub fn exhausted(&self) -> Vec<Budget> {
+        let bits = self.exhausted.load(Ordering::Relaxed);
+        Budget::ALL
+            .into_iter()
+            .filter(|b| bits & b.bit() != 0)
+            .collect()
+    }
+
+    /// Draw one unit from `counter`, recording `budget` as exhausted when
+    /// it is spent.
+    fn take(&self, counter: &AtomicU32, budget: Budget) -> bool {
+        let ok = take_one(counter);
+        if !ok {
+            self.mark(budget);
+        }
+        ok
     }
 
     /// Account for one upstream query and return the timeout to use for
     /// it: `per_query`, shortened to what is left of the deadline.
     pub fn start_upstream_query(&self, per_query: Duration) -> anyhow::Result<Duration> {
         let left = self.remaining()?;
-        if !take_one(&self.upstream_left) {
+        if !self.take(&self.upstream_left, Budget::UpstreamQueries) {
             anyhow::bail!("upstream query budget exhausted");
         }
         Ok(per_query.min(left))
@@ -133,12 +182,12 @@ impl QueryCtx {
 
     /// Draw one signature verification from the budget; false once spent.
     pub fn take_verification(&self) -> bool {
-        take_one(&self.verifications_left)
+        self.take(&self.verifications_left, Budget::Verifications)
     }
 
     /// Draw one NSEC3 hash from the budget; false once spent.
     pub fn take_nsec3_hash(&self) -> bool {
-        take_one(&self.nsec3_hashes_left)
+        self.take(&self.nsec3_hashes_left, Budget::Nsec3Hashes)
     }
 
     /// Mark `key` as being resolved by this context. Fails if it already

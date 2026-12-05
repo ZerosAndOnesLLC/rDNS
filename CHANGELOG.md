@@ -40,6 +40,10 @@ All notable changes to rDNS are documented in this file. The format is based on
 - Upstream EDNS options are no longer relayed to clients.
 - Responses echo the client's DO bit in the OPT record (RFC 3225) and its
   CD bit in the header (RFC 4035 §3.2.2).
+- The Prometheus endpoint reports
+  `rdns_resolver_budget_exhausted_total{budget=...}`: client queries that
+  ran out of a per-query budget (upstream queries, the 15 s deadline, or —
+  when validating — signature verifications / NSEC3 hashes).
 
 ### Fixed
 - Truncated upstream answers (TC=1, or a UDP answer larger than the payload
@@ -54,6 +58,8 @@ All notable changes to rDNS are documented in this file. The format is based on
   name (lame / upward referrals) instead of bouncing until the depth limit.
 - Answers from authoritative servers are now checked against the question
   that was asked (name, type, class), not only the query ID.
+- Forward zones match whole labels: a `corp.example.com` forward zone no
+  longer captures `notcorp.example.com`.
 - Iterative resolution follows CNAME chains across several zones (up to 8
   hops) instead of one, and a chain that ends in a missing name now answers
   NXDOMAIN with the chain (RFC 6604) instead of NOERROR. Cached answers keep

@@ -11,6 +11,7 @@ use crate::resolver::context::{ClientFlags, Fetch, LookupKey, QueryCtx, WaitCell
 use crate::resolver::delegation::DelegationCache;
 use crate::resolver::forwarder::ForwarderPool;
 use crate::resolver::iterator::{IterParams, NsAddressLookup};
+use crate::resolver::metrics::ResolverMetrics;
 use crate::resolver::transport::QueryFlags;
 use std::collections::HashMap;
 use std::future::Future;
@@ -31,6 +32,19 @@ mod chain;
 
 /// Longest CNAME chain followed for one query (recursion and DNS64).
 const MAX_CNAME_HOPS: usize = 8;
+
+/// Minimum gap between "forward zone is Bogus" warnings for one zone.
+const FORWARD_ZONE_BOGUS_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Validation state, for `rdns-control dnssec-status`.
+#[derive(Debug, serde::Serialize)]
+pub struct DnssecStatus {
+    pub enabled: bool,
+    pub trust_anchors: Vec<String>,
+    pub insecure_domains: Vec<String>,
+    pub key_cache: crate::resolver::metrics::KeyCacheStats,
+    pub metrics: crate::resolver::metrics::MetricsSnapshot,
+}
 
 /// Outcome of DNS64 synthesis.
 enum Dns64 {
@@ -115,10 +129,10 @@ fn wait_would_cycle(
     true
 }
 
-/// A parsed forward zone: domain suffix → upstream servers.
+/// A parsed forward zone: zone name → upstream servers.
 struct ForwardZone {
-    /// Domain suffix to match (lowercase, with trailing dot).
-    suffix: String,
+    /// The zone: it and every name below it (label-wise) are forwarded.
+    name: DnsName,
     /// Upstream DNS servers for this zone.
     servers: Vec<SocketAddr>,
 }
@@ -143,7 +157,7 @@ struct ResolverInner {
     stale_answer_ttl: u32,
     /// Lazily initialized forwarder pool (one per first forwarder)
     forwarder_pool: OnceCell<ForwarderPool>,
-    /// Per-domain forwarding rules (longest suffix match wins).
+    /// Per-domain forwarding rules (most specific zone wins).
     forward_zones: Vec<ForwardZone>,
     /// DNS64 (RFC 6147) synthesis prefix; `None` disables synthesis.
     dns64_prefix: Option<std::net::Ipv6Addr>,
@@ -151,6 +165,10 @@ struct ResolverInner {
     delegations: DelegationCache,
     /// Fetches in progress, for coalescing identical lookups.
     inflight: InFlightMap,
+    /// Counters for Prometheus / rdns-control.
+    metrics: ResolverMetrics,
+    /// When each forward zone last logged a Bogus answer (rate limit).
+    bogus_zone_logged: parking_lot::Mutex<HashMap<DnsName, std::time::Instant>>,
     /// Test lab: glue IP → mock server (see `IterParams::lab_addrs`).
     #[cfg(test)]
     lab_addrs: Option<HashMap<IpAddr, SocketAddr>>,
@@ -180,6 +198,8 @@ impl Resolver {
                 dns64_prefix: None,
                 delegations: DelegationCache::new(),
                 inflight: InFlightMap::default(),
+                metrics: ResolverMetrics::default(),
+                bogus_zone_logged: parking_lot::Mutex::new(HashMap::new()),
                 #[cfg(test)]
                 lab_addrs: None,
             }),
@@ -213,11 +233,14 @@ impl Resolver {
                 if servers.is_empty() {
                     return None;
                 }
-                let mut suffix = z.name.to_lowercase();
-                if !suffix.ends_with('.') {
-                    suffix.push('.');
-                }
-                Some(ForwardZone { suffix, servers })
+                let name = match DnsName::from_str(&z.name) {
+                    Ok(name) => name,
+                    Err(e) => {
+                        tracing::error!(zone = %z.name, error = %e, "Invalid forward zone name; ignored");
+                        return None;
+                    }
+                };
+                Some(ForwardZone { name, servers })
             })
             .collect();
 
@@ -225,25 +248,18 @@ impl Resolver {
             tracing::info!(count = forward_zones.len(), "Forward zones configured");
         }
 
-        Self {
-            inner: Arc::new(ResolverInner {
-                cache,
-                forwarders,
-                root_hints: super::iterator::root_hints(),
-                max_depth,
-                query_timeout: Duration::from_secs(5),
-                dnssec_validator,
-                qname_minimization,
-                stale_answer_ttl,
-                forwarder_pool: OnceCell::new(),
-                forward_zones,
-                dns64_prefix: None,
-                delegations: DelegationCache::new(),
-                inflight: InFlightMap::default(),
-                #[cfg(test)]
-                lab_addrs: None,
-            }),
-        }
+        let mut r = Self::new(
+            cache,
+            forwarders,
+            max_depth,
+            dnssec_validator,
+            qname_minimization,
+            stale_answer_ttl,
+        );
+        Arc::get_mut(&mut r.inner)
+            .expect("fresh resolver")
+            .forward_zones = forward_zones;
+        r
     }
 
     /// Test lab: iterate from `roots` (mock servers), map glue IPs to mock
@@ -332,27 +348,28 @@ impl Resolver {
         self
     }
 
-    /// Find the best matching forward zone for a query name (longest suffix wins).
+    /// Upstream servers of the most specific forward zone holding `name`.
     fn match_forward_zone(&self, name: &DnsName) -> Option<&[SocketAddr]> {
-        let qname = name.to_dotted().to_lowercase();
-        let mut best: Option<(usize, &[SocketAddr])> = None;
-        for fz in &self.inner.forward_zones {
-            if qname.ends_with(&fz.suffix)
-                || qname.trim_end_matches('.') == fz.suffix.trim_end_matches('.')
-            {
-                let len = fz.suffix.len();
-                if best.is_none_or(|(bl, _)| len > bl) {
-                    best = Some((len, &fz.servers));
-                }
-            }
-        }
-        best.map(|(_, servers)| servers)
+        self.forward_zone(name).map(|fz| fz.servers.as_slice())
     }
 
-    /// Header/EDNS flags for queries to forwarders: DO and CD only when
-    /// this resolver validates.
-    fn forward_flags(&self) -> QueryFlags {
-        QueryFlags::forwarded(self.inner.dnssec_validator.is_enabled())
+    /// The most specific forward zone holding `name` (label-wise: a zone
+    /// `corp.example` matches `a.corp.example`, not `notcorp.example`).
+    fn forward_zone(&self, name: &DnsName) -> Option<&ForwardZone> {
+        self.inner
+            .forward_zones
+            .iter()
+            .filter(|fz| name.is_subdomain_of(&fz.name))
+            .max_by_key(|fz| fz.name.label_count())
+    }
+
+    /// Flags for forwarding a query about `name`: DO and CD only when the
+    /// answer will be validated — not under a negative trust anchor (incl.
+    /// forward zones with `dnssec = false`), whose servers may not speak
+    /// EDNS and would otherwise be rejected as DNSSEC-stripping.
+    fn forward_flags(&self, name: &DnsName) -> QueryFlags {
+        let v = &self.inner.dnssec_validator;
+        QueryFlags::forwarded(v.is_enabled() && !v.nta_covers(name))
     }
 
     /// Get or create the forwarder pool for the primary forwarder.
@@ -387,7 +404,66 @@ impl Resolver {
         client: ClientFlags,
     ) -> Message {
         let ctx = QueryCtx::new(client);
-        self.resolve_in(&ctx, name, rtype, rclass).await
+        let response = self.resolve_in(&ctx, name, rtype, rclass).await;
+        self.inner.metrics.record_budgets(&ctx.exhausted());
+        response
+    }
+
+    /// A Bogus answer from a forward zone: counted, and logged loudly —
+    /// at most once a minute per zone — because the usual cause is a
+    /// private zone under a signed public parent (plan M3), which needs
+    /// `dnssec = false` on the forward zone or an `insecure_domains` entry.
+    fn note_forward_zone_bogus(&self, name: &DnsName, rtype: RecordType, ede: u16) {
+        let Some(zone) = self.forward_zone(name) else {
+            return;
+        };
+        self.inner.metrics.record_forward_zone_bogus();
+        let now = std::time::Instant::now();
+        {
+            let mut logged = self.inner.bogus_zone_logged.lock();
+            if logged
+                .get(&zone.name)
+                .is_some_and(|at| now.duration_since(*at) < FORWARD_ZONE_BOGUS_LOG_INTERVAL)
+            {
+                return;
+            }
+            logged.insert(zone.name.clone(), now);
+        }
+        tracing::warn!(
+            zone = %zone.name,
+            name = %name,
+            rtype = %rtype,
+            ede,
+            "Forward zone answer is DNSSEC-bogus (SERVFAIL). If this is a private zone, \
+             set dnssec = false on the forward zone or add it to insecure_domains"
+        );
+    }
+
+    /// Prometheus text for the resolver's counters and the key cache.
+    pub fn metrics_text(&self) -> String {
+        let v = &self.inner.dnssec_validator;
+        self.inner.metrics.render(v.is_enabled(), v.keys().stats())
+    }
+
+    /// Validation state for `rdns-control dnssec-status`.
+    pub fn dnssec_status(&self) -> DnssecStatus {
+        let v = &self.inner.dnssec_validator;
+        DnssecStatus {
+            enabled: v.is_enabled(),
+            trust_anchors: v.anchors().describe(),
+            insecure_domains: v.insecure_domains().iter().map(|d| d.to_string()).collect(),
+            key_cache: v.keys().stats(),
+            metrics: self.inner.metrics.snapshot(),
+        }
+    }
+
+    /// Forget everything DNSSEC has learnt: the key cache and the Bogus
+    /// SERVFAIL entries in the answer cache (e.g. after fixing a broken
+    /// zone or a wrong clock). Returns (key cache entries, Bogus entries).
+    pub fn flush_dnssec(&self) -> (usize, usize) {
+        let keys = self.inner.dnssec_validator.keys().clear();
+        let bogus = self.inner.cache.flush_bogus();
+        (keys, bogus)
     }
 
     /// [`Resolver::resolve`] within an existing client-query context.
@@ -640,12 +716,19 @@ impl Resolver {
         }
 
         let mut message = message;
+        let started = std::time::Instant::now();
         let verdict =
             Box::pin(self.validate_answer(ctx, name, *rtype, *rclass, &mut message)).await;
+        if self.inner.dnssec_validator.is_enabled() {
+            self.inner
+                .metrics
+                .record_validation(verdict.status, verdict.ede, started.elapsed());
+        }
         let cache_key = CacheKey::new(name.clone(), *rtype, *rclass);
         if verdict.status == ValidationStatus::Bogus {
             let ede = verdict.ede.unwrap_or(edns::ede::DNSSEC_BOGUS);
             tracing::info!(name = %name, rtype = %rtype, ede, "DNSSEC Bogus answer; caching SERVFAIL");
+            self.note_forward_zone_bogus(name, *rtype, ede);
             self.inner
                 .cache
                 .insert(cache_key, CacheEntry::bogus(BOGUS_TTL, ede));
@@ -672,7 +755,7 @@ impl Resolver {
                 name,
                 rtype,
                 zone_servers,
-                self.forward_flags(),
+                self.forward_flags(name),
                 self.inner.query_timeout,
                 ctx,
             )
@@ -754,7 +837,10 @@ impl Resolver {
         // Try the pooled forwarder first (much faster under concurrency)
         if let Some(pool) = self.get_forwarder_pool().await {
             let timeout = ctx.start_upstream_query(self.inner.query_timeout)?;
-            match pool.query(name, rtype, self.forward_flags(), timeout).await {
+            match pool
+                .query(name, rtype, self.forward_flags(name), timeout)
+                .await
+            {
                 Ok(resp) => return Ok(resp),
                 Err(e) => {
                     tracing::debug!(error = %e, "Pooled forwarder failed, falling back");
@@ -767,7 +853,7 @@ impl Resolver {
             name,
             rtype,
             &self.inner.forwarders,
-            self.forward_flags(),
+            self.forward_flags(name),
             self.inner.query_timeout,
             ctx,
         )
@@ -1184,6 +1270,10 @@ mod chain_tests;
 #[cfg(test)]
 #[path = "answer_tests.rs"]
 mod answer_tests;
+
+#[cfg(test)]
+#[path = "ops_tests.rs"]
+mod ops_tests;
 
 #[cfg(test)]
 mod tests {
