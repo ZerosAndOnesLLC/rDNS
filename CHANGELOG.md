@@ -28,6 +28,18 @@ All notable changes to rDNS are documented in this file. The format is based on
   negotiate the post-quantum hybrid key exchange X25519MLKEM768.
 
 ### Fixed
+- Truncated upstream answers (TC=1, or a UDP answer larger than the payload
+  size rDNS advertises) are now retried over TCP — in iterative resolution,
+  the forwarder pool and single-shot forwarding. Previously they were used
+  as-is (or dropped), so large answers came back incomplete.
+- Iterative resolution now follows glueless referrals by resolving the
+  nameserver addresses itself (bounded nesting and lookup budget, with
+  dependency-cycle detection). Previously the bare referral was returned to
+  the client as if it were the answer.
+- Iterative resolution rejects referrals that don't move closer to the query
+  name (lame / upward referrals) instead of bouncing until the depth limit.
+- Answers from authoritative servers are now checked against the question
+  that was asked (name, type, class), not only the query ID.
 - Building with `--features postgres` no longer makes the DNS-over-TLS listener
   panic at startup. sqlx pulled in rustls' `ring` provider next to the default
   `aws-lc-rs` one, and with two providers compiled rustls cannot choose one.

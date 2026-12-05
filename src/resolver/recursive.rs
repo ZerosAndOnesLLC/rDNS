@@ -7,6 +7,8 @@ use crate::protocol::name::DnsName;
 use crate::protocol::rcode::Rcode;
 use crate::protocol::record::{RecordClass, RecordType};
 use crate::resolver::forwarder::ForwarderPool;
+use crate::resolver::iterator::IterParams;
+use crate::resolver::transport::QueryFlags;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -201,6 +203,12 @@ impl Resolver {
         best.map(|(_, servers)| servers)
     }
 
+    /// Header/EDNS flags for queries to forwarders: DO and CD only when
+    /// this resolver validates.
+    fn forward_flags(&self) -> QueryFlags {
+        QueryFlags::forwarded(self.inner.dnssec_validator.is_enabled())
+    }
+
     /// Get or create the forwarder pool for the primary forwarder.
     async fn get_forwarder_pool(&self) -> Option<&ForwarderPool> {
         let server = self.inner.forwarders.first()?;
@@ -233,7 +241,14 @@ impl Resolver {
         // Resolve: check per-domain forward zones first, then global forwarders, then recursive
         let result = if let Some(zone_servers) = self.match_forward_zone(name) {
             tracing::debug!(name = %name, servers = ?zone_servers, "Using forward zone");
-            super::forwarder::forward(name, rtype, zone_servers, self.inner.query_timeout).await
+            super::forwarder::forward(
+                name,
+                rtype,
+                zone_servers,
+                self.forward_flags(),
+                self.inner.query_timeout,
+            )
+            .await
         } else if self.inner.forwarders.is_empty() {
             self.resolve_recursive(name, rtype).await
         } else {
@@ -308,14 +323,13 @@ impl Resolver {
             tracing::trace!(name = %name, "QNAME minimization enabled");
         }
 
-        let response = super::iterator::iterate(
-            name,
-            rtype,
+        let params = IterParams::new(
             &self.inner.root_hints,
             self.inner.max_depth,
             self.inner.query_timeout,
-        )
-        .await?;
+            QueryFlags::iterative(self.inner.dnssec_validator.is_enabled()),
+        );
+        let response = super::iterator::iterate(name, rtype, &params).await?;
 
         // Handle CNAME chains
         if let Some(cname_target) = super::iterator::follow_cnames(&response, name, rtype) {
@@ -324,14 +338,7 @@ impl Resolver {
                 cname = %cname_target,
                 "Following CNAME"
             );
-            let cname_response = super::iterator::iterate(
-                &cname_target,
-                rtype,
-                &self.inner.root_hints,
-                self.inner.max_depth,
-                self.inner.query_timeout,
-            )
-            .await?;
+            let cname_response = super::iterator::iterate(&cname_target, rtype, &params).await?;
 
             let mut merged = response;
             for answer in cname_response.answers {
@@ -354,7 +361,10 @@ impl Resolver {
     ) -> anyhow::Result<Message> {
         // Try the pooled forwarder first (much faster under concurrency)
         if let Some(pool) = self.get_forwarder_pool().await {
-            match pool.query(name, rtype, self.inner.query_timeout).await {
+            match pool
+                .query(name, rtype, self.forward_flags(), self.inner.query_timeout)
+                .await
+            {
                 Ok(resp) => return Ok(resp),
                 Err(e) => {
                     tracing::debug!(error = %e, "Pooled forwarder failed, falling back");
@@ -367,6 +377,7 @@ impl Resolver {
             name,
             rtype,
             &self.inner.forwarders,
+            self.forward_flags(),
             self.inner.query_timeout,
         )
         .await

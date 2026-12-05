@@ -25,6 +25,11 @@ impl DnssecValidator {
         Self { enabled }
     }
 
+    /// Whether validation is switched on (drives DO/CD on upstream queries).
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     /// Validate a DNS response.
     /// Returns the validation status and whether the AD (Authenticated Data) bit should be set.
     pub fn validate(&self, response: &Message) -> ValidationStatus {

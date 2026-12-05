@@ -1,3 +1,4 @@
+use super::transport::{self, QueryFlags};
 use crate::protocol::message::Message;
 use crate::protocol::name::DnsName;
 use crate::protocol::record::RecordType;
@@ -18,10 +19,19 @@ pub struct ForwarderPool {
     inner: Arc<ForwarderPoolInner>,
 }
 
+/// What the receive loop hands a waiting query.
+enum PoolReply {
+    Complete(Message),
+    /// TC=1 or oversized datagram: retry over TCP.
+    Truncated,
+}
+
 /// In-flight query awaiting its response: (expected_name, expected_type, sender).
-type PendingQuery = (DnsName, RecordType, oneshot::Sender<Message>);
+type PendingQuery = (DnsName, RecordType, oneshot::Sender<PoolReply>);
 
 struct ForwarderPoolInner {
+    /// The upstream server (also the TCP fallback target).
+    server: SocketAddr,
     sockets: Vec<UdpSocket>,
     /// Pending queries waiting for responses, keyed by query ID
     /// Stores (expected_name, expected_type, sender) for QNAME/QTYPE validation
@@ -48,6 +58,7 @@ impl ForwarderPool {
 
         let pool = Self {
             inner: Arc::new(ForwarderPoolInner {
+                server,
                 sockets,
                 pending: Mutex::new(HashMap::new()),
                 next_socket: std::sync::atomic::AtomicUsize::new(0),
@@ -65,18 +76,17 @@ impl ForwarderPool {
         Ok(pool)
     }
 
-    /// Send a query and wait for the response.
+    /// Send a query and wait for the response. A truncated (TC=1 or
+    /// oversized) UDP answer is retried over TCP to the same server.
+    /// With `flags.dnssec_ok`, a response that drops our DO bit is rejected
+    /// (see [`ensure_dnssec_transparent`]).
     pub async fn query(
         &self,
         name: &DnsName,
         rtype: RecordType,
+        flags: QueryFlags,
         timeout: Duration,
     ) -> anyhow::Result<Message> {
-        use crate::protocol::header::Header;
-        use crate::protocol::opcode::Opcode;
-        use crate::protocol::rcode::Rcode;
-        use crate::protocol::record::{Question, RecordClass};
-
         // Generate a unique query ID, avoiding collisions with in-flight queries
         let id = {
             let pending = self.inner.pending.lock().await;
@@ -89,35 +99,7 @@ impl ForwarderPool {
             id
         };
 
-        let msg = Message {
-            header: Header {
-                id,
-                qr: false,
-                opcode: Opcode::Query,
-                aa: false,
-                tc: false,
-                rd: true,
-                ra: false,
-                ad: false,
-                cd: false,
-                rcode: Rcode::NoError,
-                qd_count: 1,
-                an_count: 0,
-                ns_count: 0,
-                ar_count: 0,
-            },
-            questions: vec![Question {
-                name: name.clone(),
-                qtype: rtype,
-                qclass: RecordClass::IN,
-            }],
-            answers: vec![],
-            authority: vec![],
-            additional: vec![],
-            edns: Some(super::outbound_query_edns()),
-        };
-
-        let wire = msg.encode();
+        let wire = transport::build_query(id, name, rtype, flags).encode();
 
         // Register the pending query
         let (tx, rx) = oneshot::channel();
@@ -139,8 +121,12 @@ impl ForwarderPool {
         }
 
         // Wait for the response with timeout
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(response)) => Ok(response),
+        let response = match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(PoolReply::Complete(response))) => response,
+            Ok(Ok(PoolReply::Truncated)) => {
+                tracing::debug!(server = %self.inner.server, name = %name, rtype = %rtype, "Forwarder UDP answer truncated; retrying over TCP");
+                transport::exchange_tcp(self.inner.server, name, rtype, flags, timeout).await?
+            }
             Ok(Err(_)) => {
                 anyhow::bail!("Forwarder response channel closed")
             }
@@ -149,12 +135,14 @@ impl ForwarderPool {
                 pending.remove(&id);
                 anyhow::bail!("Forwarder query timed out")
             }
-        }
+        };
+        ensure_dnssec_transparent(&response, self.inner.server, flags)?;
+        Ok(response)
     }
 
     /// Background loop that receives responses and dispatches to waiting queries.
     async fn recv_loop(&self, socket_idx: usize) {
-        let mut buf = vec![0u8; 4096];
+        let mut buf = vec![0u8; transport::udp_recv_buf_len()];
         loop {
             let len = match self.inner.sockets[socket_idx].recv(&mut buf).await {
                 Ok(len) => len,
@@ -178,15 +166,19 @@ impl ForwarderPool {
             };
 
             if let Some((expected_name, expected_type, tx)) = sender {
+                // Truncated or larger than we advertised: the waiting query
+                // re-asks over TCP (which re-validates the question itself).
+                if transport::wire_truncated(&buf[..len]) || transport::udp_oversized(len) {
+                    let _ = tx.send(PoolReply::Truncated);
+                    continue;
+                }
                 match Message::decode(&buf[..len]) {
                     Ok(response) => {
                         // Validate QNAME/QTYPE match to prevent cache poisoning
-                        let valid = response
-                            .questions
-                            .first()
-                            .is_some_and(|q| q.name == expected_name && q.qtype == expected_type);
-                        if valid {
-                            let _ = tx.send(response);
+                        if transport::check_response(&response, id, &expected_name, expected_type)
+                            .is_ok()
+                        {
+                            let _ = tx.send(PoolReply::Complete(response));
                         } else {
                             tracing::debug!("Forwarder response QNAME/QTYPE mismatch, dropping");
                         }
@@ -201,18 +193,81 @@ impl ForwarderPool {
     }
 }
 
-/// Forward a DNS query using forwarder pools.
-/// Falls back to single-shot if pools aren't available.
+/// Reject a forwarder answer that shows the forwarder is not passing
+/// DNSSEC through: we sent DO=1 and the response has no OPT record, or an
+/// OPT without DO (RFC 3225 §3 requires the bit to be copied into the
+/// response). Such a forwarder strips RRSIGs, so every signed zone behind
+/// it would validate as Bogus — or worse, look unsigned. Treated as a
+/// failure of this forwarder (the next one is tried) and logged loudly.
+///
+/// Answers that echo DO but lack RRSIGs for a zone known to be signed are
+/// caught by chain-of-trust validation (Phase 3), which knows which zones
+/// are signed.
+pub fn ensure_dnssec_transparent(
+    resp: &Message,
+    server: SocketAddr,
+    flags: QueryFlags,
+) -> anyhow::Result<()> {
+    if !flags.dnssec_ok {
+        return Ok(());
+    }
+    let reason = match &resp.edns {
+        None => "response has no EDNS OPT record",
+        Some(opt) if !opt.dnssec_ok => "response OPT does not echo the DO bit",
+        Some(_) => return Ok(()),
+    };
+    warn_stripping(server, reason);
+    anyhow::bail!("forwarder {server} does not pass DNSSEC data through: {reason}")
+}
+
+/// Loud, rate-limited (once a minute, process-wide) error log for a
+/// DNSSEC-stripping forwarder: a misconfiguration operators must see, but
+/// every query through that forwarder would otherwise log it.
+fn warn_stripping(server: SocketAddr, reason: &str) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static SUPPRESSED: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let last = LAST.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= 60
+        && LAST
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        let suppressed = SUPPRESSED.swap(0, Ordering::Relaxed);
+        tracing::error!(
+            %server,
+            reason,
+            suppressed,
+            "Forwarder strips DNSSEC data; DNSSEC validation cannot work through it — \
+             answers via this forwarder are rejected (SERVFAIL if no other forwarder works)"
+        );
+    } else {
+        SUPPRESSED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Forward a DNS query to each forwarder in turn until one answers.
 pub async fn forward(
     question_name: &DnsName,
     question_type: RecordType,
     forwarders: &[SocketAddr],
+    flags: QueryFlags,
     timeout: Duration,
 ) -> anyhow::Result<Message> {
     let mut last_error = None;
 
     for server in forwarders {
-        match forward_single(question_name, question_type, *server, timeout).await {
+        let result = transport::exchange(*server, question_name, question_type, flags, timeout)
+            .await
+            .and_then(|resp| {
+                ensure_dnssec_transparent(&resp, *server, flags)?;
+                Ok(resp)
+            });
+        match result {
             Ok(resp) => return Ok(resp),
             Err(e) => {
                 tracing::debug!(%server, error = %e, "Forwarder query failed");
@@ -224,77 +279,6 @@ pub async fn forward(
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("No forwarders configured")))
 }
 
-/// Single-shot forward for when we don't have a pool.
-async fn forward_single(
-    question_name: &DnsName,
-    question_type: RecordType,
-    server: SocketAddr,
-    timeout: Duration,
-) -> anyhow::Result<Message> {
-    use crate::protocol::header::Header;
-    use crate::protocol::opcode::Opcode;
-    use crate::protocol::rcode::Rcode;
-    use crate::protocol::record::{Question, RecordClass};
-
-    let socket = UdpSocket::bind(if server.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    })
-    .await?;
-
-    let id = super::iterator::rand_id();
-
-    let query = Message {
-        header: Header {
-            id,
-            qr: false,
-            opcode: Opcode::Query,
-            aa: false,
-            tc: false,
-            rd: true,
-            ra: false,
-            ad: false,
-            cd: false,
-            rcode: Rcode::NoError,
-            qd_count: 1,
-            an_count: 0,
-            ns_count: 0,
-            ar_count: 0,
-        },
-        questions: vec![Question {
-            name: question_name.clone(),
-            qtype: question_type,
-            qclass: RecordClass::IN,
-        }],
-        answers: vec![],
-        authority: vec![],
-        additional: vec![],
-        edns: Some(super::outbound_query_edns()),
-    };
-
-    let wire = query.encode();
-    socket.send_to(&wire, server).await?;
-
-    let mut buf = vec![0u8; 4096];
-    let len = tokio::time::timeout(timeout, async {
-        loop {
-            let (len, src) = socket.recv_from(&mut buf).await?;
-            if src.ip() == server.ip() {
-                return Ok::<usize, std::io::Error>(len);
-            }
-        }
-    })
-    .await??;
-
-    let response = Message::decode(&buf[..len])?;
-    if response.header.id != id {
-        anyhow::bail!("Forwarder response ID mismatch");
-    }
-
-    Ok(response)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,7 +286,153 @@ mod tests {
     #[tokio::test]
     async fn test_forward_no_forwarders() {
         let name = DnsName::from_str("example.com").unwrap();
-        let result = forward(&name, RecordType::A, &[], Duration::from_secs(2)).await;
+        let result = forward(
+            &name,
+            RecordType::A,
+            &[],
+            QueryFlags::forwarded(false),
+            Duration::from_secs(2),
+        )
+        .await;
         assert!(result.is_err());
+    }
+
+    use crate::protocol::rdata::RData;
+    use crate::protocol::record::{RecordClass, ResourceRecord};
+    use crate::resolver::transport::test_server::{self, MockServer, Via};
+    use std::net::Ipv4Addr;
+
+    /// How a mock forwarder treats the OPT record of its answers.
+    #[derive(Clone, Copy)]
+    enum Opt {
+        Echo,
+        Missing,
+        DoCleared,
+    }
+
+    async fn forwarder(opt: Opt) -> MockServer {
+        test_server::start(Arc::new(move |q, _| {
+            let mut resp = test_server::reply_to(q);
+            resp.answers = vec![ResourceRecord {
+                name: q.questions[0].name.clone(),
+                rtype: RecordType::A,
+                rclass: RecordClass::IN,
+                ttl: 60,
+                rdata: RData::A(Ipv4Addr::new(192, 0, 2, 1)),
+            }];
+            match opt {
+                Opt::Echo => {}
+                Opt::Missing => resp.edns = None,
+                Opt::DoCleared => {
+                    if let Some(o) = resp.edns.as_mut() {
+                        o.dnssec_ok = false;
+                    }
+                }
+            }
+            Some(resp)
+        }))
+        .await
+    }
+
+    fn qname() -> DnsName {
+        DnsName::from_str("signed.test").unwrap()
+    }
+
+    const T: Duration = Duration::from_secs(2);
+
+    #[tokio::test]
+    async fn stripping_forwarder_is_rejected_when_validating() {
+        for opt in [Opt::Missing, Opt::DoCleared] {
+            let fwd = forwarder(opt).await;
+            let res = forward(
+                &qname(),
+                RecordType::A,
+                &[fwd.addr],
+                QueryFlags::forwarded(true),
+                T,
+            )
+            .await;
+            let err = res.unwrap_err().to_string();
+            assert!(err.contains("does not pass DNSSEC"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stripping_forwarder_is_fine_when_not_validating() {
+        let fwd = forwarder(Opt::Missing).await;
+        let resp = forward(
+            &qname(),
+            RecordType::A,
+            &[fwd.addr],
+            QueryFlags::forwarded(false),
+            T,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.answers.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stripping_forwarder_is_skipped_for_the_next_one() {
+        let bad = forwarder(Opt::DoCleared).await;
+        let good = forwarder(Opt::Echo).await;
+        let resp = forward(
+            &qname(),
+            RecordType::A,
+            &[bad.addr, good.addr],
+            QueryFlags::forwarded(true),
+            T,
+        )
+        .await
+        .unwrap();
+        assert!(resp.edns.unwrap().dnssec_ok);
+        assert_eq!(bad.udp_count(), 1);
+        assert_eq!(good.udp_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn pool_rejects_stripping_forwarder() {
+        let fwd = forwarder(Opt::Missing).await;
+        let pool = ForwarderPool::new(fwd.addr).await.unwrap();
+        assert!(
+            pool.query(&qname(), RecordType::A, QueryFlags::forwarded(true), T)
+                .await
+                .is_err()
+        );
+        assert!(
+            pool.query(&qname(), RecordType::A, QueryFlags::forwarded(false), T)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn pool_retries_truncated_answer_over_tcp() {
+        let fwd = test_server::start(Arc::new(|q, via| {
+            let mut resp = test_server::reply_to(q);
+            if via == Via::Udp {
+                resp.header.tc = true;
+            } else {
+                resp.answers = (1..=4)
+                    .map(|i| ResourceRecord {
+                        name: q.questions[0].name.clone(),
+                        rtype: RecordType::A,
+                        rclass: RecordClass::IN,
+                        ttl: 60,
+                        rdata: RData::A(Ipv4Addr::new(192, 0, 2, i)),
+                    })
+                    .collect();
+            }
+            Some(resp)
+        }))
+        .await;
+        let pool = ForwarderPool::new(fwd.addr).await.unwrap();
+        let resp = pool
+            .query(&qname(), RecordType::A, QueryFlags::forwarded(true), T)
+            .await
+            .unwrap();
+        assert_eq!(resp.answers.len(), 4);
+        assert_eq!(fwd.udp_count(), 1);
+        assert_eq!(fwd.tcp_count(), 1);
     }
 }
