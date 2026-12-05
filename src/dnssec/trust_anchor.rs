@@ -6,9 +6,9 @@ use crate::protocol::name::DnsName;
 /// Root trust anchors (DS digests), from
 /// <https://data.iana.org/root-anchors/root-anchors.xml>.
 ///
-/// Not yet used: rDNS does not perform DNSSEC validation
-/// (see `dnssec::VALIDATION_IMPLEMENTED`). RFC 5011 rollover is not
-/// implemented either; update this list when IANA publishes a new KSK.
+/// RFC 5011 automated rollover is not implemented; update this list when
+/// IANA publishes a new KSK (or point `trust_anchor_file` at a maintained
+/// anchor file).
 pub fn root_trust_anchors() -> Vec<TrustAnchor> {
     [
         // Root KSK-2017 (Key Tag 20326), valid from 2017-02-02
@@ -63,6 +63,176 @@ impl TrustAnchor {
     }
 }
 
+/// The configured trust anchors, by owner.
+#[derive(Debug, Clone)]
+pub struct TrustAnchors {
+    anchors: Vec<TrustAnchor>,
+}
+
+impl Default for TrustAnchors {
+    fn default() -> Self {
+        Self::builtin()
+    }
+}
+
+impl TrustAnchors {
+    /// The IANA root anchors compiled into rDNS.
+    pub fn builtin() -> Self {
+        Self {
+            anchors: root_trust_anchors(),
+        }
+    }
+
+    pub fn new(anchors: Vec<TrustAnchor>) -> Self {
+        Self { anchors }
+    }
+
+    /// Load anchors from a zone-file style file of DS and/or DNSKEY
+    /// records (the format of Unbound's `trust-anchor-file` and of `dig
+    /// DNSKEY` output). Replaces the built-in root anchors: an operator
+    /// who supplies a file states the complete set. DNSKEY anchors are
+    /// stored as their SHA-256 DS.
+    pub fn from_file(path: &std::path::Path) -> anyhow::Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| anyhow::anyhow!("reading trust anchor file {}: {e}", path.display()))?;
+        let anchors = parse_anchor_text(&text)
+            .map_err(|e| anyhow::anyhow!("trust anchor file {}: {e}", path.display()))?;
+        Ok(Self { anchors })
+    }
+
+    /// The anchor DS records of the closest anchored zone at or above
+    /// `name`, with that zone's name.
+    pub fn closest(&self, name: &DnsName) -> Option<(DnsName, Vec<Ds>)> {
+        let owner = self
+            .anchors
+            .iter()
+            .filter(|a| name.is_subdomain_of(&a.owner))
+            .map(|a| &a.owner)
+            .max_by_key(|o| o.label_count())?
+            .clone();
+        let ds = self
+            .anchors
+            .iter()
+            .filter(|a| a.owner == owner)
+            .map(|a| a.ds.clone())
+            .collect();
+        Some((owner, ds))
+    }
+}
+
+/// Parse DS / DNSKEY records in presentation format, one per line;
+/// `;` comments, blank lines and other record types are skipped.
+fn parse_anchor_text(text: &str) -> anyhow::Result<Vec<TrustAnchor>> {
+    let mut anchors = Vec::new();
+    for (lineno, raw) in text.lines().enumerate() {
+        let line = raw.split(';').next().unwrap_or("").trim();
+        if line.is_empty() || line.starts_with('$') {
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let Some(type_at) = tokens
+            .iter()
+            .position(|t| t.eq_ignore_ascii_case("DS") || t.eq_ignore_ascii_case("DNSKEY"))
+        else {
+            continue;
+        };
+        let err = |what: &str| anyhow::anyhow!("line {}: {what}", lineno + 1);
+        if type_at == 0 {
+            return Err(err("missing owner name"));
+        }
+        let owner = DnsName::from_str(tokens[0]).map_err(|_| err("bad owner name"))?;
+        let fields = &tokens[type_at + 1..];
+        let num = |i: usize| -> anyhow::Result<u32> {
+            fields
+                .get(i)
+                .and_then(|f| f.parse().ok())
+                .ok_or_else(|| err("bad numeric field"))
+        };
+        let ds = if tokens[type_at].eq_ignore_ascii_case("DS") {
+            let digest_hex: String = fields.iter().skip(3).copied().collect();
+            let digest = parse_hex(&digest_hex).ok_or_else(|| err("bad DS digest"))?;
+            let ds = Ds {
+                key_tag: u16::try_from(num(0)?).map_err(|_| err("bad key tag"))?,
+                algorithm: Algorithm::from(
+                    u8::try_from(num(1)?).map_err(|_| err("bad algorithm"))?,
+                ),
+                digest_type: DigestType::from(
+                    u8::try_from(num(2)?).map_err(|_| err("bad digest type"))?,
+                ),
+                digest,
+            };
+            if ds
+                .digest_type
+                .output_len()
+                .is_some_and(|l| l != ds.digest.len())
+            {
+                return Err(err("DS digest length does not match its type"));
+            }
+            ds
+        } else {
+            let key_b64: String = fields.iter().skip(3).copied().collect();
+            let public_key = parse_base64(&key_b64).ok_or_else(|| err("bad DNSKEY key"))?;
+            let mut rdata = Vec::with_capacity(4 + public_key.len());
+            rdata.extend_from_slice(
+                &u16::try_from(num(0)?)
+                    .map_err(|_| err("bad flags"))?
+                    .to_be_bytes(),
+            );
+            rdata.push(u8::try_from(num(1)?).map_err(|_| err("bad protocol"))?);
+            rdata.push(u8::try_from(num(2)?).map_err(|_| err("bad algorithm"))?);
+            rdata.extend_from_slice(&public_key);
+            let key = Dnskey::parse(&rdata).map_err(|e| err(&format!("bad DNSKEY: {e}")))?;
+            let digest = super::crypto::ds_digest(&owner, &rdata, DigestType::Sha256)
+                .ok_or_else(|| err("cannot digest DNSKEY"))?;
+            Ds {
+                key_tag: key.key_tag(),
+                algorithm: key.algorithm,
+                digest_type: DigestType::Sha256,
+                digest,
+            }
+        };
+        anchors.push(TrustAnchor { owner, ds });
+    }
+    if anchors.is_empty() {
+        anyhow::bail!("no DS or DNSKEY records found");
+    }
+    Ok(anchors)
+}
+
+fn parse_hex(text: &str) -> Option<Vec<u8>> {
+    if text.is_empty() || !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+/// Standard base64 (RFC 4648 §4) with optional padding.
+fn parse_base64(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let mut acc = 0u32;
+    let mut bits = 0;
+    for c in text.trim_end_matches('=').bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// DNSSEC validation status for a response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValidationStatus {
@@ -79,6 +249,66 @@ pub enum ValidationStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anchor_file_with_ds_and_dnskey_lines() {
+        let text = format!(
+            "; IANA root anchors\n\
+             . 172800 IN DS 20326 8 2 E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D\n\
+             \n\
+             . 172800 IN DNSKEY 257 3 8 {}\n\
+             example.test. IN SOA ignored\n",
+            ROOT_KSKS[1]
+        );
+        let anchors = parse_anchor_text(&text).unwrap();
+        assert_eq!(anchors.len(), 2);
+        let builtin = root_trust_anchors();
+        assert_eq!(anchors[0].ds, builtin[0].ds);
+        // The DNSKEY line is stored as its SHA-256 DS: the KSK-2024 anchor.
+        assert_eq!(anchors[1].ds, builtin[1].ds);
+    }
+
+    #[test]
+    fn anchor_file_errors() {
+        assert!(parse_anchor_text("; nothing\n").is_err());
+        assert!(parse_anchor_text(". IN DS 1 8 2 ABC\n").is_err());
+        assert!(
+            parse_anchor_text(". IN DS 1 8 2 ABCD\n").is_err(),
+            "SHA-256 needs 32 bytes"
+        );
+        assert!(parse_anchor_text("DS 1 8 2 AB\n").is_err());
+        assert!(parse_anchor_text(". IN DNSKEY 257 3 8 !!!\n").is_err());
+    }
+
+    #[test]
+    fn closest_anchor() {
+        let mut list = root_trust_anchors();
+        list.push(TrustAnchor {
+            owner: DnsName::from_str("island.test").unwrap(),
+            ds: list[0].ds.clone(),
+        });
+        let anchors = TrustAnchors::new(list);
+        let (owner, ds) = anchors
+            .closest(&DnsName::from_str("www.island.test").unwrap())
+            .unwrap();
+        assert_eq!(owner, DnsName::from_str("island.test").unwrap());
+        assert_eq!(ds.len(), 1);
+        let (owner, ds) = anchors
+            .closest(&DnsName::from_str("example.com").unwrap())
+            .unwrap();
+        assert!(owner.is_root());
+        assert_eq!(ds.len(), 2);
+        let empty = TrustAnchors::new(vec![]);
+        assert!(empty.closest(&DnsName::root()).is_none());
+    }
+
+    #[test]
+    fn base64_and_hex() {
+        assert_eq!(parse_base64("AQAB"), Some(vec![1, 0, 1]));
+        assert_eq!(parse_base64("aGk="), Some(b"hi".to_vec()));
+        assert_eq!(parse_hex("0aFF"), Some(vec![0x0a, 0xff]));
+        assert_eq!(parse_hex("abc"), None);
+    }
 
     /// The root KSKs as published in the root zone (`dig . DNSKEY`).
     const ROOT_KSKS: [&str; 2] = [

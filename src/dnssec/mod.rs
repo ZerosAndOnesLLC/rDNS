@@ -4,6 +4,10 @@ pub mod algorithms;
 pub mod canonical;
 #[allow(dead_code)]
 pub mod crypto;
+pub mod denial;
+pub mod key_cache;
+#[cfg(test)]
+pub(crate) mod lab;
 #[allow(dead_code)]
 pub mod nsec3;
 #[cfg(test)]
@@ -17,6 +21,7 @@ pub(crate) mod test_util;
 #[allow(dead_code)]
 pub mod trust_anchor;
 pub mod validator;
+pub mod verify;
 
 pub use trust_anchor::ValidationStatus;
 pub use validator::{DnssecValidator, VALIDATION_IMPLEMENTED};

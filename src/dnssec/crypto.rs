@@ -90,6 +90,14 @@ impl PublicKey {
         self.algorithm
     }
 
+    /// Test-only: pretend this key has another key tag (KeyTrap-style
+    /// collisions without searching for colliding keys).
+    #[cfg(test)]
+    pub fn with_key_tag(mut self, key_tag: u16) -> Self {
+        self.key_tag = key_tag;
+        self
+    }
+
     pub fn key_tag(&self) -> u16 {
         self.key_tag
     }

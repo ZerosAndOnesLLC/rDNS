@@ -17,6 +17,15 @@ use std::time::{Duration, Instant};
 /// (PowerDNS `max-qperq` is 60; Unbound's comparable cap is similar).
 pub const MAX_UPSTREAM_QUERIES: u32 = 64;
 
+/// DNSSEC signature verifications one client query may cause (KeyTrap,
+/// CVE-2023-50387). Key-cache hits do no crypto; a cold chain costs about
+/// two per zone plus one per answer RRset.
+pub const MAX_VERIFICATIONS: u32 = 64;
+
+/// NSEC3 hash computations one client query may cause (CVE-2023-50868),
+/// on top of the RFC 9276 iteration limit.
+pub const MAX_NSEC3_HASHES: u32 = 64;
+
 /// Wall-clock budget for one client query, nested lookups included.
 pub const QUERY_DEADLINE: Duration = Duration::from_secs(15);
 
@@ -25,8 +34,19 @@ pub const QUERY_DEADLINE: Duration = Duration::from_secs(15);
 /// query budget.
 pub const MAX_NESTING: usize = 8;
 
-/// A lookup identity: what is being resolved.
-pub type LookupKey = (DnsName, RecordType, RecordClass);
+/// How a lookup's data is obtained.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Fetch {
+    /// Cache, upstream, DNSSEC validation, cache insert: what clients get.
+    Validated,
+    /// Upstream only, no validation and no cache: the chain-of-trust walker
+    /// fetching DS / DNSKEY, which it validates itself. Kept apart so
+    /// validating an answer never waits on its own validation.
+    Raw,
+}
+
+/// A lookup identity: what is being resolved, and how.
+pub type LookupKey = (DnsName, RecordType, RecordClass, Fetch);
 
 /// Flags from the client's query that change how it is answered.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -48,6 +68,8 @@ pub struct QueryCtx {
     pub client: ClientFlags,
     deadline: Instant,
     upstream_left: AtomicU32,
+    verifications_left: AtomicU32,
+    nsec3_hashes_left: AtomicU32,
     /// Lookups currently being resolved by this context, outermost first.
     stack: Mutex<Vec<LookupKey>>,
     wait: Arc<WaitCell>,
@@ -64,6 +86,8 @@ impl QueryCtx {
             client,
             deadline: Instant::now() + deadline,
             upstream_left: AtomicU32::new(max_upstream),
+            verifications_left: AtomicU32::new(MAX_VERIFICATIONS),
+            nsec3_hashes_left: AtomicU32::new(MAX_NSEC3_HASHES),
             stack: Mutex::new(Vec::new()),
             wait: Arc::new(WaitCell {
                 id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
@@ -85,21 +109,20 @@ impl QueryCtx {
     /// it: `per_query`, shortened to what is left of the deadline.
     pub fn start_upstream_query(&self, per_query: Duration) -> anyhow::Result<Duration> {
         let left = self.remaining()?;
-        let mut n = self.upstream_left.load(Ordering::Relaxed);
-        loop {
-            if n == 0 {
-                anyhow::bail!("upstream query budget exhausted");
-            }
-            match self.upstream_left.compare_exchange_weak(
-                n,
-                n - 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return Ok(per_query.min(left)),
-                Err(current) => n = current,
-            }
+        if !take_one(&self.upstream_left) {
+            anyhow::bail!("upstream query budget exhausted");
         }
+        Ok(per_query.min(left))
+    }
+
+    /// Draw one signature verification from the budget; false once spent.
+    pub fn take_verification(&self) -> bool {
+        take_one(&self.verifications_left)
+    }
+
+    /// Draw one NSEC3 hash from the budget; false once spent.
+    pub fn take_nsec3_hash(&self) -> bool {
+        take_one(&self.nsec3_hashes_left)
     }
 
     /// Mark `key` as being resolved by this context. Fails if it already
@@ -137,6 +160,18 @@ impl QueryCtx {
     }
 }
 
+/// Decrement `counter` if it is non-zero.
+fn take_one(counter: &AtomicU32) -> bool {
+    let mut n = counter.load(Ordering::Relaxed);
+    while n > 0 {
+        match counter.compare_exchange_weak(n, n - 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(current) => n = current,
+        }
+    }
+    false
+}
+
 /// Pops the innermost lookup when dropped.
 pub struct StackGuard<'a> {
     ctx: &'a QueryCtx,
@@ -153,7 +188,21 @@ mod tests {
     use super::*;
 
     fn key(n: &str, t: RecordType) -> LookupKey {
-        (DnsName::from_str(n).unwrap(), t, RecordClass::IN)
+        (
+            DnsName::from_str(n).unwrap(),
+            t,
+            RecordClass::IN,
+            Fetch::Validated,
+        )
+    }
+
+    #[test]
+    fn verification_and_hash_budgets() {
+        let ctx = QueryCtx::new(ClientFlags::default());
+        assert!((0..MAX_VERIFICATIONS).all(|_| ctx.take_verification()));
+        assert!(!ctx.take_verification());
+        assert!((0..MAX_NSEC3_HASHES).all(|_| ctx.take_nsec3_hash()));
+        assert!(!ctx.take_nsec3_hash());
     }
 
     #[test]
@@ -162,6 +211,16 @@ mod tests {
         let a = ctx.enter(key("a.test", RecordType::A)).unwrap();
         let b = ctx.enter(key("b.test", RecordType::A)).unwrap();
         assert!(ctx.enter(key("A.test", RecordType::A)).is_err());
+        // Same name and type fetched raw (by the validator): not a loop.
+        let raw = ctx
+            .enter((
+                DnsName::from_str("a.test").unwrap(),
+                RecordType::A,
+                RecordClass::IN,
+                Fetch::Raw,
+            ))
+            .unwrap();
+        drop(raw);
         // Same name, other type: not a loop.
         let aaaa = ctx.enter(key("a.test", RecordType::AAAA)).unwrap();
         assert_eq!(ctx.depth(), 3);

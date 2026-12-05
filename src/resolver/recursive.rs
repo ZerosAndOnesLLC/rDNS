@@ -7,7 +7,7 @@ use crate::protocol::message::Message;
 use crate::protocol::name::DnsName;
 use crate::protocol::rcode::Rcode;
 use crate::protocol::record::{RecordClass, RecordType};
-use crate::resolver::context::{ClientFlags, LookupKey, QueryCtx, WaitCell};
+use crate::resolver::context::{ClientFlags, Fetch, LookupKey, QueryCtx, WaitCell};
 use crate::resolver::delegation::DelegationCache;
 use crate::resolver::forwarder::ForwarderPool;
 use crate::resolver::iterator::{IterParams, NsAddressLookup};
@@ -24,11 +24,16 @@ use tokio::sync::{OnceCell, watch};
 /// how long bad data is remembered; short so a fixed zone recovers fast).
 const BOGUS_TTL: u32 = 60;
 
+#[path = "chain.rs"]
+mod chain;
+
 /// A resolution result with its DNSSEC validation status.
 #[derive(Clone)]
 pub(crate) struct Resolved {
     pub message: Message,
     pub status: ValidationStatus,
+    /// Extended DNS Error info code (Bogus results).
+    pub ede: Option<u16>,
 }
 
 /// What an in-flight fetch publishes to its joiners.
@@ -372,13 +377,14 @@ impl Resolver {
             Ok(Resolved {
                 mut message,
                 status,
+                ede,
             }) => {
                 if status == ValidationStatus::Bogus && !ctx.client.cd {
                     // Already answered as SERVFAIL + EDE when it came from
                     // the cache; a fresh Bogus result carries the data,
                     // which must not reach a non-CD client.
                     let mut servfail = self.build_servfail(name, rtype, rclass);
-                    servfail.edns = Some(ede_opt(edns::ede::DNSSEC_BOGUS));
+                    servfail.edns = Some(ede_opt(ede.unwrap_or(edns::ede::DNSSEC_BOGUS)));
                     return servfail;
                 }
 
@@ -455,7 +461,7 @@ impl Resolver {
         rtype: RecordType,
         rclass: RecordClass,
     ) -> anyhow::Result<Resolved> {
-        let lookup: LookupKey = (name.clone(), rtype, rclass);
+        let lookup: LookupKey = (name.clone(), rtype, rclass, Fetch::Validated);
         let _on_stack = ctx.enter(lookup.clone())?;
 
         let key = CacheKey::new(name.clone(), rtype, rclass);
@@ -466,6 +472,7 @@ impl Resolver {
             return Ok(Resolved {
                 message: self.build_cached_response(name, rtype, rclass, &entry),
                 status: entry.status,
+                ede: entry.ede,
             });
         }
         self.coalesced(ctx, lookup).await
@@ -550,38 +557,60 @@ impl Resolver {
         }
     }
 
-    /// Upstream fetch + validation + caching for one key.
+    /// Upstream fetch for one key; for `Fetch::Validated` also DNSSEC
+    /// validation and caching.
     async fn fetch(&self, ctx: &QueryCtx, key: &LookupKey) -> anyhow::Result<Resolved> {
-        let (name, rtype, rclass) = key;
-        let message = if let Some(zone_servers) = self.match_forward_zone(name) {
+        let (name, rtype, rclass, kind) = key;
+        let message = self.fetch_upstream(ctx, name, *rtype).await?;
+        if *kind == Fetch::Raw {
+            return Ok(Resolved {
+                message,
+                status: ValidationStatus::Indeterminate,
+                ede: None,
+            });
+        }
+
+        let verdict = Box::pin(self.validate_answer(ctx, name, *rtype, *rclass, &message)).await;
+        let cache_key = CacheKey::new(name.clone(), *rtype, *rclass);
+        if verdict.status == ValidationStatus::Bogus {
+            let ede = verdict.ede.unwrap_or(edns::ede::DNSSEC_BOGUS);
+            tracing::info!(name = %name, rtype = %rtype, ede, "DNSSEC Bogus answer; caching SERVFAIL");
+            self.inner
+                .cache
+                .insert(cache_key, CacheEntry::bogus(BOGUS_TTL, ede));
+        } else {
+            self.cache_response(&cache_key, &message, verdict.status);
+        }
+        Ok(Resolved {
+            message,
+            status: verdict.status,
+            ede: verdict.ede,
+        })
+    }
+
+    /// Ask upstream: forward zone, forwarders, or iteration.
+    async fn fetch_upstream(
+        &self,
+        ctx: &QueryCtx,
+        name: &DnsName,
+        rtype: RecordType,
+    ) -> anyhow::Result<Message> {
+        if let Some(zone_servers) = self.match_forward_zone(name) {
             tracing::debug!(name = %name, servers = ?zone_servers, "Using forward zone");
             super::forwarder::forward(
                 name,
-                *rtype,
+                rtype,
                 zone_servers,
                 self.forward_flags(),
                 self.inner.query_timeout,
                 ctx,
             )
-            .await?
+            .await
         } else if self.inner.forwarders.is_empty() {
-            self.resolve_recursive(ctx, name, *rtype).await?
+            self.resolve_recursive(ctx, name, rtype).await
         } else {
-            self.resolve_forwarded(ctx, name, *rtype).await?
-        };
-
-        let status = self.inner.dnssec_validator.validate(&message);
-        let cache_key = CacheKey::new(name.clone(), *rtype, *rclass);
-        if status == ValidationStatus::Bogus {
-            tracing::info!(name = %name, rtype = %rtype, "DNSSEC Bogus answer; caching SERVFAIL");
-            self.inner.cache.insert(
-                cache_key,
-                CacheEntry::bogus(BOGUS_TTL, edns::ede::DNSSEC_BOGUS),
-            );
-        } else {
-            self.cache_response(&cache_key, &message, status);
+            self.resolve_forwarded(ctx, name, rtype).await
         }
-        Ok(Resolved { message, status })
     }
 
     /// Full recursive resolution from root hints.
@@ -1037,6 +1066,10 @@ fn synthesize_aaaa_records(
 #[cfg(test)]
 #[path = "lab_tests.rs"]
 mod lab_tests;
+
+#[cfg(test)]
+#[path = "chain_tests.rs"]
+mod chain_tests;
 
 #[cfg(test)]
 mod tests {

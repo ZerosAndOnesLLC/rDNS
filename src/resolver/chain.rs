@@ -1,0 +1,449 @@
+//! Chain of trust and answer validation (plan Phase 3).
+//!
+//! The walk starts at the closest trust anchor (the root, normally) and
+//! moves down one label at a time towards the name being validated. At
+//! each label it asks the parent zone for the DS RRset (DS always lives at
+//! the parent): a validated DS leads to the child's DNSKEY RRset; a
+//! validated proof of no DS either ends the chain (an insecure delegation)
+//! or shows the label is not a zone cut. What it learns goes in the key
+//! cache, so later walks reuse it without crypto.
+//!
+//! DS and DNSKEY are fetched raw (`Fetch::Raw`: shared in-flight, but
+//! neither validated nor cached as answers) because the walk validates
+//! them itself.
+//!
+//! Phase 3 validates positive answers that are a single RRset. CNAME /
+//! DNAME chains, wildcard expansions and negative answers are Phase 4;
+//! until then they come out Indeterminate (never AD, never Bogus).
+
+use super::*;
+use crate::dnssec::crypto::{self, KeyError, PublicKey};
+use crate::dnssec::denial::{self, DsProof};
+use crate::dnssec::key_cache::ZoneTrust;
+use crate::dnssec::records::{Dnskey, Ds, Nsec, Nsec3};
+use crate::dnssec::verify::{self, SignedRrset, VerifyError, ZoneKeys};
+use crate::protocol::edns::ede;
+use crate::protocol::rdata::RData;
+use crate::protocol::record::ResourceRecord;
+use crate::resolver::context::Fetch;
+
+/// The validation outcome for an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Verdict {
+    pub status: ValidationStatus,
+    /// Extended DNS Error info code for Bogus results.
+    pub ede: Option<u16>,
+}
+
+impl Verdict {
+    fn of(status: ValidationStatus) -> Self {
+        Self { status, ede: None }
+    }
+
+    fn bogus(ede: u16) -> Self {
+        Self {
+            status: ValidationStatus::Bogus,
+            ede: Some(ede),
+        }
+    }
+}
+
+/// Trust of the zone holding a name.
+enum Trust {
+    Secure(Arc<ZoneKeys>),
+    Insecure,
+    Bogus(u16),
+}
+
+/// Key-cache lifetime of a Bogus chain result.
+const BOGUS_KEY_TTL: u32 = BOGUS_TTL;
+
+fn parse_raw<T>(rr: &ResourceRecord, parse: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
+    match &rr.rdata {
+        RData::Raw { data, .. } => parse(data.as_slice()),
+        _ => None,
+    }
+}
+
+impl Resolver {
+    /// Validate a freshly fetched answer for `(name, rtype, rclass)`.
+    pub(crate) async fn validate_answer(
+        &self,
+        ctx: &QueryCtx,
+        name: &DnsName,
+        rtype: RecordType,
+        rclass: RecordClass,
+        message: &Message,
+    ) -> Verdict {
+        let v = &self.inner.dnssec_validator;
+        #[cfg(test)]
+        if let Some(status) = v.forced_status() {
+            return Verdict {
+                status,
+                ede: (status == ValidationStatus::Bogus).then_some(ede::DNSSEC_BOGUS),
+            };
+        }
+        if !v.is_enabled() || rclass != RecordClass::IN || v.nta_covers(name) {
+            return Verdict::of(ValidationStatus::Insecure);
+        }
+        if message.header.rcode != Rcode::NoError || message.answers.is_empty() {
+            return Verdict::of(ValidationStatus::Indeterminate); // Phase 4
+        }
+        let sets = verify::rrsets_with_sigs(&message.answers);
+        let [set] = sets.as_slice() else {
+            return Verdict::of(ValidationStatus::Indeterminate); // chains: Phase 4
+        };
+        if set.name() != name || set.rtype() != rtype {
+            return Verdict::of(ValidationStatus::Indeterminate);
+        }
+        match self.validate_rrset(ctx, set).await {
+            Ok(verdict) => verdict,
+            Err(e) => {
+                tracing::debug!(name = %name, rtype = %rtype, error = %e, "DNSSEC validation could not complete");
+                Verdict::bogus(ede::DNSSEC_INDETERMINATE)
+            }
+        }
+    }
+
+    /// Validate one RRset: find the zone that signed it (or, unsigned, the
+    /// zone that holds it), and verify against that zone's keys.
+    async fn validate_rrset(
+        &self,
+        ctx: &QueryCtx,
+        set: &SignedRrset<'_>,
+    ) -> anyhow::Result<Verdict> {
+        let owner = set.name();
+        if set.sigs.is_empty() {
+            // DS lives in the parent zone.
+            let holder = if set.rtype() == RecordType::DS {
+                owner.trim_left(1).unwrap_or_else(DnsName::root)
+            } else {
+                owner.clone()
+            };
+            let (_, trust) = self.zone_trust(ctx, &holder).await?;
+            return Ok(match trust {
+                Trust::Insecure => Verdict::of(ValidationStatus::Insecure),
+                // Stripped: signed zone, no signatures (plan M5).
+                Trust::Secure(_) => Verdict::bogus(ede::RRSIGS_MISSING),
+                Trust::Bogus(e) => Verdict::bogus(e),
+            });
+        }
+
+        let Some(signer) = set
+            .sigs
+            .iter()
+            .map(|s| &s.signer)
+            .find(|s| owner.is_subdomain_of(s))
+            .cloned()
+        else {
+            return Ok(Verdict::bogus(ede::DNSSEC_BOGUS));
+        };
+
+        for attempt in 0..2 {
+            let (zone, trust) = self.zone_trust(ctx, &signer).await?;
+            let keys = match trust {
+                Trust::Insecure => return Ok(Verdict::of(ValidationStatus::Insecure)),
+                Trust::Bogus(e) => return Ok(Verdict::bogus(e)),
+                Trust::Secure(keys) => keys,
+            };
+            if zone != signer {
+                // The signer is not a zone apex on the chain.
+                return Ok(Verdict::bogus(ede::DNSSEC_BOGUS));
+            }
+            match self.verify(ctx, set, &keys) {
+                Ok(verified) => {
+                    return Ok(Verdict::of(if verified.wildcard.is_some() {
+                        ValidationStatus::Indeterminate // needs a proof: Phase 4
+                    } else {
+                        ValidationStatus::Secure
+                    }));
+                }
+                Err(VerifyError::Budget) => {
+                    anyhow::bail!("signature verification budget exhausted")
+                }
+                Err(e) => {
+                    // Key rollover (plan H5): the cached keys may be stale.
+                    // Re-fetch the zone's DNSKEYs once, rate-limited.
+                    let keys_cache = self.inner.dnssec_validator.keys();
+                    if attempt == 0 && keys_cache.allow_refetch(&zone) {
+                        tracing::debug!(zone = %zone, error = ?e, "Signature failed with cached keys; re-fetching DNSKEY");
+                        keys_cache.remove(&zone);
+                        continue;
+                    }
+                    return Ok(Verdict::bogus(e.ede()));
+                }
+            }
+        }
+        Ok(Verdict::bogus(ede::DNSSEC_BOGUS))
+    }
+
+    fn verify(
+        &self,
+        ctx: &QueryCtx,
+        set: &SignedRrset<'_>,
+        keys: &ZoneKeys,
+    ) -> Result<verify::Verified, VerifyError> {
+        let clock = self.inner.dnssec_validator.clock();
+        verify::verify_rrset(&set.records, &set.sigs, keys, clock, &|| {
+            ctx.take_verification()
+        })
+    }
+
+    /// Trust of the deepest zone at or above `target`, walking down from
+    /// the closest trust anchor (plan: chain walk from the closest cached
+    /// secure ancestor, DS at the parent, label by label).
+    async fn zone_trust(
+        &self,
+        ctx: &QueryCtx,
+        target: &DnsName,
+    ) -> anyhow::Result<(DnsName, Trust)> {
+        let v = &self.inner.dnssec_validator;
+        let Some((anchor, anchor_ds)) = v.anchors().closest(target) else {
+            // No trust anchor above this name: nothing to validate against.
+            return Ok((DnsName::root(), Trust::Insecure));
+        };
+        let keys = v.keys();
+
+        let mut zone = anchor.clone();
+        let mut trust = match keys.get(&anchor) {
+            Some(t) => t,
+            None => {
+                let (t, ttl) = self.dnskey_step(ctx, &anchor, anchor_ds, u32::MAX).await?;
+                keys.insert(anchor.clone(), t.clone(), ttl);
+                t
+            }
+        };
+
+        let below = target.label_count() - anchor.label_count();
+        for skip in (0..below).rev() {
+            let parent_keys = match &trust {
+                ZoneTrust::Secure(k) => k.clone(),
+                ZoneTrust::Insecure | ZoneTrust::Bogus(_) | ZoneTrust::NotACut => break,
+            };
+            let Some(child) = target.trim_left(skip) else {
+                break;
+            };
+            let step = match keys.get(&child) {
+                Some(t) => t,
+                None => {
+                    let (t, ttl) = self.ds_step(ctx, &parent_keys, &child).await?;
+                    keys.insert(child.clone(), t.clone(), ttl);
+                    t
+                }
+            };
+            if !matches!(step, ZoneTrust::NotACut) {
+                zone = child;
+                trust = step;
+            }
+        }
+
+        Ok((
+            zone,
+            match trust {
+                ZoneTrust::Secure(k) => Trust::Secure(k),
+                ZoneTrust::Insecure => Trust::Insecure,
+                ZoneTrust::Bogus(e) => Trust::Bogus(e),
+                ZoneTrust::NotACut => Trust::Bogus(ede::DNSSEC_BOGUS),
+            },
+        ))
+    }
+
+    /// Ask the parent (whose keys are `parent`) about a DS at `child`.
+    async fn ds_step(
+        &self,
+        ctx: &QueryCtx,
+        parent: &ZoneKeys,
+        child: &DnsName,
+    ) -> anyhow::Result<(ZoneTrust, u32)> {
+        let msg = self.fetch_raw(ctx, child, RecordType::DS).await?;
+        if !matches!(msg.header.rcode, Rcode::NoError | Rcode::NxDomain) {
+            anyhow::bail!("DS query for {child} answered {:?}", msg.header.rcode);
+        }
+
+        let answers = verify::rrsets_with_sigs(&msg.answers);
+        if let Some(set) = answers
+            .iter()
+            .find(|s| s.name() == child && s.rtype() == RecordType::DS)
+        {
+            let verified = match self.verify(ctx, set, parent) {
+                Ok(v) => v,
+                Err(VerifyError::Budget) => {
+                    anyhow::bail!("signature verification budget exhausted")
+                }
+                Err(e) => return Ok((ZoneTrust::Bogus(e.ede()), BOGUS_KEY_TTL)),
+            };
+            let ds: Vec<Ds> = set
+                .records
+                .iter()
+                .filter_map(|rr| parse_raw(rr, |d| Ds::parse(d).ok()))
+                .collect();
+            return self.dnskey_step(ctx, child, ds, verified.ttl).await;
+        }
+
+        // No DS: the parent must prove it (plan C2).
+        let mut nsecs: Vec<(DnsName, Nsec)> = Vec::new();
+        let mut nsec3s: Vec<(DnsName, Nsec3)> = Vec::new();
+        let mut ttl = u32::MAX;
+        let mut saw_denial = false;
+        for set in verify::rrsets_with_sigs(&msg.authority) {
+            if !matches!(set.rtype(), RecordType::NSEC | RecordType::NSEC3) {
+                continue;
+            }
+            saw_denial = true;
+            match self.verify(ctx, &set, parent) {
+                Ok(v) => ttl = ttl.min(v.ttl),
+                Err(VerifyError::Budget) => {
+                    anyhow::bail!("signature verification budget exhausted")
+                }
+                // Unverifiable denial records are ignored, not trusted.
+                Err(_) => continue,
+            }
+            for rr in &set.records {
+                match set.rtype() {
+                    RecordType::NSEC => {
+                        if let Some(n) = parse_raw(rr, |d| Nsec::parse(d).ok()) {
+                            nsecs.push((rr.name.clone(), n));
+                        }
+                    }
+                    _ => {
+                        if let Some(n) = parse_raw(rr, |d| Nsec3::parse(d).ok()) {
+                            nsec3s.push((rr.name.clone(), n));
+                        }
+                    }
+                }
+            }
+        }
+        let proof = denial::prove_no_ds(child, &parent.zone, &nsecs, &nsec3s, &|| {
+            ctx.take_nsec3_hash()
+        });
+        tracing::trace!(child = %child, ?proof, "DS denial");
+        Ok(match proof {
+            DsProof::NoDs { delegation: true } | DsProof::OptOut => (ZoneTrust::Insecure, ttl),
+            DsProof::NoDs { delegation: false } => (ZoneTrust::NotACut, ttl),
+            DsProof::TooManyIterations { servfail: false } => (ZoneTrust::Insecure, ttl),
+            DsProof::TooManyIterations { servfail: true } => (
+                ZoneTrust::Bogus(ede::UNSUPPORTED_NSEC3_ITERATIONS),
+                BOGUS_KEY_TTL,
+            ),
+            DsProof::NameMissing => (ZoneTrust::Bogus(ede::DNSSEC_BOGUS), BOGUS_KEY_TTL),
+            DsProof::NotProven => (
+                ZoneTrust::Bogus(if saw_denial {
+                    ede::DNSSEC_BOGUS
+                } else {
+                    ede::NSEC_MISSING
+                }),
+                BOGUS_KEY_TTL,
+            ),
+        })
+    }
+
+    /// Given the validated DS set of `zone`, fetch and validate its DNSKEY
+    /// RRset (plan C2 downgrade rules).
+    async fn dnskey_step(
+        &self,
+        ctx: &QueryCtx,
+        zone: &DnsName,
+        ds_set: Vec<Ds>,
+        ds_ttl: u32,
+    ) -> anyhow::Result<(ZoneTrust, u32)> {
+        use crate::dnssec::algorithms::DigestType;
+        let v = &self.inner.dnssec_validator;
+        let allow_sha1 = v.allow_sha1();
+
+        // Ignore SHA-1 digests when a stronger one is present (RFC 4509 §3).
+        let strong = ds_set
+            .iter()
+            .any(|d| matches!(d.digest_type, DigestType::Sha256 | DigestType::Sha384));
+        let supported: Vec<&Ds> = ds_set
+            .iter()
+            .filter(|d| d.algorithm.is_supported(allow_sha1) && d.digest_type.is_supported())
+            .filter(|d| !(strong && d.digest_type == DigestType::Sha1))
+            .collect();
+        if supported.is_empty() {
+            // Every DS unsupported: Insecure (RFC 4035 §5.2, RFC 6840 §5.2).
+            return Ok((ZoneTrust::Insecure, ds_ttl));
+        }
+
+        let msg = self.fetch_raw(ctx, zone, RecordType::DNSKEY).await?;
+        if msg.header.rcode != Rcode::NoError && msg.header.rcode != Rcode::NxDomain {
+            anyhow::bail!("DNSKEY query for {zone} answered {:?}", msg.header.rcode);
+        }
+        let sets = verify::rrsets_with_sigs(&msg.answers);
+        let Some(set) = sets
+            .iter()
+            .find(|s| s.name() == zone && s.rtype() == RecordType::DNSKEY)
+        else {
+            return Ok((ZoneTrust::Bogus(ede::DNSKEY_MISSING), BOGUS_KEY_TTL));
+        };
+        let dnskeys: Vec<Dnskey> = set
+            .records
+            .iter()
+            .filter_map(|rr| parse_raw(rr, |d| Dnskey::parse(d).ok()))
+            .filter(|k| k.protocol == 3 && k.is_zone_key() && !k.is_revoked())
+            .collect();
+
+        let mut worst = VerifyError::NoMatchingKey;
+        let mut matched = false;
+        let mut usable_path = false;
+        for ds in &supported {
+            for key in dnskeys.iter().filter(|k| crypto::ds_matches(ds, zone, k)) {
+                matched = true;
+                match PublicKey::from_dnskey(key, allow_sha1) {
+                    Ok(pk) => {
+                        usable_path = true;
+                        let ksk = ZoneKeys {
+                            zone: zone.clone(),
+                            keys: vec![pk],
+                        };
+                        match self.verify(ctx, set, &ksk) {
+                            Ok(verified) => {
+                                let zone_keys = ZoneKeys {
+                                    zone: zone.clone(),
+                                    keys: dnskeys
+                                        .iter()
+                                        .filter_map(|k| PublicKey::from_dnskey(k, allow_sha1).ok())
+                                        .collect(),
+                                };
+                                return Ok((
+                                    ZoneTrust::Secure(Arc::new(zone_keys)),
+                                    verified.ttl.min(ds_ttl),
+                                ));
+                            }
+                            Err(VerifyError::Budget) => {
+                                anyhow::bail!("signature verification budget exhausted")
+                            }
+                            Err(e) => worst = worst.max(e),
+                        }
+                    }
+                    // RSA < 1024 bits or a disabled algorithm: unsupported
+                    // for this key (plan C2).
+                    Err(KeyError::UnsupportedAlgorithm(_) | KeyError::UnsupportedKeySize(_)) => {}
+                    Err(KeyError::Malformed) => {
+                        usable_path = true;
+                        worst = worst.max(VerifyError::BadSignature);
+                    }
+                }
+            }
+        }
+        if matched && !usable_path {
+            // Every DS-matched key is unsupported: no supported path exists.
+            return Ok((ZoneTrust::Insecure, ds_ttl));
+        }
+        Ok((ZoneTrust::Bogus(worst.ede()), BOGUS_KEY_TTL))
+    }
+
+    /// Fetch `(name, rtype)` from upstream without validating or caching
+    /// it as an answer (the walk validates it). Shares in-flight fetches.
+    fn fetch_raw<'a>(
+        &'a self,
+        ctx: &'a QueryCtx,
+        name: &'a DnsName,
+        rtype: RecordType,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<Message>> + Send + 'a>> {
+        Box::pin(async move {
+            let key: LookupKey = (name.clone(), rtype, RecordClass::IN, Fetch::Raw);
+            let _on_stack = ctx.enter(key.clone())?;
+            Ok(self.coalesced(ctx, key).await?.message)
+        })
+    }
+}

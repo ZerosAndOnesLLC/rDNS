@@ -147,6 +147,25 @@ pub struct ResolverConfig {
     #[serde(default)]
     pub dnssec: bool,
 
+    /// DNSSEC trust anchors (DS and/or DNSKEY records, zone-file syntax).
+    /// Replaces the built-in IANA root anchors when set.
+    #[serde(default)]
+    pub trust_anchor_file: Option<PathBuf>,
+
+    /// Negative trust anchors (RFC 7646): domains (and everything below
+    /// them) that are never DNSSEC-validated.
+    #[serde(default)]
+    pub insecure_domains: Vec<String>,
+
+    /// Tolerance, in seconds, on RRSIG inception / expiration times.
+    #[serde(default = "default_dnssec_clock_skew_secs")]
+    pub dnssec_clock_skew_secs: u64,
+
+    /// Validate RSA/SHA-1 signatures (algorithms 5 and 7). Off: zones
+    /// signed only with them are treated as unsigned (Insecure).
+    #[serde(default)]
+    pub dnssec_allow_sha1: bool,
+
     #[serde(default = "default_true")]
     pub qname_minimization: bool,
 
@@ -301,6 +320,10 @@ fn default_stale_max_ttl() -> u32 {
 fn default_stale_answer_ttl() -> u32 {
     30 // RFC 8767 §5
 }
+fn default_dnssec_clock_skew_secs() -> u64 {
+    crate::dnssec::validator::DEFAULT_CLOCK_SKEW_SECS
+}
+
 fn default_true() -> bool {
     true
 }
@@ -363,6 +386,10 @@ impl Default for ResolverConfig {
         Self {
             forwarders: Vec::new(),
             dnssec: false,
+            trust_anchor_file: None,
+            insecure_domains: Vec::new(),
+            dnssec_clock_skew_secs: default_dnssec_clock_skew_secs(),
+            dnssec_allow_sha1: false,
             qname_minimization: true,
             max_recursion_depth: 30,
             forward_zones: Vec::new(),

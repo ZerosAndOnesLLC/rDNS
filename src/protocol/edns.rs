@@ -85,8 +85,22 @@ pub mod opt_code {
 
 /// Extended DNS Error info codes (RFC 8914 §4) that rDNS emits.
 pub mod ede {
+    /// 5 — DNSSEC Indeterminate: validation could not be completed.
+    pub const DNSSEC_INDETERMINATE: u16 = 5;
     /// 6 — DNSSEC Bogus.
     pub const DNSSEC_BOGUS: u16 = 6;
+    /// 7 — Signature Expired.
+    pub const SIGNATURE_EXPIRED: u16 = 7;
+    /// 8 — Signature Not Yet Valid.
+    pub const SIGNATURE_NOT_YET_VALID: u16 = 8;
+    /// 9 — DNSKEY Missing.
+    pub const DNSKEY_MISSING: u16 = 9;
+    /// 10 — RRSIGs Missing.
+    pub const RRSIGS_MISSING: u16 = 10;
+    /// 12 — NSEC Missing.
+    pub const NSEC_MISSING: u16 = 12;
+    /// 27 — Unsupported NSEC3 Iterations Value (RFC 9276).
+    pub const UNSUPPORTED_NSEC3_ITERATIONS: u16 = 27;
 }
 
 /// A single EDNS option — kept opaque at this layer. Typed wrappers for ECS,

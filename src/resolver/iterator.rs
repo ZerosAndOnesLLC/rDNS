@@ -1,4 +1,4 @@
-use super::context::QueryCtx;
+use super::context::{Fetch, QueryCtx};
 use super::delegation::{DelegationCache, ZoneServers};
 use super::transport::{self, QueryFlags};
 use crate::protocol::message::Message;
@@ -256,7 +256,7 @@ async fn resolve_ns_addresses(
 ) -> anyhow::Result<Vec<SocketAddr>> {
     let mut last_error = None;
     for ns in ns_names.iter().take(MAX_GLUELESS_NS_TRIED) {
-        if ctx.is_resolving(&(ns.clone(), RecordType::A, RecordClass::IN)) {
+        if ctx.is_resolving(&(ns.clone(), RecordType::A, RecordClass::IN, Fetch::Validated)) {
             tracing::debug!(ns = %ns, "Skipping NS whose address lookup is already in progress (cycle)");
             continue;
         }

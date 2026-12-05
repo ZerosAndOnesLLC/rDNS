@@ -53,7 +53,9 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         .collect();
 
     // Create DNSSEC validator
-    let dnssec_validator = DnssecValidator::new(cfg.resolver.dnssec);
+    let dnssec_validator = DnssecValidator::with_settings(
+        crate::dnssec::validator::ValidatorSettings::from_config(&cfg.resolver)?,
+    );
 
     // Resolver uses the cache's stale-answer TTL regardless of whether
     // serve-stale is on — if the cache has no stale entries, the resolver
