@@ -1,80 +1,65 @@
-use super::algorithms::{Algorithm, DnskeyData};
+use super::algorithms::{Algorithm, DigestType};
+use super::crypto::ds_matches;
+use super::records::{Dnskey, Ds};
+use crate::protocol::name::DnsName;
 
-/// Root trust anchor keys (DS digests), from
+/// Root trust anchors (DS digests), from
 /// <https://data.iana.org/root-anchors/root-anchors.xml>.
 ///
 /// Not yet used: rDNS does not perform DNSSEC validation
 /// (see `dnssec::VALIDATION_IMPLEMENTED`). RFC 5011 rollover is not
 /// implemented either; update this list when IANA publishes a new KSK.
 pub fn root_trust_anchors() -> Vec<TrustAnchor> {
-    vec![
+    [
         // Root KSK-2017 (Key Tag 20326), valid from 2017-02-02
-        TrustAnchor {
-            key_tag: 20326,
-            algorithm: Algorithm::RsaSha256,
-            digest_hex: "E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D"
-                .to_string(),
-        },
+        (
+            20326,
+            "E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D",
+        ),
         // Root KSK-2024 (Key Tag 38696), valid from 2024-07-18
-        TrustAnchor {
-            key_tag: 38696,
-            algorithm: Algorithm::RsaSha256,
-            digest_hex: "683D2D0ACB8C9B712A1948B27F741219298D0A450D612C483AF444A4C0FB2B16"
-                .to_string(),
-        },
+        (
+            38696,
+            "683D2D0ACB8C9B712A1948B27F741219298D0A450D612C483AF444A4C0FB2B16",
+        ),
     ]
+    .into_iter()
+    .map(|(key_tag, hex)| TrustAnchor {
+        owner: DnsName::root(),
+        ds: Ds {
+            key_tag,
+            algorithm: Algorithm::RsaSha256,
+            digest_type: DigestType::Sha256,
+            digest: decode_hex(hex),
+        },
+    })
+    .collect()
 }
 
-/// A trust anchor — a known-good DNSKEY or DS digest for the root zone.
+/// Decode a compile-time hex constant (panics on bad input, which the
+/// tests would catch before any build ships).
+fn decode_hex(hex: &str) -> Vec<u8> {
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("valid hex constant"))
+        .collect()
+}
+
+/// A trust anchor: a DS record for a zone that is trusted without a parent.
 #[derive(Debug, Clone)]
 pub struct TrustAnchor {
-    pub key_tag: u16,
-    pub algorithm: Algorithm,
-    /// SHA-256 digest of the DNSKEY (hex-encoded)
-    pub digest_hex: String,
+    pub owner: DnsName,
+    pub ds: Ds,
 }
 
 impl TrustAnchor {
-    /// Verify that a DNSKEY matches this trust anchor.
-    pub fn matches_key(&self, key: &DnskeyData) -> bool {
-        if key.key_tag() != self.key_tag {
-            return false;
-        }
-        if key.algorithm != self.algorithm {
-            return false;
-        }
-        // Verify the key is a KSK
-        if !key.is_ksk() {
-            return false;
-        }
-        // Verify the public key has reasonable length for the algorithm
-        // RSA-2048 keys are ~256 bytes, RSA-4096 are ~512 bytes
-        match key.algorithm {
-            Algorithm::RsaSha256 | Algorithm::RsaSha512 => {
-                if key.public_key.len() < 128 || key.public_key.len() > 1024 {
-                    return false;
-                }
-            }
-            Algorithm::EcdsaP256Sha256 => {
-                if key.public_key.len() != 64 {
-                    return false;
-                }
-            }
-            Algorithm::EcdsaP384Sha384 => {
-                if key.public_key.len() != 96 {
-                    return false;
-                }
-            }
-            Algorithm::Ed25519 => {
-                if key.public_key.len() != 32 {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-        // NOTE: Full digest verification requires SHA-256 computation.
-        // This will be implemented when cryptographic DNSSEC validation is added.
-        true
+    /// Whether `key` (published at this anchor's owner) is the key the
+    /// anchor names: matching key tag, algorithm and DS digest, and a zone
+    /// key that is not revoked.
+    pub fn matches_key(&self, key: &Dnskey) -> bool {
+        key.protocol == super::algorithms::DNSKEY_PROTOCOL
+            && key.is_zone_key()
+            && !key.is_revoked()
+            && ds_matches(&self.ds, &self.owner, key)
     }
 }
 
@@ -95,17 +80,58 @@ pub enum ValidationStatus {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_root_trust_anchors() {
-        let anchors = root_trust_anchors();
-        let tags: Vec<u16> = anchors.iter().map(|a| a.key_tag).collect();
-        // KSK-2017 and KSK-2024 must both be present.
-        assert!(tags.contains(&20326), "missing root KSK-2017");
-        assert!(tags.contains(&38696), "missing root KSK-2024");
-        for a in &anchors {
-            assert_eq!(a.algorithm, Algorithm::RsaSha256);
-            assert_eq!(a.digest_hex.len(), 64, "SHA-256 digest must be 32 bytes");
-            assert!(a.digest_hex.chars().all(|c| c.is_ascii_hexdigit()));
+    /// The root KSKs as published in the root zone (`dig . DNSKEY`).
+    const ROOT_KSKS: [&str; 2] = [
+        "AwEAAaz/tAm8yTn4Mfeh5eyI96WSVexTBAvkMgJzkKTOiW1vkIbzxeF3+/4RgWOq7HrxRixHlFlExOLAJr5emLvN7SWXgnLh4+B5xQlNVz8Og8kvArMtNROxVQuCaSnIDdD5LKyWbRd2n9WGe2R8PzgCmr3EgVLrjyBxWezF0jLHwVN8efS3rCj/EWgvIWgb9tarpVUDK/b58Da+sqqls3eNbuv7pr+eoZG+SrDK6nWeL3c6H5Apxz7LjVc1uTIdsIXxuOLYA4/ilBmSVIzuDWfdRUfhHdY6+cn8HFRm+2hM8AnXGXws9555KrUB5qihylGa8subX2Nn6UwNR1AkUTV74bU=",
+        "AwEAAa96jeuknZlaeSrvyAJj6ZHv28hhOKkx3rLGXVaC6rXTsDc449/cidltpkyGwCJNnOAlFNKF2jBosZBU5eeHspaQWOmOElZsjICMQMC3aeHbGiShvZsx4wMYSjH8e7Vrhbu6irwCzVBApESjbUdpWWmEnhathWu1jo+siFUiRAAxm9qyJNg/wOZqqzL/dL/q8PkcRU5oUKEpUge71M3ej2/7CPqpdVwuMoTvoB+ZOT4YeGyxMvHmbrxlFzGOHOijtzN+u1TQNatX2XBuzZNQ1K+s2CXkPIZo7s6JgZyvaBevYtxPvYLw4z9mR7K2vaF18UYH9Z9GNUUeayffKC73PYc=",
+    ];
+
+    fn root_ksk(b64: &str) -> Dnskey {
+        Dnskey {
+            flags: 257,
+            protocol: 3,
+            algorithm: Algorithm::RsaSha256,
+            public_key: crate::dnssec::test_util::base64(b64),
         }
+    }
+
+    #[test]
+    fn root_anchors_match_the_published_root_ksks() {
+        let anchors = root_trust_anchors();
+        let mut tags: Vec<u16> = anchors.iter().map(|a| a.ds.key_tag).collect();
+        tags.sort_unstable();
+        assert_eq!(tags, [20326, 38696], "KSK-2017 and KSK-2024");
+        for b64 in ROOT_KSKS {
+            let key = root_ksk(b64);
+            let matching: Vec<_> = anchors.iter().filter(|a| a.matches_key(&key)).collect();
+            assert_eq!(matching.len(), 1, "key tag {}", key.key_tag());
+            assert_eq!(matching[0].ds.key_tag, key.key_tag());
+            // The anchors are 2048-bit RSA keys we can actually verify with.
+            assert!(crate::dnssec::crypto::PublicKey::from_dnskey(&key, false).is_ok());
+        }
+    }
+
+    #[test]
+    fn anchor_rejects_altered_revoked_or_non_zone_keys() {
+        let anchor = &root_trust_anchors()[0];
+        let good = root_ksk(ROOT_KSKS[0]);
+        let good = if anchor.matches_key(&good) {
+            good
+        } else {
+            root_ksk(ROOT_KSKS[1])
+        };
+        assert!(anchor.matches_key(&good));
+        let mut altered = good.clone();
+        *altered.public_key.last_mut().unwrap() ^= 1;
+        assert!(!anchor.matches_key(&altered));
+        let mut revoked = good.clone();
+        revoked.flags |= super::super::algorithms::DNSKEY_FLAG_REVOKE;
+        assert!(!anchor.matches_key(&revoked));
+        let mut not_zone = good.clone();
+        not_zone.flags &= !super::super::algorithms::DNSKEY_FLAG_ZONE_KEY;
+        assert!(!anchor.matches_key(&not_zone));
+        let mut bad_protocol = good;
+        bad_protocol.protocol = 2;
+        assert!(!anchor.matches_key(&bad_protocol));
     }
 }

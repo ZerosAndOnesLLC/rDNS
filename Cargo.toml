@@ -34,6 +34,9 @@ anyhow = "1"
 dashmap = "6"
 # aws-lc-rs is the only rustls provider compiled in (sqlx uses it too), and
 # `prefer-post-quantum` (a rustls default) offers X25519MLKEM768 first.
+# Also used directly for DNSSEC signature verification and digests (same
+# library rustls already links, so no extra crypto code is compiled).
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "alloc"] }
 rustls = "0.23"
 tokio-rustls = "0.26"
 rustls-pki-types = { version = "1.16", features = ["std"] }

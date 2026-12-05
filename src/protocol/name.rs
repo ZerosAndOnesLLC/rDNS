@@ -279,6 +279,16 @@ impl DnsName {
         buf.push(0); // Root label
     }
 
+    /// Encode this name uncompressed with every label lowercased: the DNSSEC
+    /// canonical wire form (RFC 4034 §6.2).
+    pub fn encode_canonical(&self, buf: &mut Vec<u8>) {
+        for label in &self.labels {
+            buf.push(label.len() as u8);
+            buf.extend(label.iter().map(u8::to_ascii_lowercase));
+        }
+        buf.push(0);
+    }
+
     /// Encode this name with RFC 1035 §4.1.4 label compression, consulting
     /// and updating `map`. Suffixes of this name that already appear in
     /// `map` become 2-byte back-pointers; every new prefix-suffix encoded
