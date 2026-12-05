@@ -1,7 +1,7 @@
 //! Denial-of-existence proofs for DS: is a name a secure delegation, an
 //! insecure one, or no delegation at all? (RFC 4035 §5.2, RFC 5155 §8.6,
-//! RFC 6840 §4.1/§4.4; plan C2/H4.) Phase 4 builds the general NXDOMAIN /
-//! NODATA / wildcard proofs on the same helpers.
+//! RFC 6840 §4.1/§4.4; plan C2/H4.) The general NXDOMAIN / NODATA /
+//! wildcard proofs in `negative.rs` share the helpers here.
 //!
 //! Every NSEC/NSEC3 passed in must already have had its RRSIG verified
 //! against the keys of the zone that holds the name.
@@ -93,14 +93,14 @@ fn nsec_no_ds(name: &DnsName, zone: &DnsName, nsecs: &[(DnsName, Nsec)]) -> DsPr
 
 /// Whether the NSEC `owner → next` covers `name` (owner < name < next in
 /// canonical order; the last NSEC wraps to the zone apex).
-fn covers(owner: &DnsName, next: &DnsName, zone: &DnsName, name: &DnsName) -> bool {
+pub(super) fn covers(owner: &DnsName, next: &DnsName, zone: &DnsName, name: &DnsName) -> bool {
     if name_cmp(owner, name) != Ordering::Less {
         return false;
     }
     next == zone || name_cmp(name, next) == Ordering::Less
 }
 
-fn is_ancestor_delegation(
+pub(super) fn is_ancestor_delegation(
     owner: &DnsName,
     name: &DnsName,
     types: &super::records::TypeBitmap,
@@ -130,49 +130,17 @@ fn nsec3_no_ds(
     nsec3s: &[(DnsName, Nsec3)],
     take_hash: &dyn Fn() -> bool,
 ) -> DsProof {
-    // Usable records of this zone (RFC 5155 §8.1–8.2: ignore unknown hash
-    // algorithms and flags), with their owner hash decoded.
-    let records: Vec<(Vec<u8>, &Nsec3)> = nsec3s
-        .iter()
-        .filter(|(owner, n)| n.is_usable() && owner.trim_left(1).as_ref() == Some(zone))
-        .filter_map(|(owner, n)| Some((nsec3::owner_hash(owner)?, n)))
-        .collect();
-    let Some((_, first)) = records.first() else {
-        return DsProof::NotProven;
-    };
-    let (salt, iterations) = (first.salt.clone(), first.iterations);
-    if iterations > NSEC3_SERVFAIL_ITERATIONS {
-        return DsProof::TooManyIterations { servfail: true };
-    }
-    if iterations > NSEC3_INSECURE_ITERATIONS {
-        return DsProof::TooManyIterations { servfail: false };
-    }
-    // Only records with the zone's parameters take part.
-    let records: Vec<&(Vec<u8>, &Nsec3)> = records
-        .iter()
-        .filter(|(_, n)| n.salt == salt && n.iterations == iterations)
-        .collect();
-    let hash = |n: &DnsName| -> Option<[u8; NSEC3_HASH_LEN]> {
-        take_hash().then(|| nsec3::hash(n, &salt, iterations))
-    };
-    let matching = |h: &[u8]| {
-        records
-            .iter()
-            .find(|(owner, _)| owner == h)
-            .map(|(_, n)| *n)
-    };
-    let covering = |h: &[u8]| {
-        records
-            .iter()
-            .find(|(owner, n)| hash_covers(owner, &n.next_hashed, h))
-            .map(|(_, n)| *n)
+    let chain = match Nsec3Chain::new(zone, nsec3s, take_hash) {
+        Ok(Some(chain)) => chain,
+        Ok(None) => return DsProof::NotProven,
+        Err(TooManyIterations { servfail }) => return DsProof::TooManyIterations { servfail },
     };
 
     // A record for the name itself: NODATA for DS.
-    let Some(h) = hash(name) else {
+    let Some(h) = chain.hash(name) else {
         return DsProof::NotProven;
     };
-    if let Some(n) = matching(&h) {
+    if let Some(n) = chain.matching(&h) {
         return nodata_bits(
             n.types.contains(RecordType::DS),
             n.types.contains(RecordType::SOA),
@@ -180,41 +148,138 @@ fn nsec3_no_ds(
             n.types.contains(RecordType::NS),
         );
     }
-
-    // Closest encloser proof (RFC 5155 §8.3): the nearest ancestor with a
-    // matching record, and a record covering the next-closer name.
-    let mut next_closer = name.clone();
-    let mut ancestor = name.trim_left(1);
-    while let Some(candidate) = ancestor {
-        if !candidate.is_subdomain_of(zone) {
-            break;
-        }
-        let Some(ch) = hash(&candidate) else {
-            return DsProof::NotProven;
-        };
-        if let Some(encloser) = matching(&ch) {
-            // A closest encloser that is a delegation (NS, no SOA) only
-            // speaks for the parent side of that cut (RFC 6840 §4.1), and
-            // a DNAME there redirects everything below (RFC 5155 §8.3).
-            let types = &encloser.types;
-            if (types.contains(RecordType::NS) && !types.contains(RecordType::SOA))
-                || types.contains(RecordType::DNAME)
-            {
-                return DsProof::NotProven;
-            }
-            let Some(nh) = hash(&next_closer) else {
-                return DsProof::NotProven;
-            };
-            return match covering(&nh) {
-                Some(span) if span.opt_out() => DsProof::OptOut,
-                Some(_) => DsProof::NameMissing,
-                None => DsProof::NotProven,
-            };
-        }
-        next_closer = candidate.clone();
-        ancestor = candidate.trim_left(1);
+    match chain.closest_encloser(name) {
+        Some(ce) if ce.cover.opt_out() => DsProof::OptOut,
+        Some(_) => DsProof::NameMissing,
+        None => DsProof::NotProven,
     }
-    DsProof::NotProven
+}
+
+/// The NSEC3 chain uses more iterations than we process (RFC 9276 §3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TooManyIterations {
+    /// So many that the answer is SERVFAIL rather than Insecure.
+    pub servfail: bool,
+}
+
+/// The verified NSEC3 records of one zone that share the zone's hash
+/// parameters, with their owner hashes decoded. Hashing draws on the
+/// query's NSEC3 hash budget; once it is spent every lookup fails.
+pub(super) struct Nsec3Chain<'a> {
+    zone: &'a DnsName,
+    records: Vec<(Vec<u8>, &'a Nsec3)>,
+    salt: Vec<u8>,
+    iterations: u16,
+    take_hash: &'a dyn Fn() -> bool,
+}
+
+/// An NSEC3 closest encloser proof (RFC 5155 §8.3).
+pub(super) struct ClosestEncloser<'a> {
+    pub encloser: DnsName,
+    /// The record covering the next closer name (the name one label
+    /// longer than the encloser, towards the name).
+    pub cover: &'a Nsec3,
+}
+
+impl<'a> Nsec3Chain<'a> {
+    /// `Ok(None)`: no usable records. Records with an unknown hash
+    /// algorithm or flags are ignored (RFC 5155 §8.1–8.2); so are records
+    /// whose salt / iterations differ from the first usable one.
+    pub(super) fn new(
+        zone: &'a DnsName,
+        nsec3s: &'a [(DnsName, Nsec3)],
+        take_hash: &'a dyn Fn() -> bool,
+    ) -> Result<Option<Self>, TooManyIterations> {
+        let usable: Vec<(Vec<u8>, &Nsec3)> = nsec3s
+            .iter()
+            .filter(|(owner, n)| n.is_usable() && owner.trim_left(1).as_ref() == Some(zone))
+            .filter_map(|(owner, n)| Some((nsec3::owner_hash(owner)?, n)))
+            .collect();
+        let Some((_, first)) = usable.first() else {
+            return Ok(None);
+        };
+        let (salt, iterations) = (first.salt.clone(), first.iterations);
+        if iterations > NSEC3_SERVFAIL_ITERATIONS {
+            return Err(TooManyIterations { servfail: true });
+        }
+        if iterations > NSEC3_INSECURE_ITERATIONS {
+            return Err(TooManyIterations { servfail: false });
+        }
+        let records = usable
+            .into_iter()
+            .filter(|(_, n)| n.salt == salt && n.iterations == iterations)
+            .collect();
+        Ok(Some(Self {
+            zone,
+            records,
+            salt,
+            iterations,
+            take_hash,
+        }))
+    }
+
+    /// The hash of `name`, or `None` once the hash budget is spent.
+    pub(super) fn hash(&self, name: &DnsName) -> Option<[u8; NSEC3_HASH_LEN]> {
+        (self.take_hash)().then(|| nsec3::hash(name, &self.salt, self.iterations))
+    }
+
+    /// The record whose owner hash is `h`.
+    pub(super) fn matching(&self, h: &[u8]) -> Option<&'a Nsec3> {
+        self.records
+            .iter()
+            .find(|(owner, _)| owner == h)
+            .map(|(_, n)| *n)
+    }
+
+    /// The record whose span covers `h`.
+    pub(super) fn covering(&self, h: &[u8]) -> Option<&'a Nsec3> {
+        self.records
+            .iter()
+            .find(|(owner, n)| hash_covers(owner, &n.next_hashed, h))
+            .map(|(_, n)| *n)
+    }
+
+    /// The record covering `name`'s hash.
+    pub(super) fn covers_name(&self, name: &DnsName) -> Option<&'a Nsec3> {
+        self.covering(&self.hash(name)?)
+    }
+
+    /// The record matching `name`'s hash.
+    pub(super) fn matches_name(&self, name: &DnsName) -> Option<&'a Nsec3> {
+        self.matching(&self.hash(name)?)
+    }
+
+    /// Closest encloser proof for a name that has no record of its own:
+    /// the nearest ancestor with a matching record, and a record covering
+    /// the next closer name. An encloser that is a delegation (NS without
+    /// SOA) only speaks for the parent side of that cut (RFC 6840 §4.1),
+    /// and a DNAME there redirects everything below (RFC 5155 §8.3), so
+    /// neither proves anything about names below it.
+    pub(super) fn closest_encloser(&self, name: &DnsName) -> Option<ClosestEncloser<'a>> {
+        let mut next_closer = name.clone();
+        let mut ancestor = name.trim_left(1);
+        while let Some(candidate) = ancestor {
+            if !candidate.is_subdomain_of(self.zone) {
+                return None;
+            }
+            if let Some(encloser) = self.matching(&self.hash(&candidate)?) {
+                let types = &encloser.types;
+                if (types.contains(RecordType::NS) && !types.contains(RecordType::SOA))
+                    || types.contains(RecordType::DNAME)
+                {
+                    return None;
+                }
+                let cover = self.covers_name(&next_closer)?;
+                return Some(ClosestEncloser {
+                    encloser: candidate,
+                    cover,
+                });
+            }
+            next_closer = candidate.clone();
+            ancestor = candidate.trim_left(1);
+        }
+        None
+    }
 }
 
 /// Whether the NSEC3 `owner → next` covers hash `h` (owner < h < next,

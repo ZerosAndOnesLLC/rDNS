@@ -24,8 +24,13 @@ use tokio::sync::{OnceCell, watch};
 /// how long bad data is remembered; short so a fixed zone recovers fast).
 const BOGUS_TTL: u32 = 60;
 
+#[path = "answer.rs"]
+mod answer;
 #[path = "chain.rs"]
 mod chain;
+
+/// Longest CNAME chain followed for one query (recursion and DNS64).
+const MAX_CNAME_HOPS: usize = 8;
 
 /// A resolution result with its DNSSEC validation status.
 #[derive(Clone)]
@@ -268,7 +273,6 @@ impl Resolver {
     ) -> Option<Vec<crate::protocol::record::ResourceRecord>> {
         use crate::protocol::rdata::RData;
 
-        const MAX_CNAME_HOPS: usize = 8;
         let mut chain: Vec<crate::protocol::record::ResourceRecord> = Vec::new();
         let mut qname = name.clone();
 
@@ -570,7 +574,9 @@ impl Resolver {
             });
         }
 
-        let verdict = Box::pin(self.validate_answer(ctx, name, *rtype, *rclass, &message)).await;
+        let mut message = message;
+        let verdict =
+            Box::pin(self.validate_answer(ctx, name, *rtype, *rclass, &mut message)).await;
         let cache_key = CacheKey::new(name.clone(), *rtype, *rclass);
         if verdict.status == ValidationStatus::Bogus {
             let ede = verdict.ede.unwrap_or(edns::ede::DNSSEC_BOGUS);
@@ -625,29 +631,40 @@ impl Resolver {
         }
 
         let params = self.iter_params();
-        let response = super::iterator::iterate(name, rtype, &params, self, ctx).await?;
+        let mut merged = super::iterator::iterate(name, rtype, &params, self, ctx).await?;
 
-        // Handle CNAME chains
-        if let Some(cname_target) = super::iterator::follow_cnames(&response, name, rtype) {
-            tracing::debug!(
-                original = %name,
-                cname = %cname_target,
-                "Following CNAME"
-            );
-            let cname_response =
-                super::iterator::iterate(&cname_target, rtype, &params, self, ctx).await?;
-
-            let mut merged = response;
-            for answer in cname_response.answers {
+        // Follow CNAME chains across zones, one iteration per hop. The end
+        // of the chain decides the rcode and the negative-answer authority
+        // (RFC 6604); denial records of earlier hops stay, since wildcard
+        // links need them for validation.
+        let mut followed: Vec<DnsName> = Vec::new();
+        while let Some(target) = super::iterator::follow_cnames(&merged, name, rtype) {
+            if followed.contains(&target) || followed.len() >= MAX_CNAME_HOPS {
+                break;
+            }
+            tracing::debug!(original = %name, cname = %target, "Following CNAME");
+            let next = super::iterator::iterate(&target, rtype, &params, self, ctx).await?;
+            followed.push(target);
+            for answer in next.answers {
                 if !merged.answers.contains(&answer) {
                     merged.answers.push(answer);
                 }
             }
-            merged.header.an_count = merged.answers.len() as u16;
-            return Ok(merged);
+            let earlier: Vec<_> = std::mem::take(&mut merged.authority)
+                .into_iter()
+                .filter(is_denial_record)
+                .collect();
+            merged.authority = next.authority;
+            for rr in earlier {
+                if !merged.authority.contains(&rr) {
+                    merged.authority.push(rr);
+                }
+            }
+            merged.header.rcode = next.header.rcode;
         }
-
-        Ok(response)
+        merged.header.an_count = merged.answers.len() as u16;
+        merged.header.ns_count = merged.authority.len() as u16;
+        Ok(merged)
     }
 
     fn iter_params(&self) -> IterParams<'_> {
@@ -731,24 +748,36 @@ impl Resolver {
         // build VM ("Address family for host not supported" from
         // pkg.FreeBSD.org despite a perfectly fine upstream reply).
         let query_name = &key.name;
+        // DNAMEs redirect chain names below their owner (RFC 6672): the
+        // DNAME itself and the name it synthesizes are part of the chain.
+        let mut dname_owners: std::collections::HashSet<DnsName> = std::collections::HashSet::new();
         let chain_names: std::collections::HashSet<DnsName> = {
+            use crate::protocol::rdata::RData;
             let mut set = std::collections::HashSet::new();
             set.insert(query_name.clone());
             // Walk to a fixed point — answers may be in any order so a single
             // pass isn't enough. Bounded by the answer count, so cheap.
             loop {
-                let mut grew = false;
+                let mut found: Vec<DnsName> = Vec::new();
                 for rr in &response.answers {
-                    if !set.contains(&rr.name) {
-                        continue;
-                    }
-                    if let crate::protocol::rdata::RData::CNAME(target) = &rr.rdata
-                        && set.insert(target.clone())
-                    {
-                        grew = true;
+                    match &rr.rdata {
+                        RData::CNAME(target) if set.contains(&rr.name) => {
+                            found.push(target.clone());
+                        }
+                        RData::DNAME(target) => {
+                            for name in &set {
+                                if let Some(s) = answer::dname_substitute(name, &rr.name, target) {
+                                    dname_owners.insert(rr.name.clone());
+                                    found.push(s);
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                if !grew {
+                let before = set.len();
+                set.extend(found);
+                if set.len() == before {
                     break;
                 }
             }
@@ -757,7 +786,11 @@ impl Resolver {
         let answers: Vec<_> = response
             .answers
             .iter()
-            .filter(|rr| chain_names.contains(&rr.name) || is_in_bailiwick(&rr.name, query_name))
+            .filter(|rr| {
+                chain_names.contains(&rr.name)
+                    || dname_owners.contains(&rr.name)
+                    || is_in_bailiwick(&rr.name, query_name)
+            })
             .cloned()
             .collect();
         let authority: Vec<_> = response
@@ -1017,6 +1050,18 @@ fn signature_ttl_ceiling<'a>(
         .min()
 }
 
+/// NSEC / NSEC3 records and the RRSIGs over them.
+fn is_denial_record(rr: &crate::protocol::record::ResourceRecord) -> bool {
+    use crate::dnssec::records::Rrsig;
+    use crate::protocol::rdata::RData;
+    match rr.rtype {
+        RecordType::NSEC | RecordType::NSEC3 => true,
+        RecordType::RRSIG => matches!(&rr.rdata, RData::Raw { data, .. }
+            if Rrsig::parse(data).is_ok_and(|s| matches!(s.type_covered, RecordType::NSEC | RecordType::NSEC3))),
+        _ => false,
+    }
+}
+
 /// Check if a record name is in-bailiwick for the query.
 /// A record is in-bailiwick if it's the query name itself, or a parent/ancestor of it.
 fn is_in_bailiwick(record_name: &DnsName, query_name: &DnsName) -> bool {
@@ -1070,6 +1115,10 @@ mod lab_tests;
 #[cfg(test)]
 #[path = "chain_tests.rs"]
 mod chain_tests;
+
+#[cfg(test)]
+#[path = "answer_tests.rs"]
+mod answer_tests;
 
 #[cfg(test)]
 mod tests {

@@ -8,6 +8,7 @@ pub mod denial;
 pub mod key_cache;
 #[cfg(test)]
 pub(crate) mod lab;
+pub mod negative;
 #[allow(dead_code)]
 pub mod nsec3;
 #[cfg(test)]

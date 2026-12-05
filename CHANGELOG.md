@@ -52,6 +52,10 @@ All notable changes to rDNS are documented in this file. The format is based on
   name (lame / upward referrals) instead of bouncing until the depth limit.
 - Answers from authoritative servers are now checked against the question
   that was asked (name, type, class), not only the query ID.
+- Iterative resolution follows CNAME chains across several zones (up to 8
+  hops) instead of one, and a chain that ends in a missing name now answers
+  NXDOMAIN with the chain (RFC 6604) instead of NOERROR. Cached answers keep
+  DNAME redirects and the names they synthesize.
 - Building with `--features postgres` no longer makes the DNS-over-TLS listener
   panic at startup. sqlx pulled in rustls' `ring` provider next to the default
   `aws-lc-rs` one, and with two providers compiled rustls cannot choose one.

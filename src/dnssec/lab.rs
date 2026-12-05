@@ -4,7 +4,8 @@
 //! from the lab root with the lab root's DS as its only trust anchor.
 //!
 //! Test-only. Zones are deliberately simple: one nameserver per zone
-//! (`ns.<zone>`, glue in the parent), no wildcard synthesis yet (Phase 4).
+//! (`ns.<zone>`, glue in the parent). Serves CNAME, DNAME (with the
+//! synthesized CNAME) and wildcard expansions with their proofs.
 
 use super::algorithms::{Algorithm, DigestType};
 use super::canonical::{self, name_cmp, rrsig_label_count};
@@ -262,11 +263,17 @@ fn rsa_public_der(der: &[u8]) -> (Vec<u8>, Vec<u8>) {
 
 // ----------------------------------------------------------------- NSEC3
 
-fn nsec3_rdata(flags: u8, iterations: u16, next: &[u8], types: &TypeBitmap) -> Vec<u8> {
+fn nsec3_rdata(
+    flags: u8,
+    iterations: u16,
+    salt: &[u8],
+    next: &[u8],
+    types: &TypeBitmap,
+) -> Vec<u8> {
     let mut d = vec![1, flags];
     d.extend_from_slice(&iterations.to_be_bytes());
-    d.push(NSEC3_SALT.len() as u8);
-    d.extend_from_slice(NSEC3_SALT);
+    d.push(salt.len() as u8);
+    d.extend_from_slice(salt);
     d.push(next.len() as u8);
     d.extend_from_slice(next);
     d.extend_from_slice(types.as_wire());
@@ -280,11 +287,22 @@ pub fn nsec3_chain(
     iterations: u16,
     opt_out: bool,
 ) -> Vec<(DnsName, Nsec3)> {
+    nsec3_chain_salted(zone, names, NSEC3_SALT, iterations, opt_out)
+}
+
+/// [`nsec3_chain`] with a chosen salt.
+pub fn nsec3_chain_salted(
+    zone: &DnsName,
+    names: &[(&str, &[RecordType])],
+    salt: &[u8],
+    iterations: u16,
+    opt_out: bool,
+) -> Vec<(DnsName, Nsec3)> {
     let owners: Vec<(DnsName, Vec<RecordType>)> = names
         .iter()
         .map(|(name, t)| (n(name), t.to_vec()))
         .collect();
-    build_nsec3(zone, &owners, iterations, opt_out)
+    build_nsec3(zone, &owners, salt, iterations, opt_out)
         .into_iter()
         .map(|r| {
             let RData::Raw { data, .. } = &r.rdata else {
@@ -298,12 +316,13 @@ pub fn nsec3_chain(
 fn build_nsec3(
     zone: &DnsName,
     owners: &[(DnsName, Vec<RecordType>)],
+    salt: &[u8],
     iterations: u16,
     opt_out: bool,
 ) -> Vec<ResourceRecord> {
     let mut hashed: Vec<([u8; 20], &Vec<RecordType>)> = owners
         .iter()
-        .map(|(name, types)| (nsec3::hash(name, NSEC3_SALT, iterations), types))
+        .map(|(name, types)| (nsec3::hash(name, salt, iterations), types))
         .collect();
     hashed.sort_by_key(|(h, _)| *h);
     let flags = u8::from(opt_out);
@@ -318,7 +337,13 @@ fn build_nsec3(
                 &owner,
                 RecordType::NSEC3,
                 TTL,
-                nsec3_rdata(flags, iterations, &next, &TypeBitmap::from_types(types)),
+                nsec3_rdata(
+                    flags,
+                    iterations,
+                    salt,
+                    &next,
+                    &TypeBitmap::from_types(types),
+                ),
             )
         })
         .collect()
@@ -366,6 +391,13 @@ pub struct ZoneSpec {
     pub corrupt_sigs: bool,
     /// Leave NSEC / NSEC3 out of responses (denial proofs stripped).
     pub omit_denial: bool,
+    /// Corrupt the signatures over these types only.
+    pub corrupt_types: Vec<RecordType>,
+    /// Synthesize DNAME CNAMEs pointing somewhere else.
+    pub forge_dname_cname: bool,
+    /// Answer this (existing) name from the wildcard: a wildcard
+    /// signature replayed for a name that has its own data.
+    pub replay_wildcard: Option<DnsName>,
 }
 
 impl ZoneSpec {
@@ -391,7 +423,32 @@ impl ZoneSpec {
             strip_answer_sigs: false,
             corrupt_sigs: false,
             omit_denial: false,
+            corrupt_types: Vec::new(),
+            forge_dname_cname: false,
+            replay_wildcard: None,
         }
+    }
+
+    /// Add a CNAME record.
+    pub fn cname(&mut self, owner: &str, target: &str) -> &mut Self {
+        self.records.push(rr(
+            &n(owner),
+            RecordType::CNAME,
+            TTL,
+            RData::CNAME(n(target)),
+        ));
+        self
+    }
+
+    /// Add a DNAME record.
+    pub fn dname(&mut self, owner: &str, target: &str) -> &mut Self {
+        self.records.push(rr(
+            &n(owner),
+            RecordType::DNAME,
+            TTL,
+            RData::DNAME(n(target)),
+        ));
+        self
     }
 
     /// Add an A record.
@@ -437,6 +494,8 @@ struct ServedZone {
     strip_sig_alg: Option<Algorithm>,
     strip_answer_sigs: bool,
     omit_denial: bool,
+    forge_dname_cname: bool,
+    replay_wildcard: Option<DnsName>,
 }
 
 fn is_dnssec_type(t: RecordType) -> bool {
@@ -481,6 +540,8 @@ fn sign_zone(spec: &ZoneSpec) -> ServedZone {
             strip_sig_alg: None,
             strip_answer_sigs: false,
             omit_denial: false,
+            forge_dname_cname: false,
+            replay_wildcard: None,
         };
     }
 
@@ -549,7 +610,7 @@ fn sign_zone(spec: &ZoneSpec) -> ServedZone {
                     anc = a.trim_left(1);
                 }
             }
-            records.extend(build_nsec3(zone, &all, iterations, opt_out));
+            records.extend(build_nsec3(zone, &all, NSEC3_SALT, iterations, opt_out));
         }
     }
 
@@ -585,8 +646,8 @@ fn sign_zone(spec: &ZoneSpec) -> ServedZone {
         };
         for key in signers {
             let mut sig = key.sign_rrset(zone, &set, set[0].ttl, inc, exp);
-            if spec.corrupt_sigs
-                && rtype != RecordType::DNSKEY
+            if ((spec.corrupt_sigs && rtype != RecordType::DNSKEY)
+                || spec.corrupt_types.contains(&rtype))
                 && let Some(b) = sig.signature.last_mut()
             {
                 *b ^= 0xFF;
@@ -605,6 +666,8 @@ fn sign_zone(spec: &ZoneSpec) -> ServedZone {
         strip_sig_alg: spec.strip_sig_alg,
         strip_answer_sigs: spec.strip_answer_sigs,
         omit_denial: spec.omit_denial,
+        forge_dname_cname: spec.forge_dname_cname,
+        replay_wildcard: spec.replay_wildcard.clone(),
     }
 }
 
@@ -814,6 +877,41 @@ impl ServedZone {
             return self.finish(resp, dnssec);
         }
 
+        // A DNAME above the name: the DNAME and the CNAME it synthesizes.
+        if let Some(d) = self
+            .records
+            .iter()
+            .filter(|r| r.rtype == RecordType::DNAME)
+            .filter(|r| qname.is_subdomain_of(&r.name) && *qname != r.name)
+            .max_by_key(|r| r.name.label_count())
+            .cloned()
+        {
+            let RData::DNAME(target) = &d.rdata else {
+                unreachable!()
+            };
+            resp.answers = self.with_sigs(&d.name, RecordType::DNAME);
+            let keep = qname.label_count() - d.name.label_count();
+            let mut labels: Vec<Vec<u8>> = qname.labels()[..keep].to_vec();
+            let target = if self.forge_dname_cname {
+                n("forged.invalid")
+            } else {
+                target.clone()
+            };
+            labels.extend(target.labels().iter().cloned());
+            if let Ok(synth) = DnsName::from_labels(&labels) {
+                resp.answers
+                    .push(rr(qname, RecordType::CNAME, d.ttl, RData::CNAME(synth)));
+            }
+            return self.finish(resp, dnssec);
+        }
+
+        let replay = self.replay_wildcard.as_ref() == Some(qname);
+        if (replay || !self.exists(qname))
+            && let Some((wild, ce)) = self.wildcard_for(qname)
+        {
+            return self.answer_from_wildcard(resp, qname, qtype, &wild, &ce, dnssec);
+        }
+
         let data = self.rrset(qname, qtype);
         let cname = self.rrset(qname, RecordType::CNAME);
         if !data.is_empty() {
@@ -833,6 +931,99 @@ impl ServedZone {
                 resp.header.rcode = Rcode::NxDomain;
                 if dnssec {
                     resp.authority.extend(self.nxdomain_proof(qname));
+                }
+            }
+        }
+        self.finish(resp, dnssec)
+    }
+
+    /// The wildcard that would answer `name` (`*.` + its closest
+    /// encloser), if the zone has one there.
+    fn wildcard_for(&self, name: &DnsName) -> Option<(DnsName, DnsName)> {
+        let mut ce = name.trim_left(1)?;
+        while !self.exists(&ce) {
+            ce = ce.trim_left(1)?;
+        }
+        let mut labels = vec![b"*".to_vec()];
+        labels.extend(ce.labels().iter().cloned());
+        let wild = DnsName::from_labels(&labels).ok()?;
+        self.records
+            .iter()
+            .any(|r| r.name == wild && !is_dnssec_type(r.rtype))
+            .then_some((wild, ce))
+    }
+
+    /// The NSEC covering `name` (the one before it in canonical order).
+    fn nsec_before(&self, name: &DnsName) -> Vec<ResourceRecord> {
+        self.records
+            .iter()
+            .filter(|r| r.rtype == RecordType::NSEC)
+            .filter(|r| name_cmp(&r.name, name) == std::cmp::Ordering::Less)
+            .max_by(|a, b| name_cmp(&a.name, &b.name))
+            .cloned()
+            .map(|r| self.signed(r))
+            .unwrap_or_default()
+    }
+
+    /// `name` one label below `ce`, towards `name`.
+    fn next_closer(name: &DnsName, ce: &DnsName) -> DnsName {
+        name.trim_left(name.label_count() - ce.label_count() - 1)
+            .unwrap()
+    }
+
+    /// A wildcard expansion (RFC 4592), or a wildcard NODATA, with the
+    /// proofs: no closer match, and (NODATA) no type at the wildcard.
+    fn answer_from_wildcard(
+        &self,
+        mut resp: Message,
+        qname: &DnsName,
+        qtype: RecordType,
+        wild: &DnsName,
+        ce: &DnsName,
+        dnssec: bool,
+    ) -> Message {
+        let source = if !self.rrset(wild, qtype).is_empty() {
+            Some(qtype)
+        } else if qtype != RecordType::CNAME && !self.rrset(wild, RecordType::CNAME).is_empty() {
+            Some(RecordType::CNAME)
+        } else {
+            None
+        };
+        let next_closer = Self::next_closer(qname, ce);
+        let mut proof = Vec::new();
+        if self.nsec3.is_none() {
+            proof.extend(self.nsec_before(qname));
+        } else if let Some(r) = self.nsec3_for(&next_closer, true) {
+            proof.extend(self.signed(r));
+        }
+        match source {
+            Some(t) => {
+                resp.answers = self
+                    .with_sigs(wild, t)
+                    .into_iter()
+                    .map(|mut r| {
+                        r.name = qname.clone();
+                        r
+                    })
+                    .collect();
+                if dnssec {
+                    resp.authority = proof;
+                }
+            }
+            None => {
+                resp.authority = self.with_sigs(&self.name, RecordType::SOA);
+                if dnssec {
+                    if self.nsec3.is_none() {
+                        proof.extend(self.with_sigs(wild, RecordType::NSEC));
+                    } else {
+                        for r in [self.nsec3_for(ce, false), self.nsec3_for(wild, false)]
+                            .into_iter()
+                            .flatten()
+                        {
+                            proof.extend(self.signed(r));
+                        }
+                    }
+                    resp.authority.extend(proof);
                 }
             }
         }

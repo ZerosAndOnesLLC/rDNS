@@ -12,9 +12,8 @@
 //! neither validated nor cached as answers) because the walk validates
 //! them itself.
 //!
-//! Phase 3 validates positive answers that are a single RRset. CNAME /
-//! DNAME chains, wildcard expansions and negative answers are Phase 4;
-//! until then they come out Indeterminate (never AD, never Bogus).
+//! Whole answers (chains, wildcards, denial of existence) are validated in
+//! `answer.rs`, one RRset at a time through [`Resolver::validate_rrset`].
 
 use super::*;
 use crate::dnssec::crypto::{self, KeyError, PublicKey};
@@ -36,11 +35,11 @@ pub(crate) struct Verdict {
 }
 
 impl Verdict {
-    fn of(status: ValidationStatus) -> Self {
+    pub(super) fn of(status: ValidationStatus) -> Self {
         Self { status, ede: None }
     }
 
-    fn bogus(ede: u16) -> Self {
+    pub(super) fn bogus(ede: u16) -> Self {
         Self {
             status: ValidationStatus::Bogus,
             ede: Some(ede),
@@ -49,10 +48,27 @@ impl Verdict {
 }
 
 /// Trust of the zone holding a name.
-enum Trust {
+pub(super) enum Trust {
     Secure(Arc<ZoneKeys>),
     Insecure,
     Bogus(u16),
+}
+
+/// One RRset's validation result.
+pub(super) struct RrsetResult {
+    pub verdict: Verdict,
+    /// For a wildcard expansion: the signing zone's keys and the wildcard
+    /// owner (`*.` + closest encloser). Needs a no-closer-match proof.
+    pub wildcard: Option<(Arc<ZoneKeys>, DnsName)>,
+}
+
+impl RrsetResult {
+    fn done(verdict: Verdict) -> Self {
+        Self {
+            verdict,
+            wildcard: None,
+        }
+    }
 }
 
 /// Key-cache lifetime of a Bogus chain result.
@@ -66,52 +82,15 @@ fn parse_raw<T>(rr: &ResourceRecord, parse: impl Fn(&[u8]) -> Option<T>) -> Opti
 }
 
 impl Resolver {
-    /// Validate a freshly fetched answer for `(name, rtype, rclass)`.
-    pub(crate) async fn validate_answer(
-        &self,
-        ctx: &QueryCtx,
-        name: &DnsName,
-        rtype: RecordType,
-        rclass: RecordClass,
-        message: &Message,
-    ) -> Verdict {
-        let v = &self.inner.dnssec_validator;
-        #[cfg(test)]
-        if let Some(status) = v.forced_status() {
-            return Verdict {
-                status,
-                ede: (status == ValidationStatus::Bogus).then_some(ede::DNSSEC_BOGUS),
-            };
-        }
-        if !v.is_enabled() || rclass != RecordClass::IN || v.nta_covers(name) {
-            return Verdict::of(ValidationStatus::Insecure);
-        }
-        if message.header.rcode != Rcode::NoError || message.answers.is_empty() {
-            return Verdict::of(ValidationStatus::Indeterminate); // Phase 4
-        }
-        let sets = verify::rrsets_with_sigs(&message.answers);
-        let [set] = sets.as_slice() else {
-            return Verdict::of(ValidationStatus::Indeterminate); // chains: Phase 4
-        };
-        if set.name() != name || set.rtype() != rtype {
-            return Verdict::of(ValidationStatus::Indeterminate);
-        }
-        match self.validate_rrset(ctx, set).await {
-            Ok(verdict) => verdict,
-            Err(e) => {
-                tracing::debug!(name = %name, rtype = %rtype, error = %e, "DNSSEC validation could not complete");
-                Verdict::bogus(ede::DNSSEC_INDETERMINATE)
-            }
-        }
-    }
-
     /// Validate one RRset: find the zone that signed it (or, unsigned, the
-    /// zone that holds it), and verify against that zone's keys.
-    async fn validate_rrset(
+    /// zone that holds it), and verify against that zone's keys. A
+    /// wildcard expansion comes back Secure with the zone's keys and the
+    /// wildcard owner: it still needs a no-closer-match proof.
+    pub(super) async fn validate_rrset(
         &self,
         ctx: &QueryCtx,
         set: &SignedRrset<'_>,
-    ) -> anyhow::Result<Verdict> {
+    ) -> anyhow::Result<RrsetResult> {
         let owner = set.name();
         if set.sigs.is_empty() {
             // DS lives in the parent zone.
@@ -121,12 +100,12 @@ impl Resolver {
                 owner.clone()
             };
             let (_, trust) = self.zone_trust(ctx, &holder).await?;
-            return Ok(match trust {
+            return Ok(RrsetResult::done(match trust {
                 Trust::Insecure => Verdict::of(ValidationStatus::Insecure),
                 // Stripped: signed zone, no signatures (plan M5).
                 Trust::Secure(_) => Verdict::bogus(ede::RRSIGS_MISSING),
                 Trust::Bogus(e) => Verdict::bogus(e),
-            });
+            }));
         }
 
         let Some(signer) = set
@@ -136,27 +115,20 @@ impl Resolver {
             .find(|s| owner.is_subdomain_of(s))
             .cloned()
         else {
-            return Ok(Verdict::bogus(ede::DNSSEC_BOGUS));
+            return Ok(RrsetResult::done(Verdict::bogus(ede::DNSSEC_BOGUS)));
         };
 
         for attempt in 0..2 {
-            let (zone, trust) = self.zone_trust(ctx, &signer).await?;
-            let keys = match trust {
-                Trust::Insecure => return Ok(Verdict::of(ValidationStatus::Insecure)),
-                Trust::Bogus(e) => return Ok(Verdict::bogus(e)),
-                Trust::Secure(keys) => keys,
+            let keys = match self.signer_keys(ctx, &signer).await? {
+                Ok(keys) => keys,
+                Err(verdict) => return Ok(RrsetResult::done(verdict)),
             };
-            if zone != signer {
-                // The signer is not a zone apex on the chain.
-                return Ok(Verdict::bogus(ede::DNSSEC_BOGUS));
-            }
             match self.verify(ctx, set, &keys) {
                 Ok(verified) => {
-                    return Ok(Verdict::of(if verified.wildcard.is_some() {
-                        ValidationStatus::Indeterminate // needs a proof: Phase 4
-                    } else {
-                        ValidationStatus::Secure
-                    }));
+                    return Ok(RrsetResult {
+                        verdict: Verdict::of(ValidationStatus::Secure),
+                        wildcard: verified.wildcard.map(|w| (keys, w)),
+                    });
                 }
                 Err(VerifyError::Budget) => {
                     anyhow::bail!("signature verification budget exhausted")
@@ -165,19 +137,36 @@ impl Resolver {
                     // Key rollover (plan H5): the cached keys may be stale.
                     // Re-fetch the zone's DNSKEYs once, rate-limited.
                     let keys_cache = self.inner.dnssec_validator.keys();
-                    if attempt == 0 && keys_cache.allow_refetch(&zone) {
-                        tracing::debug!(zone = %zone, error = ?e, "Signature failed with cached keys; re-fetching DNSKEY");
-                        keys_cache.remove(&zone);
+                    if attempt == 0 && keys_cache.allow_refetch(&signer) {
+                        tracing::debug!(zone = %signer, error = ?e, "Signature failed with cached keys; re-fetching DNSKEY");
+                        keys_cache.remove(&signer);
                         continue;
                     }
-                    return Ok(Verdict::bogus(e.ede()));
+                    return Ok(RrsetResult::done(Verdict::bogus(e.ede())));
                 }
             }
         }
-        Ok(Verdict::bogus(ede::DNSSEC_BOGUS))
+        Ok(RrsetResult::done(Verdict::bogus(ede::DNSSEC_BOGUS)))
     }
 
-    fn verify(
+    /// The keys of `signer`, which must be a secure zone apex on the chain
+    /// of trust; otherwise the verdict for anything it signed.
+    pub(super) async fn signer_keys(
+        &self,
+        ctx: &QueryCtx,
+        signer: &DnsName,
+    ) -> anyhow::Result<Result<Arc<ZoneKeys>, Verdict>> {
+        let (zone, trust) = self.zone_trust(ctx, signer).await?;
+        Ok(match trust {
+            Trust::Insecure => Err(Verdict::of(ValidationStatus::Insecure)),
+            Trust::Bogus(e) => Err(Verdict::bogus(e)),
+            // The signer is not a zone apex on the chain.
+            Trust::Secure(_) if zone != *signer => Err(Verdict::bogus(ede::DNSSEC_BOGUS)),
+            Trust::Secure(keys) => Ok(keys),
+        })
+    }
+
+    pub(super) fn verify(
         &self,
         ctx: &QueryCtx,
         set: &SignedRrset<'_>,
@@ -192,7 +181,7 @@ impl Resolver {
     /// Trust of the deepest zone at or above `target`, walking down from
     /// the closest trust anchor (plan: chain walk from the closest cached
     /// secure ancestor, DS at the parent, label by label).
-    async fn zone_trust(
+    pub(super) async fn zone_trust(
         &self,
         ctx: &QueryCtx,
         target: &DnsName,
