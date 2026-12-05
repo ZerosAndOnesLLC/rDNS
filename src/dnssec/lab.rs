@@ -398,6 +398,12 @@ pub struct ZoneSpec {
     /// Answer this (existing) name from the wildcard: a wildcard
     /// signature replayed for a name that has its own data.
     pub replay_wildcard: Option<DnsName>,
+    /// Extra DNSKEYs published (signed over) but never used to sign, e.g.
+    /// an undersized RSA key.
+    pub extra_dnskeys: Vec<Dnskey>,
+    /// Serve only the DNSKEYs with these key tags (an attacker trimming
+    /// the unauthenticated DNSKEY answer); RRSIGs are kept.
+    pub serve_dnskey_tags: Option<Vec<u16>>,
 }
 
 impl ZoneSpec {
@@ -426,6 +432,8 @@ impl ZoneSpec {
             corrupt_types: Vec::new(),
             forge_dname_cname: false,
             replay_wildcard: None,
+            extra_dnskeys: Vec::new(),
+            serve_dnskey_tags: None,
         }
     }
 
@@ -496,6 +504,7 @@ struct ServedZone {
     omit_denial: bool,
     forge_dname_cname: bool,
     replay_wildcard: Option<DnsName>,
+    serve_dnskey_tags: Option<Vec<u16>>,
 }
 
 fn is_dnssec_type(t: RecordType) -> bool {
@@ -542,11 +551,15 @@ fn sign_zone(spec: &ZoneSpec) -> ServedZone {
             omit_denial: false,
             forge_dname_cname: false,
             replay_wildcard: None,
+            serve_dnskey_tags: None,
         };
     }
 
     for key in &spec.keys {
         records.push(raw(zone, RecordType::DNSKEY, TTL, key.dnskey().to_rdata()));
+    }
+    for key in &spec.extra_dnskeys {
+        records.push(raw(zone, RecordType::DNSKEY, TTL, key.to_rdata()));
     }
 
     // Authoritative owners and their types (glue below cuts excluded).
@@ -668,6 +681,7 @@ fn sign_zone(spec: &ZoneSpec) -> ServedZone {
         omit_denial: spec.omit_denial,
         forge_dname_cname: spec.forge_dname_cname,
         replay_wildcard: spec.replay_wildcard.clone(),
+        serve_dnskey_tags: spec.serve_dnskey_tags.clone(),
     }
 }
 
@@ -916,6 +930,15 @@ impl ServedZone {
         let cname = self.rrset(qname, RecordType::CNAME);
         if !data.is_empty() {
             resp.answers = self.with_sigs(qname, qtype);
+            if qtype == RecordType::DNSKEY
+                && let Some(tags) = &self.serve_dnskey_tags
+            {
+                resp.answers.retain(|r| {
+                    r.rtype != RecordType::DNSKEY
+                        || matches!(&r.rdata, RData::Raw { data, .. }
+                            if Dnskey::parse(data).is_ok_and(|k| tags.contains(&k.key_tag())))
+                });
+            }
             if self.strip_answer_sigs && qtype != RecordType::DNSKEY {
                 resp.answers.retain(|r| r.rtype != RecordType::RRSIG);
             }

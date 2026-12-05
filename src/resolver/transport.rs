@@ -75,6 +75,23 @@ pub fn udp_oversized(len: usize) -> bool {
     len > usize::from(edns::runtime().udp_payload_size)
 }
 
+/// Build the OPT we attach to outbound queries. Payload size comes from
+/// the shared runtime so operators can retune without caring whether the
+/// number affects the listener, the resolver, or both. `dnssec_ok` is set
+/// only when this resolver validates: asking for DNSSEC data we don't
+/// verify just inflates answers (and invites mis-trusted data). No options
+/// yet; ECS / cookies land in later sub-phases of #75.
+pub(crate) fn outbound_query_edns(dnssec_ok: bool) -> edns::EdnsOpt {
+    edns::EdnsOpt {
+        udp_payload_size: edns::runtime().udp_payload_size,
+        extended_rcode: 0,
+        version: 0,
+        dnssec_ok,
+        z: 0,
+        options: Vec::new(),
+    }
+}
+
 /// Build an outbound query.
 pub fn build_query(id: u16, name: &DnsName, rtype: RecordType, flags: QueryFlags) -> Message {
     Message {
@@ -102,7 +119,7 @@ pub fn build_query(id: u16, name: &DnsName, rtype: RecordType, flags: QueryFlags
         answers: vec![],
         authority: vec![],
         additional: vec![],
-        edns: Some(super::outbound_query_edns(flags.dnssec_ok)),
+        edns: Some(outbound_query_edns(flags.dnssec_ok)),
     }
 }
 
@@ -577,5 +594,37 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(*seen.lock(), Some((true, true, true)));
+    }
+}
+
+#[cfg(test)]
+mod outbound_edns_tests {
+    use super::*;
+
+    #[test]
+    fn outbound_edns_matches_runtime() {
+        let opt = outbound_query_edns(false);
+        assert_eq!(opt.udp_payload_size, edns::runtime().udp_payload_size);
+        assert_eq!(opt.version, 0);
+        assert!(opt.options.is_empty());
+    }
+
+    #[test]
+    fn outbound_do_follows_validation() {
+        assert!(
+            !outbound_query_edns(false).dnssec_ok,
+            "DO must stay false when the resolver does not validate"
+        );
+        assert!(outbound_query_edns(true).dnssec_ok);
+    }
+
+    #[test]
+    fn release_config_never_sends_do() {
+        // Validation is gated off in release builds (Phase 0 guard), so a
+        // resolver built from any accepted config must not ask for DNSSEC
+        // data upstream.
+        let validating = crate::config::ResolverConfig::default().dnssec;
+        assert!(!QueryFlags::iterative(validating).dnssec_ok);
+        assert!(!QueryFlags::forwarded(validating).dnssec_ok);
     }
 }

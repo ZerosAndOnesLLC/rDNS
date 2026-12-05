@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 const MAX_ENTRIES: usize = 65_536;
 /// Cap on any entry's lifetime.
 const MAX_TTL: u32 = 86_400;
+/// Cap on a "not a zone cut" entry's lifetime.
+const MAX_NOT_A_CUT_TTL: u32 = 3_600;
 /// Minimum gap between forced DNSKEY re-fetches for one zone after a
 /// signature failure (plan H5) — a broken zone must not turn every query
 /// into a DNSKEY fetch.
@@ -94,13 +96,43 @@ impl KeyCache {
         if ttl == 0 {
             return;
         }
-        let expires = Instant::now() + Duration::from_secs(u64::from(ttl.min(MAX_TTL)));
+        // "Not a cut" entries are cheap to re-learn and an attacker can mint
+        // them freely (one per name in a zone they own): keep them short.
+        let cap = if matches!(trust, ZoneTrust::NotACut) {
+            MAX_NOT_A_CUT_TTL
+        } else {
+            MAX_TTL
+        };
+        let expires = Instant::now() + Duration::from_secs(u64::from(ttl.min(cap)));
         let mut entries = self.entries.write();
         if entries.len() >= MAX_ENTRIES && !entries.contains_key(&name) {
             let now = Instant::now();
             entries.retain(|_, e| e.expires > now);
             if entries.len() >= MAX_ENTRIES {
-                return;
+                // Full of live entries: evict an eighth, "not a cut"
+                // entries first, then arbitrary ones (HashMap order is
+                // randomly seeded), so real zones are never locked out and
+                // the full scan runs at most once per MAX/8 inserts
+                // (review C5).
+                let mut victims: Vec<DnsName> = entries
+                    .iter()
+                    .filter(|(_, e)| matches!(e.trust, ZoneTrust::NotACut))
+                    .map(|(k, _)| k.clone())
+                    .take(MAX_ENTRIES / 8)
+                    .collect();
+                if victims.len() < MAX_ENTRIES / 8 {
+                    let more = MAX_ENTRIES / 8 - victims.len();
+                    victims.extend(
+                        entries
+                            .iter()
+                            .filter(|(_, e)| !matches!(e.trust, ZoneTrust::NotACut))
+                            .map(|(k, _)| k.clone())
+                            .take(more),
+                    );
+                }
+                for v in victims {
+                    entries.remove(&v);
+                }
             }
         }
         entries.insert(name, Entry { trust, expires });
@@ -135,6 +167,29 @@ mod tests {
 
     fn n(s: &str) -> DnsName {
         DnsName::from_str(s).unwrap()
+    }
+
+    /// Regression (review C5): an attacker filling the cache with "not a
+    /// cut" entries must not lock real zones out.
+    #[test]
+    fn full_cache_evicts_not_a_cut_first() {
+        let c = KeyCache::new();
+        c.insert(n("real.example"), ZoneTrust::Insecure, 86_400);
+        for i in 1..MAX_ENTRIES {
+            c.insert(n(&format!("r{i}.evil.example")), ZoneTrust::NotACut, 86_400);
+        }
+        assert_eq!(c.entries.read().len(), MAX_ENTRIES);
+        c.insert(n("popular.example"), ZoneTrust::Insecure, 86_400);
+        assert!(c.get(&n("popular.example")).is_some());
+        assert!(
+            c.get(&n("real.example")).is_some(),
+            "real zones evicted last"
+        );
+        // NotACut lifetime is capped at an hour.
+        let left = c.entries.read()[&n("r1.evil.example")]
+            .expires
+            .saturating_duration_since(Instant::now());
+        assert!(left <= Duration::from_secs(u64::from(MAX_NOT_A_CUT_TTL)));
     }
 
     #[test]

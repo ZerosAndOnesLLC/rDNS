@@ -209,7 +209,15 @@ pub fn ensure_dnssec_transparent(
     server: SocketAddr,
     flags: QueryFlags,
 ) -> anyhow::Result<()> {
-    if !flags.dnssec_ok {
+    // Only answers can be stripped. An error reply (REFUSED for a
+    // policy-blocked name, FORMERR from a non-EDNS server) may legitimately
+    // lack OPT (RFC 6891 §7) and says nothing about DNSSEC (review C15).
+    if !flags.dnssec_ok
+        || !matches!(
+            resp.header.rcode,
+            crate::protocol::rcode::Rcode::NoError | crate::protocol::rcode::Rcode::NxDomain
+        )
+    {
         return Ok(());
     }
     let reason = match &resp.edns {
@@ -360,6 +368,30 @@ mod tests {
             let err = res.unwrap_err().to_string();
             assert!(err.contains("does not pass DNSSEC"), "{err}");
         }
+    }
+
+    /// Regression (review C15): an error reply without OPT is passed on as
+    /// the forwarder's answer, not flagged as DNSSEC stripping.
+    #[tokio::test]
+    async fn error_reply_without_opt_is_not_stripping() {
+        let fwd = test_server::start(Arc::new(|q, _| {
+            let mut resp = test_server::reply_to(q);
+            resp.header.rcode = crate::protocol::rcode::Rcode::Refused;
+            resp.edns = None;
+            Some(resp)
+        }))
+        .await;
+        let resp = forward(
+            &qname(),
+            RecordType::A,
+            &[fwd.addr],
+            QueryFlags::forwarded(true),
+            T,
+            &QueryCtx::new(Default::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.header.rcode, crate::protocol::rcode::Rcode::Refused);
     }
 
     #[tokio::test]

@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::cache::CacheStore;
+use crate::cache::entry::CacheKey;
 use crate::dnssec::lab::{Lab, LabBuilder};
 use crate::protocol::edns::ede;
 use crate::protocol::rdata::RData;
@@ -358,6 +359,23 @@ async fn dns64_answers_are_never_ad() {
     assert!(m.answers.iter().any(|x| x.rtype == RecordType::AAAA));
     assert!(!m.header.ad);
 
+    // Regression (review C3): a CD client without DO gets a synthesis
+    // from Bogus A data — for itself only. The next client must not get
+    // it from the cache.
+    lab.update("example.test", |z| z.corrupt_types = vec![RecordType::A]);
+    let cache = new_cache();
+    let r = lab.resolver_with_cache(cache.clone()).with_dns64(prefix);
+    let m = ask(&cache, &r, "v4only.example.test", RecordType::AAAA, CD).await;
+    assert!(!m.header.ad);
+    for a in [PLAIN, DO] {
+        let m = ask(&cache, &r, "v4only.example.test", RecordType::AAAA, a).await;
+        assert!(
+            !m.answers.iter().any(|x| x.rtype == RecordType::AAAA),
+            "Bogus-derived synthesis reached a second client: {m:?}"
+        );
+    }
+    lab.update("example.test", |z| z.corrupt_types = Vec::new());
+
     // A Bogus A answer is SERVFAIL, not a fallback to the NODATA.
     lab.update("example.test", |z| z.corrupt_types = vec![RecordType::A]);
     let cache = new_cache();
@@ -390,4 +408,62 @@ async fn rpz_rewrites_are_never_ad() {
             .any(|x| x.rdata == RData::A(std::net::Ipv4Addr::new(192, 0, 2, 99)))
     );
     assert!(!m.header.ad && !has(&m, RecordType::RRSIG));
+}
+
+/// Regression (review C17): CD is echoed on every reply, not only on
+/// answers — REFUSED, RPZ rewrites and resolver SERVFAILs too.
+#[tokio::test]
+async fn cd_is_echoed_on_every_path() {
+    let lab = lab().await;
+    let cache = new_cache();
+    let r = lab.resolver_with_cache(cache.clone());
+    let wire = query_wire("www.example.test", RecordType::A, DO_CD);
+    let decode = |b: Vec<u8>| Message::decode(&b).unwrap();
+
+    // REFUSED (recursion not allowed for this client).
+    let m = decode(
+        handle_query(
+            &wire,
+            &cache,
+            &Some(r.clone()),
+            &None,
+            &RpzEngine::new(),
+            false,
+        )
+        .await,
+    );
+    assert_eq!(m.header.rcode, Rcode::Refused);
+    assert!(m.header.cd);
+
+    // RPZ rewrite.
+    let rpz = RpzEngine::new();
+    rpz.load_zone_str(
+        "$TTL 300\n@ SOA localhost. admin.localhost. 1 3600 900 604800 300\n@ NS localhost.\n\
+         www.example.test CNAME .\n",
+        &n("rpz.local"),
+    )
+    .unwrap();
+    let m = decode(handle_query(&wire, &cache, &Some(r.clone()), &None, &rpz, true).await);
+    assert_eq!(m.header.rcode, Rcode::NxDomain);
+    assert!(m.header.cd);
+
+    // Resolver SERVFAIL (the upstream never answers).
+    let silent =
+        crate::resolver::transport::test_server::start(std::sync::Arc::new(|_, _| None)).await;
+    let dead = crate::resolver::Resolver::lab(
+        new_cache(),
+        vec![silent.addr],
+        std::collections::HashMap::new(),
+        lab.validator(),
+    );
+    let m = decode(handle_query(&wire, &cache, &Some(dead), &None, &RpzEngine::new(), true).await);
+    assert_eq!(m.header.rcode, Rcode::ServFail);
+    assert!(m.header.cd);
+
+    // No-resolver SERVFAIL, and CD clear stays clear.
+    let m = decode(handle_query(&wire, &new_cache(), &None, &None, &RpzEngine::new(), true).await);
+    assert!(m.header.cd);
+    let plain = query_wire("www.example.test", RecordType::A, DO);
+    let m = decode(handle_query(&plain, &new_cache(), &None, &None, &RpzEngine::new(), true).await);
+    assert!(!m.header.cd);
 }

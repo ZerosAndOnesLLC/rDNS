@@ -112,7 +112,7 @@ impl Resolver {
             .sigs
             .iter()
             .map(|s| &s.signer)
-            .find(|s| owner.is_subdomain_of(s))
+            .find(|s| owner.is_subdomain_of(s) && self.under_anchor_of(owner, s))
             .cloned()
         else {
             return Ok(RrsetResult::done(Verdict::bogus(ede::DNSSEC_BOGUS)));
@@ -147,6 +147,19 @@ impl Resolver {
             }
         }
         Ok(RrsetResult::done(Verdict::bogus(ede::DNSSEC_BOGUS)))
+    }
+
+    /// Whether `zone` (a signer or SOA owner named in a response) is at or
+    /// below the trust anchor that covers `owner`. Trust is computed from
+    /// that zone, and a zone above the owner's anchor would escape it: with
+    /// an island anchor at `corp.example.org` under an unsigned
+    /// `example.org`, a forged record "signed by" `example.org` would be
+    /// Insecure instead of Bogus (review C7).
+    pub(super) fn under_anchor_of(&self, owner: &DnsName, zone: &DnsName) -> bool {
+        match self.inner.dnssec_validator.anchors().closest(owner) {
+            Some((anchor, _)) => zone.is_subdomain_of(&anchor),
+            None => true,
+        }
     }
 
     /// The keys of `signer`, which must be a secure zone apex on the chain
@@ -339,10 +352,14 @@ impl Resolver {
         let v = &self.inner.dnssec_validator;
         let allow_sha1 = v.allow_sha1();
 
-        // Ignore SHA-1 digests when a stronger one is present (RFC 4509 §3).
-        let strong = ds_set
-            .iter()
-            .any(|d| matches!(d.digest_type, DigestType::Sha256 | DigestType::Sha384));
+        // Ignore SHA-1 digests when a stronger one is present (RFC 4509 §3)
+        // — one for an algorithm we can validate: a SHA-256 DS for an
+        // unsupported algorithm (e.g. Ed448 mid-rollover) must not knock
+        // out the only usable path (review C11).
+        let strong = ds_set.iter().any(|d| {
+            d.algorithm.is_supported(allow_sha1)
+                && matches!(d.digest_type, DigestType::Sha256 | DigestType::Sha384)
+        });
         let supported: Vec<&Ds> = ds_set
             .iter()
             .filter(|d| d.algorithm.is_supported(allow_sha1) && d.digest_type.is_supported())
@@ -372,14 +389,20 @@ impl Resolver {
             .collect();
 
         let mut worst = VerifyError::NoMatchingKey;
-        let mut matched = false;
-        let mut usable_path = false;
-        for ds in &supported {
+        // Per supported DS: whether the DNSKEY set holds a key we could
+        // validate with. The (unauthenticated) DNSKEY set decides nothing
+        // by omission: only if every supported DS leads to keys we can't
+        // use (RSA < 1024 bits, a disabled algorithm) is the zone Insecure.
+        // A supported DS whose key is missing is Bogus (review C4/C12).
+        let mut only_unsupported = vec![false; supported.len()];
+        for (i, ds) in supported.iter().enumerate() {
+            let mut matched = false;
+            let mut usable = false;
             for key in dnskeys.iter().filter(|k| crypto::ds_matches(ds, zone, k)) {
                 matched = true;
                 match PublicKey::from_dnskey(key, allow_sha1) {
                     Ok(pk) => {
-                        usable_path = true;
+                        usable = true;
                         let ksk = ZoneKeys {
                             zone: zone.clone(),
                             keys: vec![pk],
@@ -408,14 +431,16 @@ impl Resolver {
                     // for this key (plan C2).
                     Err(KeyError::UnsupportedAlgorithm(_) | KeyError::UnsupportedKeySize(_)) => {}
                     Err(KeyError::Malformed) => {
-                        usable_path = true;
+                        usable = true;
                         worst = worst.max(VerifyError::BadSignature);
                     }
                 }
             }
+            only_unsupported[i] = matched && !usable;
         }
-        if matched && !usable_path {
-            // Every DS-matched key is unsupported: no supported path exists.
+        if only_unsupported.iter().all(|&u| u) {
+            // Every supported DS leads only to unsupported keys: no
+            // supported path exists.
             return Ok((ZoneTrust::Insecure, ds_ttl));
         }
         Ok((ZoneTrust::Bogus(worst.ede()), BOGUS_KEY_TTL))

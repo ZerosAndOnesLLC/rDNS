@@ -59,6 +59,51 @@ pub(super) fn dname_substitute(
     DnsName::from_labels(&labels).ok()
 }
 
+/// The names on the CNAME / DNAME chain that starts at `qname` in an
+/// answer section (records in any order), and the owners of the DNAMEs
+/// used. One name per hop, at most [`MAX_CHAIN_LINKS`] hops, so the cost
+/// is linear in the answer size whatever the records say.
+pub(super) fn chain_names(
+    answers: &[ResourceRecord],
+    qname: &DnsName,
+) -> (Vec<DnsName>, Vec<DnsName>) {
+    let mut names = vec![qname.clone()];
+    let mut dname_owners: Vec<DnsName> = Vec::new();
+    let mut current = qname.clone();
+    for _ in 0..MAX_CHAIN_LINKS {
+        // A DNAME above the current name wins over a CNAME at it: the
+        // CNAME is the one the DNAME synthesized.
+        let dname = answers
+            .iter()
+            .filter_map(|rr| match &rr.rdata {
+                RData::DNAME(target) => Some((&rr.name, target)),
+                _ => None,
+            })
+            .filter(|(owner, _)| current.is_subdomain_of(owner) && current != **owner)
+            .max_by_key(|(owner, _)| owner.label_count());
+        let next = match dname {
+            Some((owner, target)) => {
+                if !dname_owners.contains(owner) {
+                    dname_owners.push(owner.clone());
+                }
+                dname_substitute(&current, owner, target)
+            }
+            None => answers.iter().find_map(|rr| match &rr.rdata {
+                RData::CNAME(target) if rr.name == current => Some(target.clone()),
+                _ => None,
+            }),
+        };
+        match next {
+            Some(n) if !names.contains(&n) => {
+                names.push(n.clone());
+                current = n;
+            }
+            _ => break,
+        }
+    }
+    (names, dname_owners)
+}
+
 /// The single name a CNAME or DNAME RRset points to.
 fn single_target<'a>(set: &SignedRrset<'a>) -> Option<&'a DnsName> {
     match set.records.as_slice() {
@@ -69,6 +114,20 @@ fn single_target<'a>(set: &SignedRrset<'a>) -> Option<&'a DnsName> {
         _ => None,
     }
 }
+
+/// Validation could not complete for this query (budget, nesting,
+/// deadline, a failed DS / DNSKEY fetch). Answered SERVFAIL with EDE 5
+/// (DNSSEC Indeterminate), never cached.
+#[derive(Debug)]
+pub(crate) struct ValidationIncomplete(pub String);
+
+impl std::fmt::Display for ValidationIncomplete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DNSSEC validation could not complete: {}", self.0)
+    }
+}
+
+impl std::error::Error for ValidationIncomplete {}
 
 /// What a proof means for the answer.
 fn proof_verdict(proof: Proof) -> Verdict {
@@ -123,6 +182,11 @@ fn prune_to_chain(message: &mut Message, links: &[(DnsName, RecordType)]) {
 impl Resolver {
     /// Validate a freshly fetched response for `(name, rtype, rclass)`. A
     /// Secure answer is pruned to the records that were validated.
+    ///
+    /// `Err` when validation could not complete — this query's budget,
+    /// nesting or deadline ran out, or a DS / DNSKEY fetch failed. That
+    /// says nothing about the data, so it must not be cached as Bogus for
+    /// everyone (review C6).
     pub(crate) async fn validate_answer(
         &self,
         ctx: &QueryCtx,
@@ -130,37 +194,30 @@ impl Resolver {
         rtype: RecordType,
         rclass: RecordClass,
         message: &mut Message,
-    ) -> Verdict {
+    ) -> anyhow::Result<Verdict> {
         let v = &self.inner.dnssec_validator;
         #[cfg(test)]
         if let Some(status) = v.forced_status() {
-            return Verdict {
+            return Ok(Verdict {
                 status,
                 ede: (status == ValidationStatus::Bogus).then_some(ede::DNSSEC_BOGUS),
-            };
+            });
         }
         if !v.is_enabled() || rclass != RecordClass::IN || v.nta_covers(name) {
-            return Verdict::of(ValidationStatus::Insecure);
+            return Ok(Verdict::of(ValidationStatus::Insecure));
         }
         // Errors carry nothing to validate; ANY / RRSIG answers are not
         // single RRsets and never get AD.
         if !matches!(message.header.rcode, Rcode::NoError | Rcode::NxDomain)
             || matches!(rtype, RecordType::ANY | RecordType::RRSIG)
         {
-            return indeterminate();
+            return Ok(indeterminate());
         }
-        match self.validate_chain(ctx, name, rtype, message).await {
-            Ok((verdict, links)) => {
-                if verdict.status == ValidationStatus::Secure {
-                    prune_to_chain(message, &links);
-                }
-                verdict
-            }
-            Err(e) => {
-                tracing::debug!(name = %name, rtype = %rtype, error = %e, "DNSSEC validation could not complete");
-                Verdict::bogus(ede::DNSSEC_INDETERMINATE)
-            }
+        let (verdict, links) = self.validate_chain(ctx, name, rtype, message).await?;
+        if verdict.status == ValidationStatus::Secure {
+            prune_to_chain(message, &links);
         }
+        Ok(verdict)
     }
 
     /// Follow the answer from `qname`: data of the asked type ends the
@@ -311,7 +368,11 @@ impl Resolver {
         // The zone that can speak for `sname`: an ancestor-or-self, and for
         // DS a strict ancestor (DS lives at the parent).
         let is_ds = qtype == RecordType::DS;
-        let fits = |zone: &DnsName| sname.is_subdomain_of(zone) && !(is_ds && zone == sname);
+        let fits = |zone: &DnsName| {
+            sname.is_subdomain_of(zone)
+                && !(is_ds && zone == sname)
+                && self.under_anchor_of(sname, zone)
+        };
         let sets = verify::rrsets_with_sigs(authority);
         let denial_sets = || {
             sets.iter().filter(|s| {
@@ -321,26 +382,37 @@ impl Resolver {
                 )
             })
         };
-        let signer = denial_sets()
+        let mut signer = denial_sets()
             .flat_map(|s| s.sigs.iter().map(|g| &g.signer))
             .filter(|g| fits(g))
             .max_by_key(|g| g.label_count())
             .cloned();
+        // An SOA from a deeper zone than that signer means the answer came
+        // from the deeper zone (the signer's records are an earlier CNAME
+        // hop's proofs): the deeper zone's trust decides, signed or not
+        // (review C13). A false SOA owner can't downgrade anything — its
+        // trust is computed from the anchor, like any name's.
+        let deepest_soa = denial_sets()
+            .filter(|s| s.rtype() == RecordType::SOA && fits(s.name()))
+            .map(|s| s.name())
+            .max_by_key(|n| n.label_count());
+        if let (Some(soa), Some(sig)) = (deepest_soa, &signer)
+            && soa.label_count() > sig.label_count()
+        {
+            signer = None;
+        }
 
         let Some(signer) = signer else {
             // Unsigned: Insecure only if the zone holding the name is. The
             // SOA names that zone; if it is a false claim, it names an
             // ancestor whose trust still bounds everything below it.
-            let holder = denial_sets()
-                .find(|s| s.rtype() == RecordType::SOA && fits(s.name()))
-                .map(|s| s.name().clone())
-                .unwrap_or_else(|| {
-                    if is_ds {
-                        sname.trim_left(1).unwrap_or_else(DnsName::root)
-                    } else {
-                        sname.clone()
-                    }
-                });
+            let holder = deepest_soa.cloned().unwrap_or_else(|| {
+                if is_ds {
+                    sname.trim_left(1).unwrap_or_else(DnsName::root)
+                } else {
+                    sname.clone()
+                }
+            });
             let (_, trust) = self.zone_trust(ctx, &holder).await?;
             return Ok(match trust {
                 Trust::Insecure => Verdict::of(ValidationStatus::Insecure),
@@ -473,6 +545,65 @@ mod tests {
             dname_substitute(&n("a.b.old.example"), &n("old.example"), &long_target),
             None
         );
+    }
+
+    fn rr(owner: &str, rdata: RData) -> ResourceRecord {
+        let rtype = match rdata {
+            RData::CNAME(_) => RecordType::CNAME,
+            RData::DNAME(_) => RecordType::DNAME,
+            _ => RecordType::A,
+        };
+        ResourceRecord {
+            name: n(owner),
+            rtype,
+            rclass: RecordClass::IN,
+            ttl: 300,
+            rdata,
+        }
+    }
+
+    #[test]
+    fn chain_names_follow_cname_and_dname_in_any_order() {
+        let answers = vec![
+            rr("www.new.test", RData::CNAME(n("host.cdn.test"))),
+            rr("old.example", RData::DNAME(n("new.test"))),
+            rr("alias.example", RData::CNAME(n("www.old.example"))),
+            rr("www.old.example", RData::CNAME(n("www.new.test"))),
+        ];
+        let (names, owners) = chain_names(&answers, &n("alias.example"));
+        assert_eq!(
+            names,
+            vec![
+                n("alias.example"),
+                n("www.old.example"),
+                n("www.new.test"),
+                n("host.cdn.test")
+            ]
+        );
+        assert_eq!(owners, vec![n("old.example")]);
+    }
+
+    /// Regression (review C1): DNAMEs whose targets sit below their own
+    /// owner used to be applied to every collected name until a fixed
+    /// point, doubling the set each pass (2^100+ names). The walk is linear.
+    #[test]
+    fn self_referencing_dnames_stay_linear() {
+        let answers = vec![
+            rr("attacker.example", RData::DNAME(n("a.attacker.example"))),
+            rr("attacker.example", RData::DNAME(n("b.attacker.example"))),
+            rr("w.attacker.example", RData::CNAME(n("w.attacker.example"))),
+        ];
+        let started = std::time::Instant::now();
+        let (names, owners) = chain_names(&answers, &n("w.attacker.example"));
+        assert!(names.len() <= MAX_CHAIN_LINKS + 1, "{}", names.len());
+        assert_eq!(owners, vec![n("attacker.example")]);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        // CNAME loops stop too.
+        let looped = vec![
+            rr("a.example", RData::CNAME(n("b.example"))),
+            rr("b.example", RData::CNAME(n("a.example"))),
+        ];
+        assert_eq!(chain_names(&looped, &n("a.example")).0.len(), 2);
     }
 
     #[test]

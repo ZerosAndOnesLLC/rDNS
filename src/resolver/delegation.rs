@@ -70,7 +70,14 @@ impl DelegationCache {
             let now = Instant::now();
             map.retain(|_, d| d.expires > now);
             if map.len() >= MAX_DELEGATIONS {
-                return; // full of live entries: keep what we have
+                // Full of live entries (possibly an attacker's referrals):
+                // evict an arbitrary eighth — HashMap order is randomly
+                // seeded — so new zones still get in and the full scan runs
+                // at most once per MAX/8 inserts (review C8).
+                let victims: Vec<DnsName> = map.keys().take(MAX_DELEGATIONS / 8).cloned().collect();
+                for v in victims {
+                    map.remove(&v);
+                }
             }
         }
         map.insert(
@@ -91,6 +98,22 @@ impl DelegationCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression (review C8): a cache full of live entries used to
+    /// refuse every new zone (and rescan the whole map on each attempt).
+    #[test]
+    fn full_cache_still_admits_new_zones() {
+        let c = DelegationCache::new();
+        for i in 0..MAX_DELEGATIONS {
+            c.insert(n(&format!("z{i}.evil.example")), vec![addr(53)], 86_400);
+        }
+        c.insert(n("example.com"), vec![addr(54)], 3600);
+        assert!(
+            c.closest(&n("www.example.com"))
+                .is_some_and(|z| z.zone == n("example.com"))
+        );
+        assert!(c.map.read().len() <= MAX_DELEGATIONS);
+    }
 
     fn n(s: &str) -> DnsName {
         DnsName::from_str(s).unwrap()

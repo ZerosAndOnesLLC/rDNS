@@ -33,6 +33,22 @@ mod chain;
 /// Longest CNAME chain followed for one query (recursion and DNS64).
 const MAX_CNAME_HOPS: usize = 8;
 
+/// Apply the client's DNSSEC view to an answer of `status`: AD only for
+/// Secure data and clients that sent DO or AD, CD echoed, and no DNSSEC
+/// records for clients without DO (RFC 4035 §3.2, RFC 6840 §5.8).
+fn shape_for_client(
+    client: ClientFlags,
+    message: &mut Message,
+    rtype: RecordType,
+    status: ValidationStatus,
+) {
+    message.header.ad = response::ad_bit(status, client.dnssec);
+    message.header.cd = client.cd;
+    if !client.dnssec.dnssec_ok {
+        response::strip_for_non_do(message, rtype);
+    }
+}
+
 /// Minimum gap between "forward zone is Bogus" warnings for one zone.
 const FORWARD_ZONE_BOGUS_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -403,6 +419,26 @@ impl Resolver {
         rclass: RecordClass,
         client: ClientFlags,
     ) -> Message {
+        // Cache hit: answered without a query context (no allocations
+        // beyond the response itself; review C18). Same answer as the
+        // `resolve_in` path gives for an entry. Not for AAAA under DNS64,
+        // whose cached NODATA may still need synthesis, and not for a CD
+        // client at a Bogus entry, which wants the data.
+        let key = CacheKey::new(name.clone(), rtype, rclass);
+        if !(self.inner.dns64_prefix.is_some() && rtype == RecordType::AAAA)
+            && let Some(entry) = self.inner.cache.lookup_hit(&key)
+            && !(entry.is_bogus() && client.cd)
+        {
+            if entry.is_bogus() {
+                let mut servfail = self.build_servfail(name, rtype, rclass);
+                servfail.edns = Some(ede_opt(entry.ede.unwrap_or(edns::ede::DNSSEC_BOGUS)));
+                return servfail;
+            }
+            let mut message = self.build_cached_response(name, rtype, rclass, &entry);
+            shape_for_client(client, &mut message, rtype, entry.status);
+            return message;
+        }
+
         let ctx = QueryCtx::new(client);
         let response = self.resolve_in(&ctx, name, rtype, rclass).await;
         self.inner.metrics.record_budgets(&ctx.exhausted());
@@ -527,9 +563,14 @@ impl Resolver {
                             // Drop the negative-answer SOA — this is a
                             // positive answer now.
                             message.authority.clear();
-                            self.cache_response(&key, &message, ValidationStatus::Insecure);
-                            self.shape_for_client(
-                                ctx,
+                            // A CD client's A data skipped validation (it
+                            // may be Bogus): the synthesis is for it alone,
+                            // never cached for others (review C3).
+                            if !ctx.client.cd {
+                                self.cache_response(&key, &message, ValidationStatus::Insecure);
+                            }
+                            shape_for_client(
+                                ctx.client,
                                 &mut message,
                                 rtype,
                                 ValidationStatus::Insecure,
@@ -546,7 +587,7 @@ impl Resolver {
                     }
                 }
 
-                self.shape_for_client(ctx, &mut message, rtype, status);
+                shape_for_client(ctx.client, &mut message, rtype, status);
                 // Upstream's OPT (and its options) is not ours to relay.
                 message.edns = None;
                 message
@@ -567,30 +608,16 @@ impl Resolver {
                     );
                     let mut message = self.build_stale_response(name, rtype, rclass, &stale);
                     // Stale data is never AD.
-                    self.shape_for_client(ctx, &mut message, rtype, ValidationStatus::Insecure);
+                    shape_for_client(ctx.client, &mut message, rtype, ValidationStatus::Insecure);
                     return message;
                 }
                 tracing::warn!(name = %name, rtype = %rtype, error = %e, "Resolution failed");
-                self.build_servfail(name, rtype, rclass)
+                let mut servfail = self.build_servfail(name, rtype, rclass);
+                if e.downcast_ref::<answer::ValidationIncomplete>().is_some() {
+                    servfail.edns = Some(ede_opt(edns::ede::DNSSEC_INDETERMINATE));
+                }
+                servfail
             }
-        }
-    }
-
-    /// Apply the client's DNSSEC view to an answer of `status`: AD only
-    /// for Secure data and clients that sent DO or AD, CD echoed, and no
-    /// DNSSEC records for clients without DO (RFC 4035 §3.2, RFC 6840
-    /// §5.8).
-    fn shape_for_client(
-        &self,
-        ctx: &QueryCtx,
-        message: &mut Message,
-        rtype: RecordType,
-        status: ValidationStatus,
-    ) {
-        message.header.ad = response::ad_bit(status, ctx.client.dnssec);
-        message.header.cd = ctx.client.cd;
-        if !ctx.client.dnssec.dnssec_ok {
-            response::strip_for_non_do(message, rtype);
         }
     }
 
@@ -717,8 +744,21 @@ impl Resolver {
 
         let mut message = message;
         let started = std::time::Instant::now();
-        let verdict =
+        let validated =
             Box::pin(self.validate_answer(ctx, name, *rtype, *rclass, &mut message)).await;
+        let verdict = match validated {
+            Ok(v) => v,
+            Err(e) => {
+                // Incomplete, not Bogus: fail this query only, cache nothing.
+                self.inner.metrics.record_validation(
+                    ValidationStatus::Indeterminate,
+                    None,
+                    started.elapsed(),
+                );
+                tracing::debug!(name = %name, rtype = %rtype, error = %e, "DNSSEC validation could not complete");
+                return Err(answer::ValidationIncomplete(format!("{e:#}")).into());
+            }
+        };
         if self.inner.dnssec_validator.is_enabled() {
             self.inner
                 .metrics
@@ -786,7 +826,11 @@ impl Resolver {
         // (RFC 6604); denial records of earlier hops stay, since wildcard
         // links need them for validation.
         let mut followed: Vec<DnsName> = Vec::new();
-        while let Some(target) = super::iterator::follow_cnames(&merged, name, rtype) {
+        // A CNAME query is answered by the CNAME itself: never chased
+        // (RFC 1034 §3.6.2; review C14).
+        while rtype != RecordType::CNAME
+            && let Some(target) = super::iterator::follow_cnames(&merged, name, rtype)
+        {
             if followed.contains(&target) || followed.len() >= MAX_CNAME_HOPS {
                 break;
             }
@@ -899,41 +943,11 @@ impl Resolver {
         // build VM ("Address family for host not supported" from
         // pkg.FreeBSD.org despite a perfectly fine upstream reply).
         let query_name = &key.name;
-        // DNAMEs redirect chain names below their owner (RFC 6672): the
-        // DNAME itself and the name it synthesizes are part of the chain.
-        let mut dname_owners: std::collections::HashSet<DnsName> = std::collections::HashSet::new();
-        let chain_names: std::collections::HashSet<DnsName> = {
-            use crate::protocol::rdata::RData;
-            let mut set = std::collections::HashSet::new();
-            set.insert(query_name.clone());
-            // Walk to a fixed point — answers may be in any order so a single
-            // pass isn't enough. Bounded by the answer count, so cheap.
-            loop {
-                let mut found: Vec<DnsName> = Vec::new();
-                for rr in &response.answers {
-                    match &rr.rdata {
-                        RData::CNAME(target) if set.contains(&rr.name) => {
-                            found.push(target.clone());
-                        }
-                        RData::DNAME(target) => {
-                            for name in &set {
-                                if let Some(s) = answer::dname_substitute(name, &rr.name, target) {
-                                    dname_owners.insert(rr.name.clone());
-                                    found.push(s);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                let before = set.len();
-                set.extend(found);
-                if set.len() == before {
-                    break;
-                }
-            }
-            set
-        };
+        // The CNAME / DNAME chain from the query name (RFC 6672): its names
+        // and the DNAME owners on it. A linear walk, at most one name per
+        // hop — never a closure over every DNAME and name, which two
+        // self-referencing DNAMEs would blow up exponentially.
+        let (chain_names, dname_owners) = answer::chain_names(&response.answers, query_name);
         let answers: Vec<_> = response
             .answers
             .iter()
@@ -1439,6 +1453,50 @@ mod tests {
                 .any(|rr| matches!(rr.rdata, RData::A(_))),
             "chained A record must survive bailiwick filtering"
         );
+    }
+
+    /// Regression (review C1): two DNAMEs pointing below their own owner
+    /// made the chain-name loop double every pass — one query pinned a
+    /// worker and ate memory, validation on or off.
+    #[test]
+    fn cache_response_survives_self_referencing_dnames() {
+        use crate::cache::entry::CacheKey;
+        use crate::protocol::rdata::RData;
+        use crate::protocol::record::{RecordClass, RecordType, ResourceRecord};
+
+        let cache = CacheStore::new(1000, 60, 86400, 300);
+        let resolver = Resolver::new(
+            cache.clone(),
+            vec![],
+            30,
+            DnssecValidator::new(false),
+            true,
+            30,
+        );
+        let n = |s: &str| DnsName::from_str(s).unwrap();
+        let dname = |target: &str| ResourceRecord {
+            name: n("attacker.example"),
+            rtype: RecordType::DNAME,
+            rclass: RecordClass::IN,
+            ttl: 300,
+            rdata: RData::DNAME(n(target)),
+        };
+        let qname = n("w.attacker.example");
+        let mut response = crate::resolver::transport::test_server::reply_to(
+            &crate::resolver::transport::build_query(
+                1,
+                &qname,
+                RecordType::A,
+                crate::resolver::transport::QueryFlags::default(),
+            ),
+        );
+        response.answers = vec![dname("a.attacker.example"), dname("b.attacker.example")];
+
+        let key = CacheKey::new(qname, RecordType::A, RecordClass::IN);
+        let started = std::time::Instant::now();
+        resolver.cache_response(&key, &response, ValidationStatus::Insecure);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(cache.lookup(&key).unwrap().answers.len(), 2);
     }
 
     /// Cached positive answers should ship without authority/additional —

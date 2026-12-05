@@ -346,6 +346,88 @@ async fn supported_ds_that_matches_no_key_is_bogus() {
     );
 }
 
+/// A 512-bit RSA/SHA-256 DNSKEY: matches a DS, but too small to use.
+fn small_rsa_key() -> crate::dnssec::records::Dnskey {
+    let mut public = vec![1, 3]; // exponent length 1, exponent 3
+    public.extend(std::iter::repeat_n(0xC5, 64)); // 512-bit modulus
+    crate::dnssec::records::Dnskey {
+        flags: 257,
+        protocol: 3,
+        algorithm: Algorithm::from(8),
+        public_key: public,
+    }
+}
+
+fn ds_for(key: &crate::dnssec::records::Dnskey, zone: &str) -> Ds {
+    Ds {
+        key_tag: key.key_tag(),
+        algorithm: key.algorithm,
+        digest_type: DigestType::Sha256,
+        digest: crate::dnssec::crypto::ds_digest(&n(zone), &key.to_rdata(), DigestType::Sha256)
+            .unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn only_undersized_keys_behind_every_ds_is_insecure() {
+    let mut b = LabBuilder::new();
+    b.zone("test");
+    let small = small_rsa_key();
+    let z = b.zone("example.test").a("www.example.test", 1);
+    z.extra_dnskeys = vec![small.clone()];
+    z.ds = DsPolicy::Custom(vec![ds_for(&small, "example.test")]);
+    let lab = b.build().await;
+    assert_insecure(&a(&lab.resolver(), "www.example.test").await);
+}
+
+/// Regression (review C4/C12): DS for an undersized RSA key and for a
+/// usable ECDSA key; an attacker trims the DNSKEY answer to the RSA key
+/// alone. That must not downgrade the zone to Insecure.
+#[tokio::test]
+async fn trimmed_dnskey_set_cannot_downgrade_to_insecure() {
+    let mut b = LabBuilder::new();
+    b.zone("test");
+    let small = small_rsa_key();
+    let z = b.zone("example.test").a("www.example.test", 1);
+    let ksk = z.ksks().next().unwrap().clone();
+    z.extra_dnskeys = vec![small.clone()];
+    z.ds = DsPolicy::Custom(vec![
+        ds_for(&small, "example.test"),
+        ksk.ds(&n("example.test"), DigestType::Sha256),
+    ]);
+    z.serve_dnskey_tags = Some(vec![small.key_tag()]);
+    let lab = b.build().await;
+    assert_bogus(
+        &a(&lab.resolver(), "www.example.test").await,
+        ede::DNSKEY_MISSING,
+    );
+
+    // Untrimmed, the usable key validates.
+    lab.update("example.test", |z| z.serve_dnskey_tags = None);
+    assert_secure(&a(&lab.resolver(), "www.example.test").await);
+}
+
+/// Regression (review C11): a SHA-256 DS for an algorithm we can't
+/// validate (Ed448) must not knock out a SHA-1 DS for one we can.
+#[tokio::test]
+async fn sha1_ds_kept_when_the_sha256_ds_is_unsupported() {
+    let mut b = LabBuilder::new();
+    b.zone("test");
+    let z = b.zone("example.test").a("www.example.test", 1);
+    let ksk = z.ksks().next().unwrap().clone();
+    z.ds = DsPolicy::Custom(vec![
+        ksk.ds(&n("example.test"), DigestType::Sha1),
+        Ds {
+            key_tag: 4242,
+            algorithm: Algorithm::from(16),
+            digest_type: DigestType::Sha256,
+            digest: vec![0xAB; 32],
+        },
+    ]);
+    let lab = b.build().await;
+    assert_secure(&a(&lab.resolver(), "www.example.test").await);
+}
+
 #[tokio::test]
 async fn sha1_ds_is_ignored_when_sha256_is_present() {
     let mut b = LabBuilder::new();

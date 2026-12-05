@@ -62,7 +62,12 @@ All notable changes to rDNS are documented in this file. The format is based on
   longer captures `notcorp.example.com`.
 - Iterative resolution follows CNAME chains across several zones (up to 8
   hops) instead of one, and a chain that ends in a missing name now answers
-  NXDOMAIN with the chain (RFC 6604) instead of NOERROR. Cached answers keep
+  NXDOMAIN with the chain (RFC 6604) instead of NOERROR. A query for type
+  CNAME is answered with the CNAME itself, never chased.
+- An authoritative server answering REFUSED, SERVFAIL or NOTIMP no longer
+  ends iterative resolution: the zone's next server is tried. A cached
+  delegation whose servers all refuse (e.g. after the zone moved DNS
+  providers) is dropped and resolution restarts from the root. Cached answers keep
   DNAME redirects and the names they synthesize.
 - Building with `--features postgres` no longer makes the DNS-over-TLS listener
   panic at startup. sqlx pulled in rustls' `ring` provider next to the default

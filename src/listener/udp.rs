@@ -489,6 +489,18 @@ fn try_handle_sync(
     recursion_allowed: bool,
     client_edns: Option<&crate::protocol::edns::EdnsOpt>,
 ) -> Option<Vec<u8>> {
+    let mut response = try_handle_sync_inner(buf, ctx, recursion_allowed, client_edns)?;
+    super::echo_cd(buf, &mut response);
+    Some(response)
+}
+
+#[inline(always)]
+fn try_handle_sync_inner(
+    buf: &[u8],
+    ctx: &QueryContext,
+    recursion_allowed: bool,
+    client_edns: Option<&crate::protocol::edns::EdnsOpt>,
+) -> Option<Vec<u8>> {
     let fq = super::parse_query_fast(buf)?;
     let dnssec_ok = super::client_do(client_edns);
     let super::FastQuery {

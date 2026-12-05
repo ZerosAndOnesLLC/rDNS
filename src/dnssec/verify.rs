@@ -175,6 +175,21 @@ fn signature_applies(
     if !owner.is_subdomain_of(&sig.signer) {
         return false;
     }
+    // These types are never synthesized from a wildcard, so a signature
+    // with fewer labels than the owner is a wildcard record renamed: an
+    // NSEC at `*.zone` replayed under another owner would otherwise
+    // "prove" NODATA / NXDOMAIN there (CVE-2017-15105, review C2).
+    if matches!(
+        rtype,
+        RecordType::NSEC
+            | RecordType::NSEC3
+            | RecordType::DS
+            | RecordType::DNSKEY
+            | RecordType::SOA
+    ) && sig.labels != owner_labels
+    {
+        return false;
+    }
     match rtype {
         RecordType::DNSKEY => sig.signer == *owner,
         RecordType::DS => sig.signer != *owner,
@@ -514,6 +529,52 @@ mod tests {
         )
         .unwrap();
         assert_eq!(v.wildcard, Some(n("*.example.test")));
+    }
+
+    /// Regression (review C2): the zone's genuine `*.example.test NSEC`
+    /// and its RRSIG, renamed to an existing owner, must not verify — it
+    /// would prove NODATA for data that exists.
+    #[test]
+    fn renamed_wildcard_nsec_does_not_verify() {
+        let key = LabKey::generate(KeyAlg::EcdsaP256, false);
+        let zone = zone_with(&[&key], "example.test");
+        let mut nsec_data = Vec::new();
+        n("b.example.test").encode(&mut nsec_data);
+        nsec_data.extend_from_slice(
+            crate::dnssec::records::TypeBitmap::from_types(&[
+                RecordType::A,
+                RecordType::RRSIG,
+                RecordType::NSEC,
+            ])
+            .as_wire(),
+        );
+        let at = |owner: &str| ResourceRecord {
+            name: n(owner),
+            rtype: RecordType::NSEC,
+            rclass: RecordClass::IN,
+            ttl: 300,
+            rdata: RData::Raw {
+                type_code: 47,
+                data: nsec_data.clone(),
+            },
+        };
+        let genuine = at("*.example.test");
+        let sig = sign(&key, "example.test", &[&genuine], NOW - 10, NOW + 3600);
+        assert!(
+            verify_rrset(
+                &[&genuine],
+                std::slice::from_ref(&sig),
+                &zone,
+                clock(),
+                &unlimited()
+            )
+            .is_ok()
+        );
+        let renamed = at("www.example.test");
+        assert_eq!(
+            verify_rrset(&[&renamed], &[sig], &zone, clock(), &unlimited()).unwrap_err(),
+            VerifyError::NoSignatures
+        );
     }
 
     #[test]

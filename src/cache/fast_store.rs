@@ -124,6 +124,16 @@ impl FastCacheStore {
         None
     }
 
+    /// A fresh entry, without counting a miss when there is none: for a
+    /// first look whose miss is followed (and counted) by a full
+    /// [`lookup`](Self::lookup). A hit counts as a hit.
+    pub fn lookup_hit(&self, key: &CacheKey) -> Option<Arc<CacheEntry>> {
+        let shard = self.inner.shards[Self::shard_idx(key)].read();
+        let entry = shard.get(key).filter(|e| !e.is_expired())?.clone();
+        self.inner.hits.fetch_add(1, Ordering::Relaxed);
+        Some(entry)
+    }
+
     /// Serve-stale lookup (RFC 8767). Returns an entry that is expired but
     /// still within the configured `stale_window_secs`. The resolver calls
     /// this only after fresh resolution fails, so a successful return here

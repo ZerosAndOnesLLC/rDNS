@@ -169,13 +169,20 @@ async fn follow_referrals(
     };
 
     for depth in 1..=params.max_depth {
-        // Try each server until one responds
+        // Try each server until one gives a usable answer. REFUSED,
+        // SERVFAIL and NOTIMP mean "not this server" (lame, or a provider
+        // that dropped the zone), so the next one is tried.
         let mut last_error = None;
         let mut response = None;
+        let mut lame_response = None;
 
         for server in &servers {
             let timeout = ctx.start_upstream_query(params.timeout)?;
             match query_server(question_name, question_type, *server, params.flags, timeout).await {
+                Ok(resp) if is_lame_rcode(resp.header.rcode) => {
+                    tracing::debug!(%server, rcode = ?resp.header.rcode, "Server refused or failed; trying the next");
+                    lame_response = Some(resp);
+                }
                 Ok(resp) => {
                     response = Some(resp);
                     break;
@@ -189,6 +196,18 @@ async fn follow_referrals(
 
         let resp = match response {
             Some(r) => r,
+            // Every server of a cached delegation failed or refused: it is
+            // stale (e.g. the zone moved providers). The caller forgets it
+            // and re-walks from the roots (review C9).
+            None if depth == 1 && start.is_some() => {
+                let e = last_error
+                    .unwrap_or_else(|| anyhow::anyhow!("every server of {zone} refused or failed"));
+                return Err(IterError::StartUnreachable(e));
+            }
+            // Otherwise a refusal is the answer.
+            None if lame_response.is_some() => {
+                return Ok(lame_response.expect("checked above"));
+            }
             None => {
                 let e = last_error.unwrap_or_else(|| anyhow::anyhow!("No servers available"));
                 return Err(if depth == 1 {
@@ -213,10 +232,15 @@ async fn follow_referrals(
             return Ok(resp); // No referral possible, return what we have
         };
         if cut.label_count() <= zone.label_count() || !cut.is_subdomain_of(&zone) {
-            return Err(anyhow::anyhow!(
+            let e = anyhow::anyhow!(
                 "Referral from {zone} to {cut} does not descend towards {question_name}"
-            )
-            .into());
+            );
+            // From a cached delegation's servers: the delegation is stale.
+            return Err(if depth == 1 && start.is_some() {
+                IterError::StartUnreachable(e)
+            } else {
+                IterError::Other(e)
+            });
         }
 
         let mut referral_servers = extract_referral_addresses(&resp, question_name, params);
@@ -243,6 +267,12 @@ async fn follow_referrals(
     }
 
     Err(anyhow::anyhow!("Max recursion depth ({}) exceeded", params.max_depth).into())
+}
+
+/// Response codes that disqualify a server rather than answer the
+/// question: try another server.
+fn is_lame_rcode(rcode: Rcode) -> bool {
+    matches!(rcode, Rcode::ServFail | Rcode::Refused | Rcode::NotImp)
 }
 
 /// Resolve the addresses of a glueless referral's nameservers. Stops at

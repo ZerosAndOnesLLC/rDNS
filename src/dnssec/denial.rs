@@ -195,7 +195,15 @@ impl<'a> Nsec3Chain<'a> {
             .filter(|(owner, n)| n.is_usable() && owner.trim_left(1).as_ref() == Some(zone))
             .filter_map(|(owner, n)| Some((nsec3::owner_hash(owner)?, n)))
             .collect();
-        let Some((_, first)) = usable.first() else {
+        // The parameters to use: those of a record within the iteration
+        // limit if there is one, not simply the first record — a replayed,
+        // still-signed record from before the zone lowered its iterations
+        // must not turn a provable answer Insecure (review C10).
+        let Some((_, first)) = usable
+            .iter()
+            .find(|(_, n)| n.iterations <= NSEC3_INSECURE_ITERATIONS)
+            .or_else(|| usable.first())
+        else {
             return Ok(None);
         };
         let (salt, iterations) = (first.salt.clone(), first.iterations);
@@ -478,6 +486,36 @@ mod tests {
         assert_eq!(
             prove_no_ds(&n("x.test"), &zone, &[], &servfail, &unlimited()),
             DsProof::TooManyIterations { servfail: true }
+        );
+    }
+
+    /// Regression (review C10): a stale high-iteration NSEC3 placed first
+    /// next to the zone's current chain must not downgrade the proof.
+    #[test]
+    fn stale_high_iteration_record_does_not_pick_the_parameters() {
+        let zone = n("test");
+        let current = nsec3_chain(
+            &zone,
+            &[("test", &[SOA, NS]), ("example.test", &[NS])],
+            0,
+            false,
+        );
+        let stale = nsec3_chain(
+            &zone,
+            &[("test", &[SOA, NS]), ("example.test", &[NS])],
+            NSEC3_INSECURE_ITERATIONS + 50,
+            false,
+        );
+        let mut records = vec![stale[0].clone()];
+        records.extend(current);
+        assert_eq!(
+            prove_no_ds(&n("example.test"), &zone, &[], &records, &unlimited()),
+            DsProof::NoDs { delegation: true }
+        );
+        // Only stale records: still the RFC 9276 outcome.
+        assert_eq!(
+            prove_no_ds(&n("example.test"), &zone, &[], &stale, &unlimited()),
+            DsProof::TooManyIterations { servfail: false }
         );
     }
 

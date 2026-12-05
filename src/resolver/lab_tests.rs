@@ -321,6 +321,86 @@ async fn lame_cached_delegation_restarts_from_roots() {
     assert_eq!(root.udp_count(), 2);
 }
 
+/// Regression (review C9): the zone moved providers; the old provider now
+/// answers REFUSED (as hosted DNS does for zones it no longer serves). The
+/// cached delegation must be dropped, not pin REFUSED for a day.
+#[tokio::test]
+async fn refusing_cached_delegation_restarts_from_roots() {
+    let serving = Arc::new(AtomicBool::new(true));
+    let s = serving.clone();
+    let old = mock(move |q, _| {
+        Some(if s.load(Ordering::SeqCst) {
+            answer_any(q, 80)
+        } else {
+            let mut r = test_server::reply_to(q);
+            r.header.rcode = Rcode::Refused;
+            r
+        })
+    })
+    .await;
+    let new = mock(|q, _| Some(answer_any(q, 81))).await;
+    let referrals = Arc::new(AtomicUsize::new(0));
+    let root = mock(move |q, _| {
+        let glue = if referrals.fetch_add(1, Ordering::SeqCst) == 0 {
+            3
+        } else {
+            4
+        };
+        Some(referral(
+            q,
+            "example.test",
+            &["ns.example.test"],
+            vec![a("ns.example.test", glue)],
+        ))
+    })
+    .await;
+    let r = lab(&root, lab_map(&[(3, &old), (4, &new)]));
+    assert_eq!(
+        resolve(&r, "www.example.test").await.answers,
+        vec![a("www.example.test", 80)]
+    );
+    serving.store(false, Ordering::SeqCst);
+    let resp = resolve(&r, "mail.example.test").await;
+    assert_eq!(resp.header.rcode, Rcode::NoError);
+    assert_eq!(resp.answers, vec![a("mail.example.test", 81)]);
+}
+
+/// A refusing server is skipped in favour of the next one; if all refuse
+/// (no cached delegation involved), the refusal is the answer.
+#[tokio::test]
+async fn refusing_server_is_skipped() {
+    let refusing = mock(|q, _| {
+        let mut r = test_server::reply_to(q);
+        r.header.rcode = Rcode::ServFail;
+        Some(r)
+    })
+    .await;
+    let good = mock(|q, _| Some(answer_any(q, 82))).await;
+    let root = mock(|q, _| {
+        Some(referral(
+            q,
+            "example.test",
+            &["ns1.example.test", "ns2.example.test"],
+            vec![a("ns1.example.test", 3), a("ns2.example.test", 4)],
+        ))
+    })
+    .await;
+    let r = lab(&root, lab_map(&[(3, &refusing), (4, &good)]));
+    assert_eq!(
+        resolve(&r, "www.example.test").await.answers,
+        vec![a("www.example.test", 82)]
+    );
+
+    let root = mock(|q, _| {
+        let mut r = test_server::reply_to(q);
+        r.header.rcode = Rcode::Refused;
+        Some(r)
+    })
+    .await;
+    let r = lab(&root, HashMap::new());
+    assert_eq!(resolve(&r, "x.test").await.header.rcode, Rcode::Refused);
+}
+
 #[tokio::test]
 async fn ds_is_asked_at_the_parent_even_with_a_cached_child_delegation() {
     let ds = rr(

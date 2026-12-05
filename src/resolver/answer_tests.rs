@@ -386,6 +386,7 @@ async fn revalidate(r: &Resolver, name: &str, m: &mut Message) -> Verdict {
     let ctx = QueryCtx::new(ClientFlags::default());
     r.validate_answer(&ctx, &n(name), RecordType::A, RecordClass::IN, m)
         .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -432,4 +433,146 @@ async fn secure_answers_carry_only_validated_records() {
     assert_eq!(v.status, ValidationStatus::Secure);
     assert_eq!(m.answers.len(), signed, "{:?}", m.answers);
     assert!(addresses(&m, "example.test").is_empty());
+}
+
+/// Regression (review C6): a validation cut short by one query's budget
+/// says nothing about the data. It used to be cached as a Bogus SERVFAIL
+/// for every client; now only that query fails.
+#[tokio::test]
+async fn incomplete_validation_is_not_cached_as_bogus() {
+    let lab = lab(NSEC).await;
+    let r = lab.resolver();
+    // Enough upstream queries to fetch the answer (root, test,
+    // example.test) but not the DS / DNSKEY chain behind it.
+    let tight = QueryCtx::with_limits(
+        ClientFlags::with_do(),
+        std::time::Duration::from_secs(10),
+        3,
+    );
+    let res = r
+        .resolve_validated(
+            &tight,
+            &n("www.example.test"),
+            RecordType::A,
+            RecordClass::IN,
+        )
+        .await;
+    let err = res.err().expect("validation can't complete on this budget");
+    assert!(
+        err.downcast_ref::<super::answer::ValidationIncomplete>()
+            .is_some(),
+        "{err:#}"
+    );
+    let key =
+        crate::cache::entry::CacheKey::new(n("www.example.test"), RecordType::A, RecordClass::IN);
+    assert!(r.inner.cache.lookup(&key).is_none(), "nothing cached");
+    // The next client validates normally.
+    let m = a(&r, "www.example.test").await;
+    assert_rcode_ad(&m, Rcode::NoError, true);
+}
+
+/// Regression (review C7): with an island trust anchor at example.test
+/// (no anchor above it), a forged answer whose RRSIG names `test.` as
+/// signer used to be judged by `test.`'s trust — no anchor, so Insecure —
+/// and served. The signer must sit at or below the owner's anchor.
+#[tokio::test]
+async fn signer_above_the_island_anchor_is_bogus() {
+    use crate::dnssec::lab::rrsig_to_record;
+    use crate::dnssec::records::Rrsig;
+    use crate::dnssec::trust_anchor::{TrustAnchor, TrustAnchors};
+
+    let mut b = LabBuilder::new();
+    b.zone("test");
+    let z = b.zone("example.test").a("www.example.test", 1);
+    let ksk = z.ksks().next().unwrap().clone();
+    let lab = b.build().await;
+    let mut settings = lab.settings();
+    settings.anchors = TrustAnchors::new(vec![TrustAnchor {
+        owner: n("example.test"),
+        ds: ksk.ds(
+            &n("example.test"),
+            crate::dnssec::algorithms::DigestType::Sha256,
+        ),
+    }]);
+    let resolver = |fwd: std::net::SocketAddr| {
+        Resolver::new(
+            CacheStore::new(1000, 0, 86_400, 300),
+            vec![fwd],
+            10,
+            crate::dnssec::DnssecValidator::with_settings(settings.clone()),
+            false,
+            30,
+        )
+    };
+
+    // Genuine: Secure through the island anchor.
+    let honest = lab.forwarder(|_| {}).await;
+    let m = a(&resolver(honest.addr), "www.example.test").await;
+    assert_rcode_ad(&m, Rcode::NoError, true);
+
+    // Forged data, RRSIG re-labelled as signed by `test.`.
+    let forged = lab
+        .forwarder(|m| {
+            if m.questions[0].name != n("www.example.test") {
+                return;
+            }
+            for rr in &mut m.answers {
+                match &mut rr.rdata {
+                    RData::A(ip) => *ip = std::net::Ipv4Addr::new(203, 0, 113, 66),
+                    RData::Raw { data, .. } if rr.rtype == RecordType::RRSIG => {
+                        let mut sig = Rrsig::parse(data).unwrap();
+                        sig.signer = n("test");
+                        *rr = rrsig_to_record(&rr.name, rr.ttl, &sig);
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await;
+    let m = a(&resolver(forged.addr), "www.example.test").await;
+    assert_eq!(m.header.rcode, Rcode::ServFail, "{m:?}");
+    assert!(m.answers.is_empty());
+}
+
+/// Regression (review C13): a wildcard CNAME in a signed zone pointing
+/// into an insecure child; the end of the chain is an unsigned NODATA
+/// from the child. The earlier hop's NSEC (signed by the parent) used to
+/// be taken as the denial's signer, making a correct answer Bogus.
+#[tokio::test]
+async fn wildcard_cname_into_insecure_child_ends_insecure() {
+    let mut b = LabBuilder::new();
+    b.zone("test");
+    b.zone("example.test")
+        .a("www.example.test", 1)
+        .cname("*.wild.example.test", "x.cdn.example.test");
+    b.unsigned_zone("cdn.example.test")
+        .a("x.cdn.example.test", 7);
+    let lab = b.build().await;
+    let r = lab.resolver();
+    // Positive: the A at the insecure end.
+    let m = a(&r, "foo.wild.example.test").await;
+    assert_rcode_ad(&m, Rcode::NoError, false);
+    assert!(m.answers.iter().any(|x| x.rtype == RecordType::A));
+    // Negative at the insecure end: NODATA, not SERVFAIL.
+    let m = query(&r, "foo.wild.example.test", RecordType::AAAA).await;
+    assert_rcode_ad(&m, Rcode::NoError, false);
+}
+
+/// Regression (review C14): asking for the CNAME itself must not chase
+/// it — the dangling target's NXDOMAIN used to come back as the answer.
+#[tokio::test]
+async fn cname_query_is_not_chased() {
+    for validator in [true, false] {
+        let lab = lab(NSEC).await;
+        let r = lab.resolver_with(crate::dnssec::DnssecValidator::with_settings(
+            crate::dnssec::validator::ValidatorSettings {
+                enabled: validator,
+                ..lab.settings()
+            },
+        ));
+        let m = query(&r, "dead.example.test", RecordType::CNAME).await;
+        assert_rcode_ad(&m, Rcode::NoError, validator);
+        assert!(m.answers.iter().any(|x| x.rtype == RecordType::CNAME));
+        assert!(!m.answers.iter().any(|x| x.name == n("nothing.other.test")));
+    }
 }
