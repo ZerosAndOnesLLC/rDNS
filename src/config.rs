@@ -446,15 +446,31 @@ impl Config {
 
     /// Parse and validate a config from TOML text.
     pub fn parse(content: &str) -> anyhow::Result<Self> {
+        Self::parse_inner(content, false)
+    }
+
+    /// Test-only: like [`Config::parse`], but accepts `resolver.dnssec =
+    /// true` before validation ships, so tests (e.g. the signed lab
+    /// harness) can exercise the validating code paths. Not compiled into
+    /// release builds, so users can't bypass the guard.
+    #[cfg(test)]
+    pub fn parse_allowing_unreleased_dnssec(content: &str) -> anyhow::Result<Self> {
+        Self::parse_inner(content, true)
+    }
+
+    fn parse_inner(content: &str, allow_unreleased_dnssec: bool) -> anyhow::Result<Self> {
         let config: Config = toml::from_str(content)
             .map_err(|e| anyhow::anyhow!("Failed to parse config: {}", e))?;
-        config.validate()?;
+        config.validate(allow_unreleased_dnssec)?;
         Ok(config)
     }
 
     /// Reject settings that would promise behaviour rDNS doesn't provide.
-    fn validate(&self) -> anyhow::Result<()> {
-        if self.resolver.dnssec && !crate::dnssec::VALIDATION_IMPLEMENTED {
+    fn validate(&self, allow_unreleased_dnssec: bool) -> anyhow::Result<()> {
+        if self.resolver.dnssec
+            && !crate::dnssec::VALIDATION_IMPLEMENTED
+            && !allow_unreleased_dnssec
+        {
             anyhow::bail!(
                 "resolver.dnssec = true is not supported: rDNS does not yet \
                  perform DNSSEC validation and would serve unverified answers. \
@@ -527,6 +543,18 @@ mod tests {
             let err = res.unwrap_err().to_string();
             assert!(err.contains("resolver.dnssec"), "unexpected error: {err}");
         }
+    }
+
+    /// Tests can enable validation before it ships; normal parsing can't.
+    #[test]
+    fn test_only_parse_enables_dnssec() {
+        let toml = format!("{MINIMAL}[resolver]\ndnssec = true\n");
+        let cfg = Config::parse_allowing_unreleased_dnssec(&toml).unwrap();
+        assert!(cfg.resolver.dnssec);
+        assert_eq!(
+            Config::parse(&toml).is_ok(),
+            crate::dnssec::VALIDATION_IMPLEMENTED
+        );
     }
 
     /// The shipped example config must load as-is.

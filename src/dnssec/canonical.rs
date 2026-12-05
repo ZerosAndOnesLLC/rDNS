@@ -399,4 +399,36 @@ mod tests {
         ));
         assert_eq!(signed_data(&sig, &[]), Err(CanonicalError::EmptyRrset));
     }
+
+    #[test]
+    fn non_utf8_and_mixed_case_owner_canonicalizes_exactly() {
+        use super::super::algorithms::Algorithm;
+        // Owner "\xffAb.Example": the 0xff octet is kept, ASCII lowercased.
+        let (owner, _) = DnsName::decode_preserving_case(b"\x03\xffAb\x07Example\x00", 0).unwrap();
+        let rr = ResourceRecord {
+            name: owner,
+            rtype: RecordType::TXT,
+            rclass: RecordClass::IN,
+            ttl: 1,
+            rdata: RData::TXT(vec![b"MiXeD".to_vec()]),
+        };
+        let sig = Rrsig {
+            type_covered: RecordType::TXT,
+            algorithm: Algorithm::Ed25519,
+            labels: 2,
+            original_ttl: 60,
+            expiration: 2,
+            inception: 1,
+            key_tag: 1,
+            signer: n("example"),
+            signature: vec![0],
+        };
+        let data = signed_data(&sig, &[&rr]).unwrap();
+        let mut prefix = Vec::new();
+        sig.signed_prefix(&mut prefix);
+        let rest = &data[prefix.len()..];
+        assert!(rest.starts_with(b"\x03\xffab\x07example\x00"));
+        // TXT rdata has no names: case kept.
+        assert!(rest.ends_with(b"\x05MiXeD"));
+    }
 }

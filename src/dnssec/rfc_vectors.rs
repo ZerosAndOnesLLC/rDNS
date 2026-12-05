@@ -369,3 +369,298 @@ fn signature_does_not_transfer_between_keys_or_rrsets() {
     let data = signed_data(&rrsig, &[&upper]).unwrap();
     assert!(right_key.verify(&data, &rrsig.signature));
 }
+
+// ------------------------------------------------- RFC 4035 Appendix A
+
+/// RFC 4035 Appendix A: a complete signed zone (`example.`), algorithm 5
+/// (RSA/SHA-1) with ~1024-bit keys, signed 2004-04-09 .. 2004-05-09. An
+/// independent fixture: real signatures over SOA, NS, MX, NSEC, DNSKEY,
+/// DS, A, HINFO and AAAA RRsets, including raw (unparsed) DNSSEC rdata.
+mod rfc4035_zone {
+    use super::*;
+    use crate::dnssec::records::TypeBitmap;
+    use crate::protocol::rdata::SoaData;
+
+    const ZSK: &str = "AQOy1bZVvpPqhg4j7EJoM9rI3ZmyEx2OzDBVrZy/lvI5CQePxXHZS4i8dANH4DX3tbHol61e
+                       k8EFMcsGXxKciJFHyhl94C+NwILQdzsUlSFovBZsyl/NX6yEbtw/xN9ZNcrbYvgjjZ/UVPZI
+                       ySFNsgEYvh0z2542lzMKR4Dh8uZffQ==";
+    const KSK: &str = "AQOeX7+baTmvpVHb2CcLnL1dMRWbuscRvHXlLnXwDzvqp4tZVKp1sZMepFb8MvxhhW3y/0QZ
+                       syCjczGJ1qk8vJe52iOhInKROVLRwxGpMfzPRLMlGybr51bOV/1se0ODacj3DomyB4QB5gKT
+                       Yot/K9alk5/j8vfd4jWCWD+E1Sze0Q==";
+
+    fn rr(owner: &str, rtype: RecordType, rdata: RData) -> ResourceRecord {
+        ResourceRecord {
+            name: name(owner),
+            rtype,
+            rclass: RecordClass::IN,
+            ttl: 3600,
+            rdata,
+        }
+    }
+
+    fn raw(owner: &str, rtype: RecordType, data: Vec<u8>) -> ResourceRecord {
+        rr(
+            owner,
+            rtype,
+            RData::Raw {
+                type_code: rtype.into(),
+                data,
+            },
+        )
+    }
+
+    fn nsec(owner: &str, next: &str, types: &[RecordType]) -> ResourceRecord {
+        let mut data = Vec::new();
+        name(next).encode(&mut data);
+        data.extend_from_slice(TypeBitmap::from_types(types).as_wire());
+        raw(owner, RecordType::NSEC, data)
+    }
+
+    fn sig(covered: RecordType, labels: u8, key_tag: u16, b64: &str) -> Rrsig {
+        Rrsig::parse(&rrsig_rdata(
+            covered,
+            5,
+            labels,
+            3600,
+            rrsig_time("20040509183619"),
+            rrsig_time("20040409183619"),
+            key_tag,
+            "example.",
+            b64,
+        ))
+        .unwrap()
+    }
+
+    /// Verify with SHA-1 allowed; without the switch the key is unusable.
+    fn check(key: &Dnskey, rrsig: &Rrsig, rrset: &[&ResourceRecord]) {
+        assert_eq!(rrsig.key_tag, key.key_tag());
+        assert!(
+            PublicKey::from_dnskey(key, false).is_err(),
+            "SHA-1 off by default"
+        );
+        let public = PublicKey::from_dnskey(key, true).unwrap();
+        let data = signed_data(rrsig, rrset).unwrap();
+        assert!(
+            public.verify(&data, &rrsig.signature),
+            "{}",
+            rrsig.type_covered
+        );
+        let mut bad = rrsig.signature.clone();
+        bad[0] ^= 0x80;
+        assert!(!public.verify(&data, &bad));
+        // Signed in 2004: valid then, expired now.
+        let (inception, expiration) = (rrsig.inception as u64, rrsig.expiration as u64);
+        assert!(rrsig.is_time_valid((inception + expiration) / 2, 0));
+        assert!(!rrsig.is_time_valid(1_800_000_000, 300));
+    }
+
+    #[test]
+    fn apex_rrsets_verify() {
+        let zsk = dnskey(256, 5, ZSK);
+        let ksk = dnskey(257, 5, KSK);
+        assert_eq!((zsk.key_tag(), ksk.key_tag()), (38519, 9465));
+
+        let soa = rr(
+            "example",
+            RecordType::SOA,
+            RData::SOA(SoaData {
+                mname: name("ns1.example"),
+                rname: name("bugs.x.w.example"),
+                serial: 1081539377,
+                refresh: 3600,
+                retry: 300,
+                expire: 3600000,
+                minimum: 3600,
+            }),
+        );
+        check(
+            &zsk,
+            &sig(
+                RecordType::SOA,
+                1,
+                38519,
+                "ONx0k36rcjaxYtcNgq6iQnpNV5+drqYAsC9h7TSJaHCqbhE67Sr6aH2xDUGcqQWu/n0UVzrF
+             vkgO9ebarZ0GWDKcuwlM6eNB5SiX2K74l5LWDA7S/Un/IbtDq4Ay8NMNLQI7Dw7n4p8/rjkB
+             jV7j86HyQgM5e7+miRAz8V01b0I=",
+            ),
+            &[&soa],
+        );
+
+        let ns1 = rr("example", RecordType::NS, RData::NS(name("ns1.example")));
+        let ns2 = rr("example", RecordType::NS, RData::NS(name("ns2.example")));
+        let ns_sig = sig(
+            RecordType::NS,
+            1,
+            38519,
+            "gl13F00f2U0R+SWiXXLHwsMY+qStYy5k6zfdEuivWc+wd1fmbNCyql0Tk7lHTX6UOxc8AgNf
+             4ISFve8XqF4q+o9qlnqIzmppU3LiNeKT4FZ8RO5urFOvoMRTbQxW3U0hXWuggE4g3ZpsHv48
+             0HjMeRaZB/FRPGfJPajngcq6Kwg=",
+        );
+        // RRset order on the wire doesn't matter.
+        check(&zsk, &ns_sig, &[&ns2, &ns1]);
+
+        let mx = rr(
+            "example",
+            RecordType::MX,
+            RData::MX {
+                preference: 1,
+                exchange: name("xx.example"),
+            },
+        );
+        check(
+            &zsk,
+            &sig(
+                RecordType::MX,
+                1,
+                38519,
+                "HyDHYVT5KHSZ7HtO/vypumPmSZQrcOP3tzWB2qaKkHVPfau/DgLgS/IKENkYOGL95G4N+NzE
+             VyNU8dcTOckT+ChPcGeVjguQ7a3Ao9Z/ZkUO6gmmUW4b89rz1PUxW4jzUxj66PTwoVtUU/iM
+             W6OISukd1EQt7a0kygkg+PEDxdI=",
+            ),
+            &[&mx],
+        );
+
+        use RecordType as T;
+        let apex_nsec = nsec(
+            "example",
+            "a.example",
+            &[T::NS, T::SOA, T::MX, T::RRSIG, T::NSEC, T::DNSKEY],
+        );
+        check(
+            &zsk,
+            &sig(
+                RecordType::NSEC,
+                1,
+                38519,
+                "O0k558jHhyrC97ISHnislm4kLMW48C7U7cBmFTfhke5iVqNRVTB1STLMpgpbDIC9hcryoO0V
+             Z9ME5xPzUEhbvGnHd5sfzgFVeGxr5Nyyq4tWSDBgIBiLQUv1ivy29vhXy7WgR62dPrZ0PWvm
+             jfFJ5arXf4nPxp/kEowGgBRzY/U=",
+            ),
+            &[&apex_nsec],
+        );
+
+        // The DNSKEY RRset is signed by both keys.
+        let keys = [
+            raw("example", RecordType::DNSKEY, zsk.to_rdata()),
+            raw("example", RecordType::DNSKEY, ksk.to_rdata()),
+        ];
+        let key_refs: Vec<&ResourceRecord> = keys.iter().collect();
+        check(
+            &ksk,
+            &sig(
+                RecordType::DNSKEY,
+                1,
+                9465,
+                "ZxgauAuIj+k1YoVEOSlZfx41fcmKzTFHoweZxYnz99JVQZJ33wFS0Q0jcP7VXKkaElXk9nYJ
+             XevO/7nAbo88iWsMkSpSR6jWzYYKwfrBI/L9hjYmyVO9m6FjQ7uwM4dCP/bIuV/DKqOAK9NY
+             NC3AHfvCV1Tp4VKDqxqG7R5tTVM=",
+            ),
+            &key_refs,
+        );
+        check(
+            &zsk,
+            &sig(
+                RecordType::DNSKEY,
+                1,
+                38519,
+                "eGL0s90glUqcOmloo/2y+bSzyEfKVOQViD9ZDNhLz/Yn9CQZlDVRJffACQDAUhXpU/oP34ri
+             bKBpysRXosczFrKqS5Oa0bzMOfXCXup9qHApeFIku28Vqfr8Nt7cigZLxjK+u0Ws/4lIRjKk
+             7z5OXogYVaFzHKillDt3HRxHIZM=",
+            ),
+            &key_refs,
+        );
+    }
+
+    #[test]
+    fn delegation_and_leaf_rrsets_verify() {
+        use RecordType as T;
+        let zsk = dnskey(256, 5, ZSK);
+        let mut ds_rdata = vec![0xE1, 0xFF, 5, 1]; // 57855 5 1
+        ds_rdata.extend_from_slice(&hex("B6DCD485719ADCA18E5F3D48A2331627FDD3636B"));
+        assert_eq!(Ds::parse(&ds_rdata).unwrap().key_tag, 57855);
+        let ds_rr = raw("a.example", T::DS, ds_rdata);
+        check(
+            &zsk,
+            &sig(
+                T::DS,
+                2,
+                38519,
+                "oXIKit/QtdG64J/CB+Gi8dOvnwRvqrto1AdQoRkAN15FP3iZ7suB7gvTBmXzCjL7XUgQVcoH
+             kdhyCuzp8W9qJHgRUSwKKkczSyuL64nhgjuDEML8l9wlWVsl7PR2VnZduM9bLyBhaaPmRKX/
+             Fm+v6ccF2EGNLRiY08kdkz+XHHo=",
+            ),
+            &[&ds_rr],
+        );
+
+        let cut_nsec = nsec(
+            "a.example",
+            "ai.example",
+            &[T::NS, T::DS, T::RRSIG, T::NSEC],
+        );
+        check(
+            &zsk,
+            &sig(
+                T::NSEC,
+                2,
+                38519,
+                "cOlYgqJLqlRqmBQ3iap2SyIsK4O5aqpKSobaU9fQ5SMApZmHfq3AgLflkrkXRXvgxTQSKkG2
+             039/cRUs6Jk/25+fi7Xr5nOVJsb0lq4zsB3IBBdjyGDAHE0F5ROJj87996vJupdm1fbH481g
+             sdkOW6Zyqtz3Zos8N0BBkEx+2G4=",
+            ),
+            &[&cut_nsec],
+        );
+
+        let a = rr("ai.example", T::A, RData::A([192, 0, 2, 9].into()));
+        check(
+            &zsk,
+            &sig(
+                T::A,
+                2,
+                38519,
+                "pAOtzLP2MU0tDJUwHOKE5FPIIHmdYsCgTb5BERGgpnJluA9ixOyf6xxVCgrEJW0WNZSsJicd
+             hBHXfDmAGKUajUUlYSAH8tS4ZnrhyymIvk3uArDu2wfT130e9UHnumaHHMpUTosKe22PblOy
+             6zrTpg9FkS0XGVmYRvOTNYx2HvQ=",
+            ),
+            &[&a],
+        );
+
+        let hinfo = rr(
+            "ai.example",
+            T::HINFO,
+            RData::HINFO {
+                cpu: b"KLH-10".to_vec(),
+                os: b"ITS".to_vec(),
+            },
+        );
+        check(
+            &zsk,
+            &sig(
+                T::HINFO,
+                2,
+                38519,
+                "Iq/RGCbBdKzcYzlGE4ovbr5YcB+ezxbZ9W0le/7WqyvhOO9J16HxhhL7VY/IKmTUY0GGdcfh
+             ZEOCkf4lEykZF9NPok1/R/fWrtzNp8jobuY7AZEcZadp1WdDF3jc2/ndCa5XZhLKD3JzOsBw
+             FvL8sqlS5QS6FY/ijFEDnI4RkZA=",
+            ),
+            &[&hinfo],
+        );
+
+        let aaaa = rr(
+            "ai.example",
+            T::AAAA,
+            RData::AAAA("2001:db8::f00:baa9".parse().unwrap()),
+        );
+        check(
+            &zsk,
+            &sig(
+                T::AAAA,
+                2,
+                38519,
+                "nLcpFuXdT35AcE+EoafOUkl69KB+/e56XmFKkewXG2IadYLKAOBIoR5+VoQV3XgTcofTJNsh
+             1rnF6Eav2zpZB3byI6yo2bwY8MNkr4A7cL9TcMmDwV/hWFKsbGBsj8xSCN/caEL2CWY/5XP2
+             sZM6QjBBLmukH30+w1z3h8PUP2o=",
+            ),
+            &[&aaaa],
+        );
+    }
+}

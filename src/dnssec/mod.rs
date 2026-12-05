@@ -6,6 +6,8 @@ pub mod canonical;
 pub mod crypto;
 #[allow(dead_code)]
 pub mod nsec3;
+#[cfg(test)]
+mod parser_fuzz;
 #[allow(dead_code)]
 pub mod records;
 #[cfg(test)]
