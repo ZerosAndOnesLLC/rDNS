@@ -27,6 +27,18 @@ All notable changes to rDNS are documented in this file. The format is based on
 - TLS now uses only the aws-lc-rs provider, so DoT clients that support it
   negotiate the post-quantum hybrid key exchange X25519MLKEM768.
 
+### Changed
+- Recursive resolution caches zone cuts learnt from referrals, so lookups
+  start at the closest known zone instead of the root servers each time.
+  A cached delegation whose servers all stop answering is dropped and
+  resolution restarts from the root.
+- Concurrent identical lookups (same name, type, class) share one upstream
+  fetch.
+- Each client query is bounded: at most 64 upstream queries, 8 nested
+  lookups and 15 seconds across everything it triggers (CNAME targets,
+  nameserver address lookups, DNS64). Exceeding a bound answers SERVFAIL.
+- Upstream EDNS options are no longer relayed to clients.
+
 ### Fixed
 - Truncated upstream answers (TC=1, or a UDP answer larger than the payload
   size rDNS advertises) are now retried over TCP — in iterative resolution,

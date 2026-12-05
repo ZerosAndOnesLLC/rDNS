@@ -1,10 +1,11 @@
+use super::context::QueryCtx;
+use super::delegation::{DelegationCache, ZoneServers};
 use super::transport::{self, QueryFlags};
 use crate::protocol::message::Message;
 use crate::protocol::name::DnsName;
 use crate::protocol::rcode::Rcode;
 use crate::protocol::rdata::RData;
-use crate::protocol::record::RecordType;
-use std::collections::HashSet;
+use crate::protocol::record::{RecordClass, RecordType};
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
@@ -36,11 +37,13 @@ pub fn root_hints() -> Vec<SocketAddr> {
 
 /// Fixed inputs to one iterative resolution.
 pub struct IterParams<'a> {
-    /// Where every resolution (including glueless NS lookups) starts.
+    /// Where a resolution starts when no enclosing delegation is cached.
     pub roots: &'a [SocketAddr],
+    /// Zone cuts learnt from earlier referrals.
+    pub delegations: &'a DelegationCache,
     /// Maximum referrals followed per lookup.
     pub max_depth: u8,
-    /// Per-exchange timeout.
+    /// Per-exchange timeout (further capped by the query deadline).
     pub timeout: Duration,
     pub flags: QueryFlags,
     /// Test lab: nameserver IPs learnt from glue / NS lookups are mapped to
@@ -50,23 +53,7 @@ pub struct IterParams<'a> {
     pub lab_addrs: Option<&'a std::collections::HashMap<IpAddr, SocketAddr>>,
 }
 
-impl<'a> IterParams<'a> {
-    pub fn new(
-        roots: &'a [SocketAddr],
-        max_depth: u8,
-        timeout: Duration,
-        flags: QueryFlags,
-    ) -> Self {
-        Self {
-            roots,
-            max_depth,
-            timeout,
-            flags,
-            #[cfg(test)]
-            lab_addrs: None,
-        }
-    }
-
+impl IterParams<'_> {
     /// Where to send queries for a nameserver at `ip`.
     fn ns_addr(&self, ip: IpAddr) -> SocketAddr {
         #[cfg(test)]
@@ -77,22 +64,19 @@ impl<'a> IterParams<'a> {
     }
 }
 
-/// Nesting limit for glueless NS lookups (an NS lookup that itself needs
-/// a glueless NS lookup, ...).
-const MAX_GLUE_DEPTH: u8 = 3;
-/// Total glueless NS lookups per top-level resolution.
-const MAX_GLUE_LOOKUPS: u8 = 8;
+/// Resolves nameserver addresses for glueless referrals. Implemented by
+/// the resolver, so NS lookups share its cache, coalescing and the
+/// client query's [`QueryCtx`].
+pub trait NsAddressLookup: Sync {
+    fn ns_addresses<'a>(
+        &'a self,
+        ns: &'a DnsName,
+        ctx: &'a QueryCtx,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<Vec<IpAddr>>> + Send + 'a>>;
+}
+
 /// NS names tried per glueless referral before giving up.
 const MAX_GLUELESS_NS_TRIED: usize = 3;
-
-/// Mutable state shared by a resolution and its nested NS lookups.
-/// Phase 2b grows this into the per-client-query context.
-struct IterState {
-    /// Lookups currently on the stack: a repeat is a dependency cycle
-    /// (ns1.a. needs ns2.b. needs ns1.a.).
-    in_progress: HashSet<(DnsName, RecordType)>,
-    glue_lookups_left: u8,
-}
 
 /// Send a DNS query to a specific server and wait for a response
 /// (UDP, then TCP if truncated).
@@ -106,52 +90,83 @@ pub async fn query_server(
     transport::exchange(server, question_name, question_type, flags, timeout).await
 }
 
-/// Perform iterative resolution starting from the root servers in
-/// `params`. Follows referrals (NS delegations) until we get an answer,
-/// resolving nameserver addresses itself when a referral has no glue.
+/// Perform iterative resolution, starting at the closest cached delegation
+/// (or the roots). Follows referrals until we get an answer, resolving
+/// nameserver addresses through `ns_lookup` when a referral has no glue.
 pub async fn iterate(
     question_name: &DnsName,
     question_type: RecordType,
     params: &IterParams<'_>,
+    ns_lookup: &dyn NsAddressLookup,
+    ctx: &QueryCtx,
 ) -> anyhow::Result<Message> {
-    let mut state = IterState {
-        in_progress: HashSet::new(),
-        glue_lookups_left: MAX_GLUE_LOOKUPS,
+    // DS lives in the parent zone (RFC 4035 §3.1.4.1): start above the
+    // cut, or the child's servers would be asked for it.
+    let anchor = if question_type == RecordType::DS {
+        question_name.trim_left(1).unwrap_or_else(DnsName::root)
+    } else {
+        question_name.clone()
     };
-    iterate_inner(question_name, question_type, params, &mut state, 0).await
+    if let Some(cached) = params.delegations.closest(&anchor) {
+        match follow_referrals(
+            question_name,
+            question_type,
+            params,
+            ns_lookup,
+            ctx,
+            Some(&cached),
+        )
+        .await
+        {
+            Err(IterError::StartUnreachable(e)) => {
+                // Every cached server failed: the delegation is lame or
+                // renumbered. Forget it and start over from the roots.
+                tracing::debug!(zone = %cached.zone, error = %e, "Cached delegation unreachable; restarting from roots");
+                params.delegations.remove(&cached.zone);
+            }
+            other => return other.map_err(IterError::into_anyhow),
+        }
+    }
+    follow_referrals(question_name, question_type, params, ns_lookup, ctx, None)
+        .await
+        .map_err(IterError::into_anyhow)
 }
 
-fn iterate_inner<'a>(
-    question_name: &'a DnsName,
-    question_type: RecordType,
-    params: &'a IterParams<'a>,
-    state: &'a mut IterState,
-    glue_depth: u8,
-) -> Pin<Box<dyn Future<Output = anyhow::Result<Message>> + Send + 'a>> {
-    Box::pin(async move {
-        let key = (question_name.clone(), question_type);
-        if !state.in_progress.insert(key.clone()) {
-            anyhow::bail!("Resolution loop: {question_name} {question_type} depends on itself");
+enum IterError {
+    /// No server of the starting zone answered.
+    StartUnreachable(anyhow::Error),
+    Other(anyhow::Error),
+}
+
+impl IterError {
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::StartUnreachable(e) | Self::Other(e) => e,
         }
-        let result =
-            follow_referrals(question_name, question_type, params, state, glue_depth).await;
-        state.in_progress.remove(&key);
-        result
-    })
+    }
+}
+
+impl From<anyhow::Error> for IterError {
+    fn from(e: anyhow::Error) -> Self {
+        Self::Other(e)
+    }
 }
 
 async fn follow_referrals(
     question_name: &DnsName,
     question_type: RecordType,
     params: &IterParams<'_>,
-    state: &mut IterState,
-    glue_depth: u8,
-) -> anyhow::Result<Message> {
-    let mut servers = params.roots.to_vec();
-    // The zone the current `servers` are authoritative for. Every referral
-    // must move strictly closer to the query name, or a lame / malicious
-    // server could bounce us around until max_depth.
-    let mut zone = DnsName::root();
+    ns_lookup: &dyn NsAddressLookup,
+    ctx: &QueryCtx,
+    start: Option<&ZoneServers>,
+) -> Result<Message, IterError> {
+    // `zone` is what the current `servers` are authoritative for. Every
+    // referral must move strictly closer to the query name, or a lame /
+    // malicious server could bounce us around until max_depth.
+    let (mut zone, mut servers) = match start {
+        Some(z) => (z.zone.clone(), z.servers.to_vec()),
+        None => (DnsName::root(), params.roots.to_vec()),
+    };
 
     for depth in 1..=params.max_depth {
         // Try each server until one responds
@@ -159,15 +174,8 @@ async fn follow_referrals(
         let mut response = None;
 
         for server in &servers {
-            match query_server(
-                question_name,
-                question_type,
-                *server,
-                params.flags,
-                params.timeout,
-            )
-            .await
-            {
+            let timeout = ctx.start_upstream_query(params.timeout)?;
+            match query_server(question_name, question_type, *server, params.flags, timeout).await {
                 Ok(resp) => {
                     response = Some(resp);
                     break;
@@ -182,7 +190,12 @@ async fn follow_referrals(
         let resp = match response {
             Some(r) => r,
             None => {
-                return Err(last_error.unwrap_or_else(|| anyhow::anyhow!("No servers available")));
+                let e = last_error.unwrap_or_else(|| anyhow::anyhow!("No servers available"));
+                return Err(if depth == 1 {
+                    IterError::StartUnreachable(e)
+                } else {
+                    IterError::Other(e)
+                });
             }
         };
 
@@ -200,65 +213,67 @@ async fn follow_referrals(
             return Ok(resp); // No referral possible, return what we have
         };
         if cut.label_count() <= zone.label_count() || !cut.is_subdomain_of(&zone) {
-            anyhow::bail!("Referral from {zone} to {cut} does not descend towards {question_name}");
+            return Err(anyhow::anyhow!(
+                "Referral from {zone} to {cut} does not descend towards {question_name}"
+            )
+            .into());
         }
 
         let mut referral_servers = extract_referral_addresses(&resp, question_name, params);
         if referral_servers.is_empty() {
             let ns_names = extract_ns_names(&resp, &cut);
             tracing::debug!(zone = %cut, ns = ?ns_names, "Glueless referral; resolving NS addresses");
-            referral_servers = resolve_ns_addresses(&ns_names, params, state, glue_depth).await?;
+            referral_servers = resolve_ns_addresses(&ns_names, params, ns_lookup, ctx).await?;
         }
+
+        let ns_ttl = resp
+            .authority
+            .iter()
+            .filter(|rr| rr.name == cut && rr.rtype == RecordType::NS)
+            .map(|rr| rr.ttl)
+            .min()
+            .unwrap_or(0);
+        params
+            .delegations
+            .insert(cut.clone(), referral_servers.clone(), ns_ttl);
 
         tracing::debug!(depth, zone = %cut, servers = ?referral_servers, "Following referral");
         zone = cut;
         servers = referral_servers;
     }
 
-    anyhow::bail!("Max recursion depth ({}) exceeded", params.max_depth)
+    Err(anyhow::anyhow!("Max recursion depth ({}) exceeded", params.max_depth).into())
 }
 
 /// Resolve the addresses of a glueless referral's nameservers. Stops at
-/// the first NS that yields addresses.
+/// the first NS that yields addresses. NS names whose own lookup is already
+/// in progress in this query are skipped (dependency cycle).
 async fn resolve_ns_addresses(
     ns_names: &[DnsName],
     params: &IterParams<'_>,
-    state: &mut IterState,
-    glue_depth: u8,
+    ns_lookup: &dyn NsAddressLookup,
+    ctx: &QueryCtx,
 ) -> anyhow::Result<Vec<SocketAddr>> {
-    if glue_depth >= MAX_GLUE_DEPTH {
-        anyhow::bail!("Glueless referral nesting exceeds {MAX_GLUE_DEPTH}");
-    }
+    let mut last_error = None;
     for ns in ns_names.iter().take(MAX_GLUELESS_NS_TRIED) {
-        if state.in_progress.contains(&(ns.clone(), RecordType::A)) {
+        if ctx.is_resolving(&(ns.clone(), RecordType::A, RecordClass::IN)) {
             tracing::debug!(ns = %ns, "Skipping NS whose address lookup is already in progress (cycle)");
             continue;
         }
-        if state.glue_lookups_left == 0 {
-            anyhow::bail!("Glueless NS lookup budget ({MAX_GLUE_LOOKUPS}) exhausted");
-        }
-        state.glue_lookups_left -= 1;
-
-        match iterate_inner(ns, RecordType::A, params, state, glue_depth + 1).await {
-            Ok(resp) => {
-                let addrs: Vec<SocketAddr> = resp
-                    .answers
-                    .iter()
-                    .filter(|rr| rr.name == *ns)
-                    .filter_map(|rr| match &rr.rdata {
-                        RData::A(ip) => Some(params.ns_addr((*ip).into())),
-                        _ => None,
-                    })
-                    .collect();
-                if !addrs.is_empty() {
-                    return Ok(addrs);
-                }
-                tracing::debug!(ns = %ns, "NS name has no A records");
+        match ns_lookup.ns_addresses(ns, ctx).await {
+            Ok(ips) if !ips.is_empty() => {
+                return Ok(ips.into_iter().map(|ip| params.ns_addr(ip)).collect());
             }
-            Err(e) => tracing::debug!(ns = %ns, error = %e, "NS address lookup failed"),
+            Ok(_) => tracing::debug!(ns = %ns, "NS name has no addresses"),
+            Err(e) => {
+                tracing::debug!(ns = %ns, error = %e, "NS address lookup failed");
+                last_error = Some(e);
+            }
         }
     }
-    anyhow::bail!("No address found for any nameserver of the glueless referral")
+    Err(last_error.unwrap_or_else(|| {
+        anyhow::anyhow!("No address found for any nameserver of the glueless referral")
+    }))
 }
 
 /// The zone cut a referral delegates to: the owner of the in-bailiwick NS
@@ -417,8 +432,21 @@ pub(crate) fn rand_id() -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::record::{RecordClass, ResourceRecord};
+    use crate::protocol::record::ResourceRecord;
     use std::net::Ipv4Addr;
+
+    fn test_params() -> IterParams<'static> {
+        static DELEGATIONS: std::sync::LazyLock<DelegationCache> =
+            std::sync::LazyLock::new(DelegationCache::new);
+        IterParams {
+            roots: &[],
+            delegations: &DELEGATIONS,
+            max_depth: 10,
+            timeout: Duration::from_secs(1),
+            flags: QueryFlags::default(),
+            lab_addrs: None,
+        }
+    }
 
     #[test]
     fn test_root_hints() {
@@ -521,7 +549,7 @@ mod tests {
 
         // Query for www.example.com — NS at example.com is in-bailiwick
         let query_name = DnsName::from_str("www.example.com").unwrap();
-        let addrs = extract_referral_addresses(&response, &query_name, &test_params(&[]));
+        let addrs = extract_referral_addresses(&response, &query_name, &test_params());
         assert_eq!(addrs.len(), 1);
         assert_eq!(
             addrs[0],
@@ -530,7 +558,7 @@ mod tests {
 
         // Query for www.other.com — NS at example.com is out-of-bailiwick
         let other_name = DnsName::from_str("www.other.com").unwrap();
-        let addrs = extract_referral_addresses(&response, &other_name, &test_params(&[]));
+        let addrs = extract_referral_addresses(&response, &other_name, &test_params());
         assert_eq!(addrs.len(), 0);
     }
 
@@ -579,262 +607,11 @@ mod tests {
         };
 
         let query = DnsName::from_str("google.com").unwrap();
-        let addrs = extract_referral_addresses(&response, &query, &test_params(&[]));
+        let addrs = extract_referral_addresses(&response, &query, &test_params());
         assert_eq!(addrs.len(), 1, "sibling glue must be accepted");
         assert_eq!(
             addrs[0],
             SocketAddr::new(Ipv4Addr::new(192, 5, 6, 30).into(), 53)
         );
-    }
-
-    // ---- Lab tests: mock servers on 127.0.0.1, fake glue IPs mapped to them.
-
-    use crate::resolver::transport::test_server::{self, MockServer, Via};
-    use std::collections::HashMap;
-    use std::sync::Arc;
-
-    fn test_params(roots: &[SocketAddr]) -> IterParams<'_> {
-        IterParams::new(
-            roots,
-            10,
-            Duration::from_secs(1),
-            QueryFlags::iterative(false),
-        )
-    }
-
-    fn name(s: &str) -> DnsName {
-        DnsName::from_str(s).unwrap()
-    }
-
-    fn rr(owner: &str, rtype: RecordType, rdata: RData) -> ResourceRecord {
-        ResourceRecord {
-            name: name(owner),
-            rtype,
-            rclass: RecordClass::IN,
-            ttl: 300,
-            rdata,
-        }
-    }
-
-    fn a(owner: &str, last: u8) -> ResourceRecord {
-        rr(
-            owner,
-            RecordType::A,
-            RData::A(Ipv4Addr::new(192, 0, 2, last)),
-        )
-    }
-
-    fn ns(owner: &str, target: &str) -> ResourceRecord {
-        rr(owner, RecordType::NS, RData::NS(name(target)))
-    }
-
-    /// Referral to `cut` served by `targets`, with optional glue.
-    fn referral(q: &Message, cut: &str, targets: &[&str], glue: Vec<ResourceRecord>) -> Message {
-        let mut resp = test_server::reply_to(q);
-        resp.authority = targets.iter().map(|t| ns(cut, t)).collect();
-        resp.additional = glue;
-        resp
-    }
-
-    /// Authoritative answer.
-    fn answer(q: &Message, answers: Vec<ResourceRecord>) -> Message {
-        let mut resp = test_server::reply_to(q);
-        resp.header.aa = true;
-        resp.answers = answers;
-        resp
-    }
-
-    fn qname(q: &Message) -> String {
-        q.questions[0].name.to_dotted().to_lowercase()
-    }
-
-    async fn mock(
-        f: impl Fn(&Message, &str) -> Option<Message> + Send + Sync + 'static,
-    ) -> MockServer {
-        test_server::start(Arc::new(move |q, _| f(q, &qname(q)))).await
-    }
-
-    fn lab_map(entries: &[(u8, &MockServer)]) -> HashMap<IpAddr, SocketAddr> {
-        entries
-            .iter()
-            .map(|(last, m)| (IpAddr::V4(Ipv4Addr::new(192, 0, 2, *last)), m.addr))
-            .collect()
-    }
-
-    #[tokio::test]
-    async fn follows_referral_with_glue() {
-        let zone = mock(|q, n| match n {
-            "www.example.test." => Some(answer(q, vec![a("www.example.test", 80)])),
-            _ => None,
-        })
-        .await;
-        let root = mock(|q, _| {
-            Some(referral(
-                q,
-                "example.test",
-                &["ns.example.test"],
-                vec![a("ns.example.test", 3)],
-            ))
-        })
-        .await;
-        let map = lab_map(&[(3, &zone)]);
-        let roots = [root.addr];
-        let mut params = test_params(&roots);
-        params.lab_addrs = Some(&map);
-
-        let resp = iterate(&name("www.example.test"), RecordType::A, &params)
-            .await
-            .unwrap();
-        assert_eq!(resp.answers, vec![a("www.example.test", 80)]);
-    }
-
-    #[tokio::test]
-    async fn follows_glueless_referral() {
-        // example.test is served by ns.glue.test, whose address the root
-        // referral doesn't carry: it must be resolved from the root.
-        let example = mock(|q, n| match n {
-            "www.example.test." => Some(answer(q, vec![a("www.example.test", 80)])),
-            _ => None,
-        })
-        .await;
-        let glue = mock(|q, n| match n {
-            "ns.glue.test." => Some(answer(q, vec![a("ns.glue.test", 3)])),
-            _ => None,
-        })
-        .await;
-        let root = mock(|q, n| {
-            if n.ends_with("example.test.") {
-                Some(referral(q, "example.test", &["ns.glue.test"], vec![]))
-            } else if n.ends_with("glue.test.") {
-                Some(referral(
-                    q,
-                    "glue.test",
-                    &["ns1.glue.test"],
-                    vec![a("ns1.glue.test", 2)],
-                ))
-            } else {
-                None
-            }
-        })
-        .await;
-        let map = lab_map(&[(2, &glue), (3, &example)]);
-        let roots = [root.addr];
-        let mut params = test_params(&roots);
-        params.lab_addrs = Some(&map);
-
-        let resp = iterate(&name("www.example.test"), RecordType::A, &params)
-            .await
-            .unwrap();
-        assert_eq!(resp.answers, vec![a("www.example.test", 80)]);
-        assert_eq!(glue.udp_count(), 1);
-        assert_eq!(example.udp_count(), 1);
-    }
-
-    #[tokio::test]
-    async fn cyclic_glueless_referral_fails_fast() {
-        // a.test is served by ns.b.test, b.test by ns.a.test, no glue:
-        // resolution can never finish and must not loop or hang.
-        let root = mock(|q, n| {
-            if n.ends_with("a.test.") {
-                Some(referral(q, "a.test", &["ns.b.test"], vec![]))
-            } else if n.ends_with("b.test.") {
-                Some(referral(q, "b.test", &["ns.a.test"], vec![]))
-            } else {
-                None
-            }
-        })
-        .await;
-        let roots = [root.addr];
-        let params = test_params(&roots);
-
-        let res = tokio::time::timeout(
-            Duration::from_secs(5),
-            iterate(&name("www.a.test"), RecordType::A, &params),
-        )
-        .await
-        .expect("cyclic glueless referral must not hang");
-        assert!(res.is_err());
-        // www.a.test, ns.b.test, ns.a.test — then the cycle is detected.
-        assert!(
-            root.udp_count() <= 3,
-            "root queried {} times",
-            root.udp_count()
-        );
-    }
-
-    #[tokio::test]
-    async fn glueless_lookup_budget_is_bounded() {
-        // Every NS name lives in a fresh zone that is itself glueless:
-        // n0.test -> ns.n1.test, n1.test -> ns.n2.test, ... forever.
-        let root = mock(|q, n| {
-            let label = n.split('.').rev().nth(2)?; // "nK" in [..].nK.test.
-            let k: u32 = label.strip_prefix('n')?.parse().ok()?;
-            let target = format!("ns.n{}.test", k + 1);
-            Some(referral(
-                q,
-                &format!("n{k}.test"),
-                &[target.as_str()],
-                vec![],
-            ))
-        })
-        .await;
-        let roots = [root.addr];
-        let params = test_params(&roots);
-        let res = iterate(&name("www.n0.test"), RecordType::A, &params).await;
-        assert!(res.is_err());
-        assert!(
-            root.udp_count() <= 1 + usize::from(MAX_GLUE_DEPTH),
-            "root queried {} times",
-            root.udp_count()
-        );
-    }
-
-    #[tokio::test]
-    async fn non_descending_referral_is_rejected() {
-        // The "test" servers refer back to "test" (lame / upward referral).
-        let lame =
-            mock(|q, _| Some(referral(q, "test", &["ns.test"], vec![a("ns.test", 4)]))).await;
-        let root =
-            mock(|q, _| Some(referral(q, "test", &["ns.test"], vec![a("ns.test", 4)]))).await;
-        let map = lab_map(&[(4, &lame)]);
-        let roots = [root.addr];
-        let mut params = test_params(&roots);
-        params.lab_addrs = Some(&map);
-
-        let err = iterate(&name("www.example.test"), RecordType::A, &params)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("does not descend"), "{err}");
-        assert_eq!(lame.udp_count(), 1);
-    }
-
-    #[tokio::test]
-    async fn truncated_referral_is_retried_over_tcp() {
-        let zone = mock(|q, _| Some(answer(q, vec![a("www.example.test", 80)]))).await;
-        let root = test_server::start(Arc::new(|q, via| {
-            let mut resp = referral(
-                q,
-                "example.test",
-                &["ns.example.test"],
-                vec![a("ns.example.test", 3)],
-            );
-            if via == Via::Udp {
-                resp.authority.clear();
-                resp.additional.clear();
-                resp.header.tc = true;
-            }
-            Some(resp)
-        }))
-        .await;
-        let map = lab_map(&[(3, &zone)]);
-        let roots = [root.addr];
-        let mut params = test_params(&roots);
-        params.lab_addrs = Some(&map);
-
-        let resp = iterate(&name("www.example.test"), RecordType::A, &params)
-            .await
-            .unwrap();
-        assert_eq!(resp.answers.len(), 1);
-        assert_eq!(root.tcp_count(), 1);
     }
 }

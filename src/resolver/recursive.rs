@@ -1,18 +1,100 @@
 use crate::cache::CacheStore;
 use crate::cache::entry::{CacheEntry, CacheKey};
 use crate::config::ForwardZoneConfig;
-use crate::dnssec::DnssecValidator;
+use crate::dnssec::{DnssecValidator, ValidationStatus};
+use crate::protocol::edns::{self, EdnsOpt, EdnsOption};
 use crate::protocol::message::Message;
 use crate::protocol::name::DnsName;
 use crate::protocol::rcode::Rcode;
 use crate::protocol::record::{RecordClass, RecordType};
+use crate::resolver::context::{ClientFlags, LookupKey, QueryCtx, WaitCell};
+use crate::resolver::delegation::DelegationCache;
 use crate::resolver::forwarder::ForwarderPool;
-use crate::resolver::iterator::IterParams;
+use crate::resolver::iterator::{IterParams, NsAddressLookup};
 use crate::resolver::transport::QueryFlags;
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, watch};
+
+/// Lifetime of a Bogus SERVFAIL entry (RFC 4035 §4.7 asks for a limit on
+/// how long bad data is remembered; short so a fixed zone recovers fast).
+const BOGUS_TTL: u32 = 60;
+
+/// A resolution result with its DNSSEC validation status.
+#[derive(Clone)]
+pub(crate) struct Resolved {
+    pub message: Message,
+    pub status: ValidationStatus,
+}
+
+/// What an in-flight fetch publishes to its joiners.
+type Shared = Result<Resolved, Arc<str>>;
+
+/// A fetch in progress, shared by every concurrent lookup of its key.
+struct InFlight {
+    rx: watch::Receiver<Option<Shared>>,
+    /// The context running the fetch (for wait-for cycle detection).
+    owner: Arc<WaitCell>,
+}
+
+type InFlightMap = parking_lot::Mutex<HashMap<LookupKey, Arc<InFlight>>>;
+
+/// Removes the owner's in-flight entry when the fetch ends or is cancelled.
+struct InFlightGuard<'a> {
+    map: &'a InFlightMap,
+    key: &'a LookupKey,
+    entry: &'a Arc<InFlight>,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut map = self.map.lock();
+        if map
+            .get(self.key)
+            .is_some_and(|e| Arc::ptr_eq(e, self.entry))
+        {
+            map.remove(self.key);
+        }
+    }
+}
+
+/// Clears a context's published wait when the wait ends or is cancelled.
+struct WaitingGuard<'a>(&'a Arc<WaitCell>);
+
+impl Drop for WaitingGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.waiting_on.lock() = None;
+    }
+}
+
+/// Whether waiting on `target` would close a wait-for cycle back to `me`.
+/// Follows owner → key it waits on → that key's owner …; an unexpectedly
+/// long chain counts as a cycle (fetching independently is always safe).
+fn wait_would_cycle(
+    map: &HashMap<LookupKey, Arc<InFlight>>,
+    target: &InFlight,
+    me: &Arc<WaitCell>,
+) -> bool {
+    const MAX_CHAIN: usize = 32;
+    let mut owner = target.owner.clone();
+    for _ in 0..MAX_CHAIN {
+        if owner.id == me.id {
+            return true;
+        }
+        let Some(next_key) = owner.waiting_on.lock().clone() else {
+            return false;
+        };
+        let Some(next) = map.get(&next_key) else {
+            return false;
+        };
+        owner = next.owner.clone();
+    }
+    true
+}
 
 /// A parsed forward zone: domain suffix → upstream servers.
 struct ForwardZone {
@@ -46,6 +128,13 @@ struct ResolverInner {
     forward_zones: Vec<ForwardZone>,
     /// DNS64 (RFC 6147) synthesis prefix; `None` disables synthesis.
     dns64_prefix: Option<std::net::Ipv6Addr>,
+    /// Zone cuts learnt from referrals (iterative mode).
+    delegations: DelegationCache,
+    /// Fetches in progress, for coalescing identical lookups.
+    inflight: InFlightMap,
+    /// Test lab: glue IP → mock server (see `IterParams::lab_addrs`).
+    #[cfg(test)]
+    lab_addrs: Option<HashMap<IpAddr, SocketAddr>>,
 }
 
 impl Resolver {
@@ -70,6 +159,10 @@ impl Resolver {
                 forwarder_pool: OnceCell::new(),
                 forward_zones: Vec::new(),
                 dns64_prefix: None,
+                delegations: DelegationCache::new(),
+                inflight: InFlightMap::default(),
+                #[cfg(test)]
+                lab_addrs: None,
             }),
         }
     }
@@ -126,8 +219,29 @@ impl Resolver {
                 forwarder_pool: OnceCell::new(),
                 forward_zones,
                 dns64_prefix: None,
+                delegations: DelegationCache::new(),
+                inflight: InFlightMap::default(),
+                #[cfg(test)]
+                lab_addrs: None,
             }),
         }
+    }
+
+    /// Test lab: iterate from `roots` (mock servers), map glue IPs to mock
+    /// servers via `lab_addrs`, short per-query timeout.
+    #[cfg(test)]
+    pub(crate) fn lab(
+        cache: CacheStore,
+        roots: Vec<SocketAddr>,
+        lab_addrs: HashMap<IpAddr, SocketAddr>,
+        validator: DnssecValidator,
+    ) -> Self {
+        let mut r = Self::new(cache, vec![], 10, validator, false, 30);
+        let inner = Arc::get_mut(&mut r.inner).expect("fresh resolver");
+        inner.root_hints = roots;
+        inner.lab_addrs = Some(lab_addrs);
+        inner.query_timeout = Duration::from_millis(500);
+        r
     }
 
     /// Resolve the A records for `name` and synthesize AAAA answers from
@@ -137,11 +251,12 @@ impl Resolver {
     /// Follows CNAME chains itself (bounded): a forwarded upstream that
     /// doesn't chase — e.g. a plain authoritative server — returns just
     /// the CNAME, and synthesis must still reach the terminal A records.
-    /// Each hop goes through `resolve`, so it benefits from (and
+    /// Each hop goes through `resolve_in`, so it benefits from (and
     /// populates) the per-name A cache; re-entry into synthesis is
     /// impossible because the inner queries have `rtype == A`.
     async fn dns64_synthesize(
         &self,
+        ctx: &QueryCtx,
         name: &DnsName,
         rclass: RecordClass,
         prefix: std::net::Ipv6Addr,
@@ -153,7 +268,7 @@ impl Resolver {
         let mut qname = name.clone();
 
         for _ in 0..MAX_CNAME_HOPS {
-            let a_resp = Box::pin(self.resolve(&qname, RecordType::A, rclass)).await;
+            let a_resp = Box::pin(self.resolve_in(ctx, &qname, RecordType::A, rclass)).await;
             if a_resp.header.rcode != Rcode::NoError {
                 return None;
             }
@@ -230,33 +345,43 @@ impl Resolver {
         self.inner.forwarder_pool.get()
     }
 
-    /// Resolve a DNS query. Checks cache first, then resolves recursively or forwards.
-    pub async fn resolve(&self, name: &DnsName, rtype: RecordType, rclass: RecordClass) -> Message {
-        // Check cache
+    /// Resolve a client query. Checks the cache, then resolves (forward
+    /// zone, forwarders or iteration), validates, caches, and applies DNS64.
+    /// Never fails: errors become SERVFAIL (or a stale answer).
+    pub async fn resolve(
+        &self,
+        name: &DnsName,
+        rtype: RecordType,
+        rclass: RecordClass,
+        client: ClientFlags,
+    ) -> Message {
+        let ctx = QueryCtx::new(client);
+        self.resolve_in(&ctx, name, rtype, rclass).await
+    }
+
+    /// [`Resolver::resolve`] within an existing client-query context.
+    async fn resolve_in(
+        &self,
+        ctx: &QueryCtx,
+        name: &DnsName,
+        rtype: RecordType,
+        rclass: RecordClass,
+    ) -> Message {
         let key = CacheKey::new(name.clone(), rtype, rclass);
-        if let Some(entry) = self.inner.cache.lookup(&key) {
-            return self.build_cached_response(name, rtype, rclass, &entry);
-        }
+        match self.resolve_validated(ctx, name, rtype, rclass).await {
+            Ok(Resolved {
+                mut message,
+                status,
+            }) => {
+                if status == ValidationStatus::Bogus && !ctx.client.cd {
+                    // Already answered as SERVFAIL + EDE when it came from
+                    // the cache; a fresh Bogus result carries the data,
+                    // which must not reach a non-CD client.
+                    let mut servfail = self.build_servfail(name, rtype, rclass);
+                    servfail.edns = Some(ede_opt(edns::ede::DNSSEC_BOGUS));
+                    return servfail;
+                }
 
-        // Resolve: check per-domain forward zones first, then global forwarders, then recursive
-        let result = if let Some(zone_servers) = self.match_forward_zone(name) {
-            tracing::debug!(name = %name, servers = ?zone_servers, "Using forward zone");
-            super::forwarder::forward(
-                name,
-                rtype,
-                zone_servers,
-                self.forward_flags(),
-                self.inner.query_timeout,
-            )
-            .await
-        } else if self.inner.forwarders.is_empty() {
-            self.resolve_recursive(name, rtype).await
-        } else {
-            self.resolve_forwarded(name, rtype).await
-        };
-
-        match result {
-            Ok(mut response) => {
                 // DNS64 (RFC 6147): a NoError AAAA answer with no AAAA
                 // records is re-resolved as A and synthesized. The gate is
                 // "no AAAA present", NOT "answers empty" — a name that
@@ -264,39 +389,44 @@ impl Resolver {
                 // the answer section (RFC 6147 §5.1.6 still requires
                 // synthesis there, and that shape is most CDN-hosted
                 // sites). The A re-query follows the same chain, so the
-                // synthesized set carries chain + AAAA records. Runs
-                // BEFORE cache_response so the synthetic answer is cached
-                // positively under the AAAA key — otherwise the negative
-                // entry would suppress synthesis on every cache hit.
-                // NXDOMAIN is never synthesized.
+                // synthesized set carries chain + AAAA records. The
+                // synthetic answer is cached positively under the AAAA
+                // key, replacing the upstream NODATA — otherwise the
+                // negative entry would suppress synthesis on every cache
+                // hit. NXDOMAIN is never synthesized.
                 // TODO: skip synthesis when the response is DNSSEC-Secure
                 // once cryptographic validation lands (the validator never
                 // returns Secure today).
                 if let Some(prefix) = self.inner.dns64_prefix
                     && rtype == RecordType::AAAA
-                    && response.header.rcode == Rcode::NoError
-                    && !response.answers.iter().any(|r| r.rtype == RecordType::AAAA)
-                    && let Some(records) = self.dns64_synthesize(name, rclass, prefix).await
+                    && status != ValidationStatus::Bogus
+                    && message.header.rcode == Rcode::NoError
+                    && !message.answers.iter().any(|r| r.rtype == RecordType::AAAA)
+                    && let Some(records) = self.dns64_synthesize(ctx, name, rclass, prefix).await
                 {
                     tracing::debug!(name = %name, count = records.len(), "DNS64 synthesized AAAA");
-                    response.answers = records;
+                    message.answers = records;
                     // Drop the negative-answer SOA — this is a positive
                     // answer now.
-                    response.authority.clear();
+                    message.authority.clear();
+                    // Synthesized data is never Secure (RFC 6147 §5.5).
+                    self.cache_response(&key, &message, ValidationStatus::Insecure);
+                    message.header.ad = false;
+                    message.edns = None;
+                    return message;
                 }
 
-                // DNSSEC validation
-                let status = self.inner.dnssec_validator.validate(&response);
-                DnssecValidator::set_ad_bit(&mut response, status);
-
-                // Cache the response
-                self.cache_response(&key, &response);
-                response
+                DnssecValidator::set_ad_bit(&mut message, status);
+                // Upstream's OPT (and its options) is not ours to relay.
+                message.edns = None;
+                message
             }
             Err(e) => {
                 // Serve-stale fallback (RFC 8767). Only activates if the
                 // cache has a non-zero stale window — `lookup_stale`
-                // returns None otherwise.
+                // returns None otherwise, and never returns Bogus entries
+                // or signed data past its signatures' expiry (H3). A Bogus
+                // result is not an error, so it never reaches this path.
                 if let Some(stale) = self.inner.cache.lookup_stale(&key) {
                     tracing::info!(
                         name = %name,
@@ -313,9 +443,151 @@ impl Resolver {
         }
     }
 
+    /// Internal resolution entry point (plan: `resolve_validated`): cache,
+    /// then a coalesced upstream fetch, validation and caching. No DNS64
+    /// and no RPZ (RPZ lives in the listener). Returns the data together
+    /// with its validation status; a Bogus result still carries the data
+    /// (for CD=1 clients) but is cached only as SERVFAIL + EDE.
+    pub(crate) async fn resolve_validated(
+        &self,
+        ctx: &QueryCtx,
+        name: &DnsName,
+        rtype: RecordType,
+        rclass: RecordClass,
+    ) -> anyhow::Result<Resolved> {
+        let lookup: LookupKey = (name.clone(), rtype, rclass);
+        let _on_stack = ctx.enter(lookup.clone())?;
+
+        let key = CacheKey::new(name.clone(), rtype, rclass);
+        if let Some(entry) = self.inner.cache.lookup(&key)
+            // CD=1 bypasses the Bogus SERVFAIL entry to get at the data.
+            && !(entry.is_bogus() && ctx.client.cd)
+        {
+            return Ok(Resolved {
+                message: self.build_cached_response(name, rtype, rclass, &entry),
+                status: entry.status,
+            });
+        }
+        self.coalesced(ctx, lookup).await
+    }
+
+    /// Run `fetch` for `key`, sharing one in-flight fetch between all
+    /// concurrent lookups of the same key (plan C3). A joiner first checks
+    /// the wait-for chain (owner of the in-flight fetch → what it waits on
+    /// → its owner …): if it leads back to the joiner, waiting would
+    /// deadlock, so the joiner fetches on its own instead (and its own
+    /// stack then reports the loop). Waits are bounded by the deadline.
+    async fn coalesced(&self, ctx: &QueryCtx, key: LookupKey) -> anyhow::Result<Resolved> {
+        enum Role {
+            Owner(watch::Sender<Option<Shared>>, Arc<InFlight>),
+            Joiner(watch::Receiver<Option<Shared>>),
+            Independent,
+        }
+
+        let role = {
+            let mut map = self.inner.inflight.lock();
+            match map.get(&key) {
+                Some(f) => {
+                    if wait_would_cycle(&map, f, ctx.wait_cell()) {
+                        Role::Independent
+                    } else {
+                        // Published under the map lock, so two contexts
+                        // can't both pass the cycle check at once.
+                        *ctx.wait_cell().waiting_on.lock() = Some(key.clone());
+                        Role::Joiner(f.rx.clone())
+                    }
+                }
+                None => {
+                    let (tx, rx) = watch::channel(None);
+                    let f = Arc::new(InFlight {
+                        rx,
+                        owner: ctx.wait_cell().clone(),
+                    });
+                    map.insert(key.clone(), f.clone());
+                    Role::Owner(tx, f)
+                }
+            }
+        };
+
+        match role {
+            Role::Owner(tx, f) => {
+                let _cleanup = InFlightGuard {
+                    map: &self.inner.inflight,
+                    key: &key,
+                    entry: &f,
+                };
+                let result = self.fetch(ctx, &key).await;
+                let shared = match &result {
+                    Ok(r) => Ok(r.clone()),
+                    Err(e) => Err(Arc::from(format!("{e:#}"))),
+                };
+                let _ = tx.send(Some(shared));
+                result
+            }
+            Role::Joiner(mut rx) => {
+                let _waiting = WaitingGuard(ctx.wait_cell());
+                let deadline = ctx.remaining()?;
+                let outcome =
+                    match tokio::time::timeout(deadline, rx.wait_for(Option::is_some)).await {
+                        Ok(Ok(v)) => (*v).clone(),
+                        // Owner went away without an answer (cancelled).
+                        Ok(Err(_)) => None,
+                        Err(_) => {
+                            anyhow::bail!("query deadline exceeded waiting for an in-flight lookup")
+                        }
+                    };
+                drop(_waiting);
+                match outcome {
+                    Some(Ok(r)) => Ok(r),
+                    Some(Err(e)) => Err(anyhow::anyhow!("{e}")),
+                    None => self.fetch(ctx, &key).await,
+                }
+            }
+            Role::Independent => {
+                tracing::debug!(name = %key.0, rtype = %key.1, "Not joining in-flight lookup: wait-for cycle");
+                self.fetch(ctx, &key).await
+            }
+        }
+    }
+
+    /// Upstream fetch + validation + caching for one key.
+    async fn fetch(&self, ctx: &QueryCtx, key: &LookupKey) -> anyhow::Result<Resolved> {
+        let (name, rtype, rclass) = key;
+        let message = if let Some(zone_servers) = self.match_forward_zone(name) {
+            tracing::debug!(name = %name, servers = ?zone_servers, "Using forward zone");
+            super::forwarder::forward(
+                name,
+                *rtype,
+                zone_servers,
+                self.forward_flags(),
+                self.inner.query_timeout,
+                ctx,
+            )
+            .await?
+        } else if self.inner.forwarders.is_empty() {
+            self.resolve_recursive(ctx, name, *rtype).await?
+        } else {
+            self.resolve_forwarded(ctx, name, *rtype).await?
+        };
+
+        let status = self.inner.dnssec_validator.validate(&message);
+        let cache_key = CacheKey::new(name.clone(), *rtype, *rclass);
+        if status == ValidationStatus::Bogus {
+            tracing::info!(name = %name, rtype = %rtype, "DNSSEC Bogus answer; caching SERVFAIL");
+            self.inner.cache.insert(
+                cache_key,
+                CacheEntry::bogus(BOGUS_TTL, edns::ede::DNSSEC_BOGUS),
+            );
+        } else {
+            self.cache_response(&cache_key, &message, status);
+        }
+        Ok(Resolved { message, status })
+    }
+
     /// Full recursive resolution from root hints.
     async fn resolve_recursive(
         &self,
+        ctx: &QueryCtx,
         name: &DnsName,
         rtype: RecordType,
     ) -> anyhow::Result<Message> {
@@ -323,13 +595,8 @@ impl Resolver {
             tracing::trace!(name = %name, "QNAME minimization enabled");
         }
 
-        let params = IterParams::new(
-            &self.inner.root_hints,
-            self.inner.max_depth,
-            self.inner.query_timeout,
-            QueryFlags::iterative(self.inner.dnssec_validator.is_enabled()),
-        );
-        let response = super::iterator::iterate(name, rtype, &params).await?;
+        let params = self.iter_params();
+        let response = super::iterator::iterate(name, rtype, &params, self, ctx).await?;
 
         // Handle CNAME chains
         if let Some(cname_target) = super::iterator::follow_cnames(&response, name, rtype) {
@@ -338,7 +605,8 @@ impl Resolver {
                 cname = %cname_target,
                 "Following CNAME"
             );
-            let cname_response = super::iterator::iterate(&cname_target, rtype, &params).await?;
+            let cname_response =
+                super::iterator::iterate(&cname_target, rtype, &params, self, ctx).await?;
 
             let mut merged = response;
             for answer in cname_response.answers {
@@ -353,18 +621,29 @@ impl Resolver {
         Ok(response)
     }
 
+    fn iter_params(&self) -> IterParams<'_> {
+        IterParams {
+            roots: &self.inner.root_hints,
+            delegations: &self.inner.delegations,
+            max_depth: self.inner.max_depth,
+            timeout: self.inner.query_timeout,
+            flags: QueryFlags::iterative(self.inner.dnssec_validator.is_enabled()),
+            #[cfg(test)]
+            lab_addrs: self.inner.lab_addrs.as_ref(),
+        }
+    }
+
     /// Forward to upstream resolvers using the connection pool.
     async fn resolve_forwarded(
         &self,
+        ctx: &QueryCtx,
         name: &DnsName,
         rtype: RecordType,
     ) -> anyhow::Result<Message> {
         // Try the pooled forwarder first (much faster under concurrency)
         if let Some(pool) = self.get_forwarder_pool().await {
-            match pool
-                .query(name, rtype, self.forward_flags(), self.inner.query_timeout)
-                .await
-            {
+            let timeout = ctx.start_upstream_query(self.inner.query_timeout)?;
+            match pool.query(name, rtype, self.forward_flags(), timeout).await {
                 Ok(resp) => return Ok(resp),
                 Err(e) => {
                     tracing::debug!(error = %e, "Pooled forwarder failed, falling back");
@@ -379,12 +658,13 @@ impl Resolver {
             &self.inner.forwarders,
             self.forward_flags(),
             self.inner.query_timeout,
+            ctx,
         )
         .await
     }
 
     /// Cache a successful DNS response with bailiwick validation.
-    fn cache_response(&self, key: &CacheKey, response: &Message) {
+    fn cache_response(&self, key: &CacheKey, response: &Message, status: ValidationStatus) {
         let ttl = response
             .answers
             .iter()
@@ -473,6 +753,7 @@ impl Resolver {
             .cloned()
             .collect();
 
+        let ceiling = signature_ttl_ceiling(answers.iter().chain(&authority));
         let entry = CacheEntry::new(
             answers,
             authority,
@@ -480,7 +761,9 @@ impl Resolver {
             ttl,
             negative,
             negative_rcode,
-        );
+        )
+        .with_status(status)
+        .with_ttl_ceiling(ceiling);
 
         self.inner.cache.insert(key.clone(), entry);
     }
@@ -636,6 +919,75 @@ impl Resolver {
     }
 }
 
+impl NsAddressLookup for Resolver {
+    /// Nameserver addresses for a glueless referral, through the normal
+    /// cache / coalescing / validation path within the client's context.
+    fn ns_addresses<'a>(
+        &'a self,
+        ns: &'a DnsName,
+        ctx: &'a QueryCtx,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<Vec<IpAddr>>> + Send + 'a>> {
+        use crate::protocol::rdata::RData;
+        Box::pin(async move {
+            let r = self
+                .resolve_validated(ctx, ns, RecordType::A, RecordClass::IN)
+                .await?;
+            if r.status == ValidationStatus::Bogus {
+                anyhow::bail!("address of nameserver {ns} is DNSSEC-bogus");
+            }
+            Ok(r.message
+                .answers
+                .iter()
+                .filter(|rr| rr.name == *ns)
+                .filter_map(|rr| match &rr.rdata {
+                    RData::A(ip) => Some(IpAddr::V4(*ip)),
+                    _ => None,
+                })
+                .collect())
+        })
+    }
+}
+
+/// An OPT carrying just an Extended DNS Error. The listener moves its
+/// options into the server OPT it sends (when the client used EDNS).
+fn ede_opt(info_code: u16) -> EdnsOpt {
+    EdnsOpt {
+        udp_payload_size: crate::protocol::edns::runtime().udp_payload_size,
+        extended_rcode: 0,
+        version: 0,
+        dnssec_ok: false,
+        z: 0,
+        options: vec![EdnsOption::extended_error(info_code)],
+    }
+}
+
+/// Earliest RRSIG expiry among the records we cache, as seconds from now,
+/// further capped by each RRSIG's original TTL (RFC 4035 §5.3.3). `None`
+/// when nothing is signed. Saturates at 0 for expired signatures.
+fn signature_ttl_ceiling<'a>(
+    records: impl Iterator<Item = &'a crate::protocol::record::ResourceRecord>,
+) -> Option<u32> {
+    use crate::dnssec::records::Rrsig;
+    use crate::protocol::rdata::RData;
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    records
+        .filter(|rr| rr.rtype == RecordType::RRSIG)
+        .filter_map(|rr| match &rr.rdata {
+            RData::Raw { data, .. } => Rrsig::parse(data).ok(),
+            _ => None,
+        })
+        .map(|sig| {
+            let (_, expiration) = sig.validity_window(now);
+            let left = u32::try_from(expiration.saturating_sub(now)).unwrap_or(u32::MAX);
+            left.min(sig.original_ttl)
+        })
+        .min()
+}
+
 /// Check if a record name is in-bailiwick for the query.
 /// A record is in-bailiwick if it's the query name itself, or a parent/ancestor of it.
 fn is_in_bailiwick(record_name: &DnsName, query_name: &DnsName) -> bool {
@@ -681,6 +1033,10 @@ fn synthesize_aaaa_records(
         })
         .collect()
 }
+
+#[cfg(test)]
+#[path = "lab_tests.rs"]
+mod lab_tests;
 
 #[cfg(test)]
 mod tests {
@@ -831,7 +1187,7 @@ mod tests {
         };
 
         let key = CacheKey::new(qname.clone(), RecordType::A, RecordClass::IN);
-        resolver.cache_response(&key, &response);
+        resolver.cache_response(&key, &response, ValidationStatus::Insecure);
 
         let entry = cache.lookup(&key).expect("entry should be cached");
         assert_eq!(
@@ -890,6 +1246,9 @@ mod tests {
             original_ttl: 300,
             inserted_at: std::time::Instant::now(),
             hit_count: 0,
+            status: ValidationStatus::Insecure,
+            ede: None,
+            ttl_ceiling: None,
             wire: std::sync::OnceLock::new(),
         };
 
@@ -942,6 +1301,9 @@ mod tests {
             original_ttl: 300,
             inserted_at: std::time::Instant::now(),
             hit_count: 0,
+            status: ValidationStatus::Insecure,
+            ede: None,
+            ttl_ceiling: None,
             wire: std::sync::OnceLock::new(),
         };
 

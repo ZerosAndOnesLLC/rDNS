@@ -1,0 +1,625 @@
+//! Resolver lab tests: a `Resolver` iterating against mock authoritative
+//! servers on 127.0.0.1, with fake glue IPs (192.0.2.x) mapped to them.
+//! Child module of `recursive`, so private resolver internals are in reach.
+
+use super::*;
+use crate::protocol::rdata::RData;
+use crate::protocol::record::ResourceRecord;
+use crate::resolver::context::MAX_NESTING;
+use crate::resolver::transport::test_server::{self, MockServer, Via};
+use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+fn name(s: &str) -> DnsName {
+    DnsName::from_str(s).unwrap()
+}
+
+fn rr(owner: &str, rtype: RecordType, rdata: RData) -> ResourceRecord {
+    ResourceRecord {
+        name: name(owner),
+        rtype,
+        rclass: RecordClass::IN,
+        ttl: 300,
+        rdata,
+    }
+}
+
+fn a(owner: &str, last: u8) -> ResourceRecord {
+    rr(
+        owner,
+        RecordType::A,
+        RData::A(Ipv4Addr::new(192, 0, 2, last)),
+    )
+}
+
+fn ns(owner: &str, target: &str) -> ResourceRecord {
+    rr(owner, RecordType::NS, RData::NS(name(target)))
+}
+
+/// Referral to `cut` served by `targets`, with optional glue.
+fn referral(q: &Message, cut: &str, targets: &[&str], glue: Vec<ResourceRecord>) -> Message {
+    let mut resp = test_server::reply_to(q);
+    resp.authority = targets.iter().map(|t| ns(cut, t)).collect();
+    resp.additional = glue;
+    resp
+}
+
+/// Authoritative answer.
+fn answer(q: &Message, answers: Vec<ResourceRecord>) -> Message {
+    let mut resp = test_server::reply_to(q);
+    resp.header.aa = true;
+    resp.answers = answers;
+    resp
+}
+
+fn qname(q: &Message) -> String {
+    q.questions[0].name.to_dotted().to_lowercase()
+}
+
+/// Authoritative answer with one A record for whatever was asked.
+fn answer_any(q: &Message, last: u8) -> Message {
+    let owner = qname(q);
+    answer(q, vec![a(&owner, last)])
+}
+
+async fn mock(f: impl Fn(&Message, &str) -> Option<Message> + Send + Sync + 'static) -> MockServer {
+    test_server::start(Arc::new(move |q, _| f(q, &qname(q)))).await
+}
+
+async fn mock_delayed(
+    delay: Duration,
+    f: impl Fn(&Message, &str) -> Option<Message> + Send + Sync + 'static,
+) -> MockServer {
+    test_server::start_delayed(Arc::new(move |q, _| f(q, &qname(q))), delay).await
+}
+
+fn lab_map(entries: &[(u8, &MockServer)]) -> HashMap<IpAddr, SocketAddr> {
+    entries
+        .iter()
+        .map(|(last, m)| (IpAddr::V4(Ipv4Addr::new(192, 0, 2, *last)), m.addr))
+        .collect()
+}
+
+fn cache() -> CacheStore {
+    CacheStore::new(10_000, 0, 86_400, 300)
+}
+
+fn lab(root: &MockServer, map: HashMap<IpAddr, SocketAddr>) -> Resolver {
+    lab_with(root, map, DnssecValidator::new(false))
+}
+
+fn lab_with(root: &MockServer, map: HashMap<IpAddr, SocketAddr>, v: DnssecValidator) -> Resolver {
+    Resolver::lab(cache(), vec![root.addr], map, v)
+}
+
+async fn resolve(r: &Resolver, n: &str) -> Message {
+    r.resolve(
+        &name(n),
+        RecordType::A,
+        RecordClass::IN,
+        ClientFlags::default(),
+    )
+    .await
+}
+
+fn ede_codes(m: &Message) -> Vec<u16> {
+    m.edns
+        .iter()
+        .flat_map(|o| &o.options)
+        .filter(|o| o.code == edns::opt_code::EXTENDED_ERROR && o.data.len() >= 2)
+        .map(|o| u16::from_be_bytes([o.data[0], o.data[1]]))
+        .collect()
+}
+
+// ------------------------------------------------------------- referrals
+
+#[tokio::test]
+async fn follows_referral_with_glue() {
+    let zone = mock(|q, n| match n {
+        "www.example.test." => Some(answer(q, vec![a("www.example.test", 80)])),
+        _ => None,
+    })
+    .await;
+    let root = mock(|q, _| {
+        Some(referral(
+            q,
+            "example.test",
+            &["ns.example.test"],
+            vec![a("ns.example.test", 3)],
+        ))
+    })
+    .await;
+    let r = lab(&root, lab_map(&[(3, &zone)]));
+
+    let resp = resolve(&r, "www.example.test").await;
+    assert_eq!(resp.header.rcode, Rcode::NoError);
+    assert_eq!(resp.answers, vec![a("www.example.test", 80)]);
+}
+
+#[tokio::test]
+async fn follows_glueless_referral_through_the_resolver() {
+    // example.test is served by ns.glue.test, whose address the root
+    // referral doesn't carry: it is resolved as an ordinary lookup.
+    let example = mock(|q, n| n.ends_with("example.test.").then(|| answer_any(q, 80))).await;
+    let glue = mock(|q, n| match n {
+        "ns.glue.test." => Some(answer(q, vec![a("ns.glue.test", 3)])),
+        _ => None,
+    })
+    .await;
+    let root = mock(|q, n| {
+        if n.ends_with("example.test.") {
+            Some(referral(q, "example.test", &["ns.glue.test"], vec![]))
+        } else if n.ends_with("glue.test.") {
+            Some(referral(
+                q,
+                "glue.test",
+                &["ns1.glue.test"],
+                vec![a("ns1.glue.test", 2)],
+            ))
+        } else {
+            None
+        }
+    })
+    .await;
+    let r = lab(&root, lab_map(&[(2, &glue), (3, &example)]));
+
+    let resp = resolve(&r, "www.example.test").await;
+    assert_eq!(resp.answers, vec![a("www.example.test", 80)]);
+    assert_eq!(root.udp_count(), 2, "www.example.test + ns.glue.test");
+    assert_eq!(glue.udp_count(), 1);
+
+    // The NS address went through the normal path, so it is cached.
+    let key = CacheKey::new(name("ns.glue.test"), RecordType::A, RecordClass::IN);
+    assert!(r.inner.cache.lookup(&key).is_some());
+
+    // Delegation cache: another name in example.test goes straight to the
+    // zone's server — no root, no NS lookup.
+    let resp = resolve(&r, "mail.example.test").await;
+    assert_eq!(resp.answers, vec![a("mail.example.test", 80)]);
+    assert_eq!(root.udp_count(), 2);
+    assert_eq!(glue.udp_count(), 1);
+    assert_eq!(example.udp_count(), 2);
+}
+
+#[tokio::test]
+async fn cyclic_glueless_referral_fails_fast() {
+    // a.test is served by ns.b.test, b.test by ns.a.test, no glue:
+    // resolution can never finish and must not loop or hang.
+    let root = mock(|q, n| {
+        if n.ends_with("a.test.") {
+            Some(referral(q, "a.test", &["ns.b.test"], vec![]))
+        } else if n.ends_with("b.test.") {
+            Some(referral(q, "b.test", &["ns.a.test"], vec![]))
+        } else {
+            None
+        }
+    })
+    .await;
+    let r = lab(&root, HashMap::new());
+
+    let resp = tokio::time::timeout(Duration::from_secs(5), resolve(&r, "www.a.test"))
+        .await
+        .expect("cyclic glueless referral must not hang");
+    assert_eq!(resp.header.rcode, Rcode::ServFail);
+    // www.a.test, ns.b.test, ns.a.test — then the cycle is detected.
+    assert!(
+        root.udp_count() <= 3,
+        "root queried {} times",
+        root.udp_count()
+    );
+}
+
+#[tokio::test]
+async fn endless_glueless_chain_is_bounded() {
+    // Every NS name lives in a fresh zone that is itself glueless:
+    // n0.test -> ns.n1.test, n1.test -> ns.n2.test, ... forever.
+    let root = mock(|q, n| {
+        let label = n.split('.').rev().nth(2)?; // "nK" in [..].nK.test.
+        let k: u32 = label.strip_prefix('n')?.parse().ok()?;
+        let target = format!("ns.n{}.test", k + 1);
+        Some(referral(
+            q,
+            &format!("n{k}.test"),
+            &[target.as_str()],
+            vec![],
+        ))
+    })
+    .await;
+    let r = lab(&root, HashMap::new());
+    let resp = resolve(&r, "www.n0.test").await;
+    assert_eq!(resp.header.rcode, Rcode::ServFail);
+    assert!(
+        root.udp_count() <= MAX_NESTING + 1,
+        "root queried {} times",
+        root.udp_count()
+    );
+}
+
+#[tokio::test]
+async fn non_descending_referral_is_rejected() {
+    // The "test" servers refer back to "test" (lame / upward referral).
+    let lame = mock(|q, _| Some(referral(q, "test", &["ns.test"], vec![a("ns.test", 4)]))).await;
+    let root = mock(|q, _| Some(referral(q, "test", &["ns.test"], vec![a("ns.test", 4)]))).await;
+    let r = lab(&root, lab_map(&[(4, &lame)]));
+
+    let ctx = QueryCtx::new(ClientFlags::default());
+    let err = r
+        .resolve_validated(
+            &ctx,
+            &name("www.example.test"),
+            RecordType::A,
+            RecordClass::IN,
+        )
+        .await
+        .err()
+        .expect("must fail");
+    assert!(err.to_string().contains("does not descend"), "{err}");
+    assert_eq!(lame.udp_count(), 1);
+}
+
+#[tokio::test]
+async fn truncated_referral_is_retried_over_tcp() {
+    let zone = mock(|q, _| Some(answer_any(q, 80))).await;
+    let root = test_server::start(Arc::new(|q, via| {
+        let mut resp = referral(
+            q,
+            "example.test",
+            &["ns.example.test"],
+            vec![a("ns.example.test", 3)],
+        );
+        if via == Via::Udp {
+            resp.authority.clear();
+            resp.additional.clear();
+            resp.header.tc = true;
+        }
+        Some(resp)
+    }))
+    .await;
+    let r = lab(&root, lab_map(&[(3, &zone)]));
+
+    let resp = resolve(&r, "www.example.test").await;
+    assert_eq!(resp.answers.len(), 1);
+    assert_eq!(root.tcp_count(), 1);
+}
+
+// ------------------------------------------------------ delegation cache
+
+#[tokio::test]
+async fn lame_cached_delegation_restarts_from_roots() {
+    let alive = Arc::new(AtomicBool::new(true));
+    let a_alive = alive.clone();
+    let old = mock(move |q, _| a_alive.load(Ordering::SeqCst).then(|| answer_any(q, 80))).await;
+    let new = mock(|q, _| Some(answer_any(q, 81))).await;
+    // First referral points at the old server, later ones at the new.
+    let referrals = Arc::new(AtomicUsize::new(0));
+    let root = mock(move |q, _| {
+        let glue = if referrals.fetch_add(1, Ordering::SeqCst) == 0 {
+            3
+        } else {
+            4
+        };
+        Some(referral(
+            q,
+            "example.test",
+            &["ns.example.test"],
+            vec![a("ns.example.test", glue)],
+        ))
+    })
+    .await;
+    let r = lab(&root, lab_map(&[(3, &old), (4, &new)]));
+
+    assert_eq!(
+        resolve(&r, "www.example.test").await.answers,
+        vec![a("www.example.test", 80)]
+    );
+    alive.store(false, Ordering::SeqCst);
+
+    // The cached delegation's only server is now dead: forget it and go
+    // back to the root, which hands out the new server.
+    let resp = resolve(&r, "mail.example.test").await;
+    assert_eq!(resp.answers, vec![a("mail.example.test", 81)]);
+    assert_eq!(root.udp_count(), 2);
+}
+
+#[tokio::test]
+async fn ds_is_asked_at_the_parent_even_with_a_cached_child_delegation() {
+    let ds = rr(
+        "example.test",
+        RecordType::DS,
+        RData::Raw {
+            type_code: u16::from(RecordType::DS),
+            data: vec![0x12, 0x34, 13, 2, 0xAA, 0xBB],
+        },
+    );
+    let child_ds_queries = Arc::new(AtomicUsize::new(0));
+    let seen = child_ds_queries.clone();
+    let child = mock(move |q, _| {
+        if q.questions[0].qtype == RecordType::DS {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }
+        Some(answer_any(q, 80))
+    })
+    .await;
+    let parent_ds = ds.clone();
+    let root = mock(move |q, n| {
+        if q.questions[0].qtype == RecordType::DS && n == "example.test." {
+            Some(answer(q, vec![parent_ds.clone()]))
+        } else {
+            Some(referral(
+                q,
+                "example.test",
+                &["ns.example.test"],
+                vec![a("ns.example.test", 3)],
+            ))
+        }
+    })
+    .await;
+    let r = lab(&root, lab_map(&[(3, &child)]));
+
+    resolve(&r, "www.example.test").await; // caches the example.test cut
+    let resp = r
+        .resolve(
+            &name("example.test"),
+            RecordType::DS,
+            RecordClass::IN,
+            ClientFlags::default(),
+        )
+        .await;
+    assert_eq!(resp.answers, vec![ds]);
+    assert_eq!(child_ds_queries.load(Ordering::SeqCst), 0);
+}
+
+// ----------------------------------------------- context and coalescing
+
+#[tokio::test]
+async fn concurrent_identical_lookups_share_one_fetch() {
+    let root = mock_delayed(Duration::from_millis(200), |q, _| Some(answer_any(q, 7))).await;
+    let r = lab(&root, HashMap::new());
+
+    let tasks: Vec<_> = (0..20)
+        .map(|_| {
+            let r = r.clone();
+            tokio::spawn(async move { resolve(&r, "popular.test").await })
+        })
+        .collect();
+    for t in tasks {
+        let resp = t.await.unwrap();
+        assert_eq!(resp.answers, vec![a("popular.test", 7)]);
+    }
+    assert_eq!(root.udp_count(), 1, "one upstream query for 20 clients");
+}
+
+#[tokio::test]
+async fn cross_query_wait_cycle_does_not_deadlock() {
+    // Client 1 resolves ns.b.test (needs ns.a.test), client 2 resolves
+    // ns.a.test (needs ns.b.test), concurrently. Each owns the fetch the
+    // other wants: joining blindly would deadlock until the deadline.
+    let root = mock_delayed(Duration::from_millis(100), |q, n| {
+        if n.ends_with("a.test.") {
+            Some(referral(q, "a.test", &["ns.b.test"], vec![]))
+        } else if n.ends_with("b.test.") {
+            Some(referral(q, "b.test", &["ns.a.test"], vec![]))
+        } else {
+            None
+        }
+    })
+    .await;
+    let r = lab(&root, HashMap::new());
+
+    let (r1, r2) = (r.clone(), r.clone());
+    let both = async move {
+        let t1 = tokio::spawn(async move { resolve(&r1, "ns.b.test").await });
+        let t2 = tokio::spawn(async move { resolve(&r2, "ns.a.test").await });
+        (t1.await.unwrap(), t2.await.unwrap())
+    };
+    let (m1, m2) = tokio::time::timeout(Duration::from_secs(5), both)
+        .await
+        .expect("wait-for cycle must be detected, not sat out until the deadline");
+    assert_eq!(m1.header.rcode, Rcode::ServFail);
+    assert_eq!(m2.header.rcode, Rcode::ServFail);
+}
+
+#[tokio::test]
+async fn upstream_budget_exhaustion_fails_the_query() {
+    // Three referrals deep: needs 4 upstream queries.
+    let m3 = mock(|q, _| Some(answer_any(q, 80))).await;
+    let m2 = mock(|q, _| {
+        Some(referral(
+            q,
+            "l3.l2.l1.test",
+            &["ns.l3"],
+            vec![a("ns.l3", 13)],
+        ))
+    })
+    .await;
+    let m1 = mock(|q, _| Some(referral(q, "l2.l1.test", &["ns.l2"], vec![a("ns.l2", 12)]))).await;
+    let root = mock(|q, _| Some(referral(q, "l1.test", &["ns.l1"], vec![a("ns.l1", 11)]))).await;
+    let map = lab_map(&[(11, &m1), (12, &m2), (13, &m3)]);
+    let r = lab(&root, map);
+    let qn = name("www.l3.l2.l1.test");
+
+    let tight = QueryCtx::with_limits(ClientFlags::default(), Duration::from_secs(10), 2);
+    let err = r
+        .resolve_validated(&tight, &qn, RecordType::A, RecordClass::IN)
+        .await
+        .err()
+        .expect("budget of 2 must not suffice");
+    assert!(err.to_string().contains("budget"), "{err}");
+    assert_eq!(m3.udp_count(), 0);
+
+    // Normal budget succeeds (and the delegations learnt are reused).
+    let resp = resolve(&r, "www.l3.l2.l1.test").await;
+    assert_eq!(resp.answers, vec![a("www.l3.l2.l1.test", 80)]);
+}
+
+// ---------------------------------------------------- validation status
+
+#[tokio::test]
+async fn bogus_answer_is_servfail_with_ede_and_cached_without_data() {
+    let root = mock(|q, _| Some(answer_any(q, 66))).await;
+    let r = lab_with(
+        &root,
+        HashMap::new(),
+        DnssecValidator::forced(ValidationStatus::Bogus),
+    );
+
+    let resp = resolve(&r, "forged.test").await;
+    assert_eq!(resp.header.rcode, Rcode::ServFail);
+    assert!(resp.answers.is_empty());
+    assert!(!resp.header.ad);
+    assert_eq!(ede_codes(&resp), vec![edns::ede::DNSSEC_BOGUS]);
+
+    // Cached as SERVFAIL + EDE only: no data, no new upstream query.
+    let key = CacheKey::new(name("forged.test"), RecordType::A, RecordClass::IN);
+    let entry = r.inner.cache.lookup(&key).unwrap();
+    assert!(entry.is_bogus() && entry.answers.is_empty());
+    let resp = resolve(&r, "forged.test").await;
+    assert_eq!(resp.header.rcode, Rcode::ServFail);
+    assert_eq!(ede_codes(&resp), vec![edns::ede::DNSSEC_BOGUS]);
+    assert_eq!(root.udp_count(), 1);
+
+    // CD=1 bypasses the Bogus entry and gets the data (never AD).
+    let resp = r
+        .resolve(
+            &name("forged.test"),
+            RecordType::A,
+            RecordClass::IN,
+            ClientFlags { cd: true },
+        )
+        .await;
+    assert_eq!(resp.header.rcode, Rcode::NoError);
+    assert_eq!(resp.answers, vec![a("forged.test", 66)]);
+    assert!(!resp.header.ad);
+    assert_eq!(root.udp_count(), 2);
+
+    // ...without turning the data into a cache entry for everyone else.
+    let resp = resolve(&r, "forged.test").await;
+    assert_eq!(resp.header.rcode, Rcode::ServFail);
+}
+
+#[tokio::test]
+async fn bogus_is_not_rescued_by_serve_stale() {
+    let up = Arc::new(AtomicBool::new(true));
+    let u = up.clone();
+    let root = mock(move |q, _| u.load(Ordering::SeqCst).then(|| answer_any(q, 66))).await;
+    let r = lab_with(
+        &root,
+        HashMap::new(),
+        DnssecValidator::forced(ValidationStatus::Bogus),
+    );
+    r.inner.cache.set_stale_window(86_400);
+    let key = CacheKey::new(name("flip.test"), RecordType::A, RecordClass::IN);
+    let expired = std::time::Instant::now() - Duration::from_secs(400);
+
+    // An older good answer, expired but inside the stale window. The
+    // refresh comes back Bogus: that is a verdict, not an upstream
+    // failure, so the old data must not be served in its place.
+    let mut good = CacheEntry::new(
+        vec![a("flip.test", 1)],
+        vec![],
+        vec![],
+        300,
+        false,
+        Rcode::NoError,
+    );
+    good.inserted_at = expired;
+    r.inner.cache.insert(key.clone(), good);
+    let resp = resolve(&r, "flip.test").await;
+    assert_eq!(resp.header.rcode, Rcode::ServFail);
+    assert!(resp.answers.is_empty());
+    assert_eq!(ede_codes(&resp), vec![edns::ede::DNSSEC_BOGUS]);
+
+    // An expired Bogus entry with upstream down: serve-stale skips it.
+    let mut bogus = CacheEntry::bogus(60, edns::ede::DNSSEC_BOGUS);
+    bogus.inserted_at = expired;
+    r.inner.cache.insert(key, bogus);
+    up.store(false, Ordering::SeqCst);
+    let resp = resolve(&r, "flip.test").await;
+    assert_eq!(resp.header.rcode, Rcode::ServFail);
+    assert!(resp.answers.is_empty());
+}
+
+#[tokio::test]
+async fn secure_status_sets_ad_fresh_and_cached() {
+    let root = mock(|q, _| Some(answer_any(q, 1))).await;
+    let r = lab_with(
+        &root,
+        HashMap::new(),
+        DnssecValidator::forced(ValidationStatus::Secure),
+    );
+    assert!(resolve(&r, "signed.test").await.header.ad);
+    assert!(resolve(&r, "signed.test").await.header.ad);
+    assert_eq!(root.udp_count(), 1);
+}
+
+#[tokio::test]
+async fn unvalidated_answers_never_get_ad() {
+    let root = mock(|q, _| Some(answer_any(q, 1))).await;
+    let r = lab(&root, HashMap::new());
+    let resp = resolve(&r, "plain.test").await;
+    assert_eq!(resp.header.rcode, Rcode::NoError);
+    assert!(!resp.header.ad);
+    assert!(resp.edns.is_none(), "upstream OPT must not be relayed");
+}
+
+// ------------------------------------------------------- TTL ceiling
+
+fn rrsig(owner: &str, original_ttl: u32, expires_in: i64) -> ResourceRecord {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let mut data = Vec::new();
+    data.extend_from_slice(&u16::from(RecordType::A).to_be_bytes());
+    data.push(13); // ECDSAP256SHA256
+    data.push(2);
+    data.extend_from_slice(&original_ttl.to_be_bytes());
+    data.extend_from_slice(&((now + expires_in) as u32).to_be_bytes());
+    data.extend_from_slice(&((now - 3600) as u32).to_be_bytes());
+    data.extend_from_slice(&1234u16.to_be_bytes());
+    name("test").encode(&mut data);
+    data.extend_from_slice(&[7u8; 64]);
+    rr(
+        owner,
+        RecordType::RRSIG,
+        RData::Raw {
+            type_code: u16::from(RecordType::RRSIG),
+            data,
+        },
+    )
+}
+
+fn cached_ttl(r: &Resolver, answers: Vec<ResourceRecord>) -> Option<u32> {
+    r.inner.cache.flush();
+    let key = CacheKey::new(name("s.test"), RecordType::A, RecordClass::IN);
+    let q =
+        crate::resolver::transport::build_query(1, &key.name, RecordType::A, QueryFlags::default());
+    let mut msg = answer(&q, answers);
+    msg.header.qr = true;
+    r.cache_response(&key, &msg, ValidationStatus::Secure);
+    r.inner.cache.lookup(&key).map(|e| e.original_ttl)
+}
+
+#[tokio::test]
+async fn cached_ttl_is_capped_at_signature_expiry() {
+    let root = mock(|_, _| None).await;
+    // min_ttl 600 would lift everything; the signature expiry must win.
+    let r = Resolver::lab(
+        CacheStore::new(1000, 600, 86_400, 300),
+        vec![root.addr],
+        HashMap::new(),
+        DnssecValidator::new(false),
+    );
+    let mut rec = a("s.test", 1);
+    rec.ttl = 3600;
+
+    let ttl = cached_ttl(&r, vec![rec.clone(), rrsig("s.test", 3600, 100)]).unwrap();
+    assert!(ttl <= 100, "ttl {ttl}");
+    // RRSIG original TTL caps too (RFC 4035 §5.3.3).
+    let ttl = cached_ttl(&r, vec![rec.clone(), rrsig("s.test", 50, 86_400)]).unwrap();
+    assert!(ttl <= 50, "ttl {ttl}");
+    // Expired signatures: nothing cached.
+    assert!(cached_ttl(&r, vec![rec.clone(), rrsig("s.test", 3600, -10)]).is_none());
+    // Unsigned data: min_ttl applies as before.
+    assert_eq!(cached_ttl(&r, vec![rec]).unwrap(), 3600);
+}

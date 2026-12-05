@@ -18,4 +18,5 @@ pub(crate) mod test_util;
 pub mod trust_anchor;
 pub mod validator;
 
+pub use trust_anchor::ValidationStatus;
 pub use validator::{DnssecValidator, VALIDATION_IMPLEMENTED};

@@ -486,7 +486,14 @@ fn try_handle_sync(
     recursion_allowed: bool,
     client_edns: Option<&crate::protocol::edns::EdnsOpt>,
 ) -> Option<Vec<u8>> {
-    let (name, qtype, qclass, id, rd) = super::parse_query_fast(buf)?;
+    let super::FastQuery {
+        name,
+        qtype,
+        qclass,
+        id,
+        rd,
+        cd,
+    } = super::parse_query_fast(buf)?;
 
     // BADVERS short-circuit — no point consulting auth / cache / resolver.
     if let Some(opt) = client_edns
@@ -540,7 +547,11 @@ fn try_handle_sync(
 
     // Cache
     let key = CacheKey::new(name.clone(), qtype, qclass);
-    if let Some(entry) = ctx.cache.lookup(&key) {
+    if let Some(entry) = ctx.cache.lookup(&key)
+        // A CD=1 client gets past a Bogus SERVFAIL entry to the data, which
+        // only the resolver can fetch (plan H3).
+        && !(cd && entry.is_bogus() && ctx.resolver.is_some())
+    {
         return Some(super::build_cached_response_fast(
             &entry,
             id,

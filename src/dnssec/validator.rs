@@ -18,11 +18,29 @@ pub const VALIDATION_IMPLEMENTED: bool = false;
 #[derive(Clone)]
 pub struct DnssecValidator {
     enabled: bool,
+    /// Test-only: every response gets this status, so resolver paths for
+    /// Secure / Bogus results can be exercised before the validator can
+    /// produce them.
+    #[cfg(test)]
+    forced: Option<ValidationStatus>,
 }
 
 impl DnssecValidator {
     pub fn new(enabled: bool) -> Self {
-        Self { enabled }
+        Self {
+            enabled,
+            #[cfg(test)]
+            forced: None,
+        }
+    }
+
+    /// Test-only: a validator that reports `status` for everything.
+    #[cfg(test)]
+    pub fn forced(status: ValidationStatus) -> Self {
+        Self {
+            enabled: true,
+            forced: Some(status),
+        }
     }
 
     /// Whether validation is switched on (drives DO/CD on upstream queries).
@@ -33,6 +51,10 @@ impl DnssecValidator {
     /// Validate a DNS response.
     /// Returns the validation status and whether the AD (Authenticated Data) bit should be set.
     pub fn validate(&self, response: &Message) -> ValidationStatus {
+        #[cfg(test)]
+        if let Some(status) = self.forced {
+            return status;
+        }
         if !self.enabled {
             return ValidationStatus::Insecure;
         }

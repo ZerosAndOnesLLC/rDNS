@@ -79,6 +79,14 @@ pub mod opt_code {
     pub const NSID: u16 = 3;
     pub const CLIENT_SUBNET: u16 = 8;
     pub const COOKIE: u16 = 10;
+    /// Extended DNS Error (RFC 8914).
+    pub const EXTENDED_ERROR: u16 = 15;
+}
+
+/// Extended DNS Error info codes (RFC 8914 §4) that rDNS emits.
+pub mod ede {
+    /// 6 — DNSSEC Bogus.
+    pub const DNSSEC_BOGUS: u16 = 6;
 }
 
 /// A single EDNS option — kept opaque at this layer. Typed wrappers for ECS,
@@ -87,6 +95,16 @@ pub mod opt_code {
 pub struct EdnsOption {
     pub code: u16,
     pub data: Vec<u8>,
+}
+
+impl EdnsOption {
+    /// An Extended DNS Error option (RFC 8914 §2) with no extra text.
+    pub fn extended_error(info_code: u16) -> Self {
+        Self {
+            code: opt_code::EXTENDED_ERROR,
+            data: info_code.to_be_bytes().to_vec(),
+        }
+    }
 }
 
 /// Parsed EDNS(0) pseudo-record.
@@ -224,6 +242,13 @@ fn decode_options(rdata: &[u8]) -> Result<Vec<EdnsOption>, EdnsError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn extended_error_option_wire_form() {
+        let opt = EdnsOption::extended_error(ede::DNSSEC_BOGUS);
+        assert_eq!(opt.code, 15);
+        assert_eq!(opt.data, vec![0, 6]);
+    }
+
     use super::*;
 
     #[test]

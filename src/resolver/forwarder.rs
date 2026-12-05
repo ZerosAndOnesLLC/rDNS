@@ -1,3 +1,4 @@
+use super::context::QueryCtx;
 use super::transport::{self, QueryFlags};
 use crate::protocol::message::Message;
 use crate::protocol::name::DnsName;
@@ -257,10 +258,12 @@ pub async fn forward(
     forwarders: &[SocketAddr],
     flags: QueryFlags,
     timeout: Duration,
+    ctx: &QueryCtx,
 ) -> anyhow::Result<Message> {
     let mut last_error = None;
 
     for server in forwarders {
+        let timeout = ctx.start_upstream_query(timeout)?;
         let result = transport::exchange(*server, question_name, question_type, flags, timeout)
             .await
             .and_then(|resp| {
@@ -292,6 +295,7 @@ mod tests {
             &[],
             QueryFlags::forwarded(false),
             Duration::from_secs(2),
+            &QueryCtx::new(Default::default()),
         )
         .await;
         assert!(result.is_err());
@@ -350,6 +354,7 @@ mod tests {
                 &[fwd.addr],
                 QueryFlags::forwarded(true),
                 T,
+                &QueryCtx::new(Default::default()),
             )
             .await;
             let err = res.unwrap_err().to_string();
@@ -366,6 +371,7 @@ mod tests {
             &[fwd.addr],
             QueryFlags::forwarded(false),
             T,
+            &QueryCtx::new(Default::default()),
         )
         .await
         .unwrap();
@@ -382,6 +388,7 @@ mod tests {
             &[bad.addr, good.addr],
             QueryFlags::forwarded(true),
             T,
+            &QueryCtx::new(Default::default()),
         )
         .await
         .unwrap();

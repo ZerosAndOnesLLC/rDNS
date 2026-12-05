@@ -67,7 +67,7 @@ pub(crate) fn log_query(src: SocketAddr, query: &[u8], response: &[u8], transpor
     if !query_log_enabled() {
         return;
     }
-    let Some((name, qtype, _qclass, _id, _rd)) = parse_query_fast(query) else {
+    let Some(FastQuery { name, qtype, .. }) = parse_query_fast(query) else {
         return;
     };
     let rcode = if response.len() >= 4 {
@@ -205,11 +205,20 @@ fn append_opt_and_bump_ar(buf: &mut Vec<u8>, opt: &EdnsOpt) {
     }
 }
 
+/// The question and the header fields the fast path needs.
+pub(crate) struct FastQuery {
+    pub name: DnsName,
+    pub qtype: RecordType,
+    pub qclass: RecordClass,
+    pub id: u16,
+    pub rd: bool,
+    /// Checking Disabled (RFC 4035 §3.2.2).
+    pub cd: bool,
+}
+
 /// Fast-path: extract query name and type from raw wire format without full decode.
-/// Returns (name, qtype, qclass, id, rd_flag) or None if parse fails.
-pub(crate) fn parse_query_fast(
-    buf: &[u8],
-) -> Option<(DnsName, RecordType, RecordClass, u16, bool)> {
+/// Returns `None` if parse fails (or the message is not a one-question query).
+pub(crate) fn parse_query_fast(buf: &[u8]) -> Option<FastQuery> {
     if buf.len() < HEADER_SIZE + 5 {
         return None;
     }
@@ -221,6 +230,7 @@ pub(crate) fn parse_query_fast(
         return None; // This is a response, not a query
     }
     let rd = (flags >> 8) & 1 == 1;
+    let cd = (flags >> 4) & 1 == 1;
     let qd_count = u16::from_be_bytes([buf[4], buf[5]]);
     if qd_count != 1 {
         return None; // Multi-question queries are rare, fall back to full parse
@@ -235,7 +245,14 @@ pub(crate) fn parse_query_fast(
     let qtype = RecordType::from(u16::from_be_bytes([buf[pos], buf[pos + 1]]));
     let qclass = RecordClass::from(u16::from_be_bytes([buf[pos + 2], buf[pos + 3]]));
 
-    Some((name, qtype, qclass, id, rd))
+    Some(FastQuery {
+        name,
+        qtype,
+        qclass,
+        id,
+        rd,
+        cd,
+    })
 }
 
 /// Build a cached response directly into wire format, avoiding full Message construction.
@@ -300,7 +317,12 @@ fn build_cached_response_fast(
 
     // OPT is always owner-name "." with no compressible rdata.
     if client_edns.is_some() {
-        server_edns_opt().encode_rr(&mut buf);
+        let mut opt = server_edns_opt();
+        if let Some(code) = entry.ede {
+            opt.options
+                .push(crate::protocol::edns::EdnsOption::extended_error(code));
+        }
+        opt.encode_rr(&mut buf);
     }
 
     buf
@@ -485,7 +507,13 @@ pub(crate) async fn handle_query(
     // supported version, nothing else.
     if let Some(opt) = &client_edns
         && opt.is_unsupported_version()
-        && let Some((name, qtype, qclass, id, _rd)) = parse_query_fast(buf)
+        && let Some(FastQuery {
+            name,
+            qtype,
+            qclass,
+            id,
+            ..
+        }) = parse_query_fast(buf)
     {
         return build_badvers_fast(id, &name, qtype, qclass);
     }
@@ -494,7 +522,15 @@ pub(crate) async fn handle_query(
     let client_edns_ref = client_edns.as_ref();
 
     // Fast path: parse just the question from wire format
-    if let Some((name, qtype, qclass, id, rd)) = parse_query_fast(buf) {
+    if let Some(FastQuery {
+        name,
+        qtype,
+        qclass,
+        id,
+        rd,
+        cd,
+    }) = parse_query_fast(buf)
+    {
         // RPZ check
         if let Some(action) = rpz.check(&name) {
             // Drop action: return empty response (caller must not send anything)
@@ -530,11 +566,17 @@ pub(crate) async fn handle_query(
         // Resolver (checks cache internally first) — only if source is allowed
         if let Some(resolver) = resolver {
             if recursion_allowed {
-                let mut response = resolver.resolve(&name, qtype, qclass).await;
+                let client = crate::resolver::context::ClientFlags { cd };
+                let mut response = resolver.resolve(&name, qtype, qclass, client).await;
                 response.header.id = id;
                 response.header.rd = rd;
+                // The resolver's OPT carries only options meant for the
+                // client (EDE); send them inside our server OPT.
+                let options = response.edns.take().map(|o| o.options).unwrap_or_default();
                 if client_edns.is_some() {
-                    response.edns = Some(server_edns_opt());
+                    let mut opt = server_edns_opt();
+                    opt.options = options;
+                    response.edns = Some(opt);
                 }
                 return response.encode();
             } else {
@@ -1579,5 +1621,61 @@ mod cached_wire_tests {
             "ttl should reflect ~100 remaining, got {}",
             aged_msg.answers[0].ttl
         );
+    }
+
+    #[test]
+    fn cached_bogus_entry_is_servfail_with_ede() {
+        let qname = DnsName::from_str("forged.example").unwrap();
+        let entry = CacheEntry::bogus(60, crate::protocol::edns::ede::DNSSEC_BOGUS);
+        let client = server_edns_opt();
+
+        let resp = build_cached_response_fast(
+            &entry,
+            7,
+            true,
+            &qname,
+            RecordType::A,
+            RecordClass::IN,
+            Some(&client),
+        );
+        let msg = Message::decode(&resp).expect("must parse");
+        assert_eq!(msg.header.rcode, Rcode::ServFail);
+        assert!(msg.answers.is_empty());
+        assert!(!msg.header.ad);
+        let opt = msg.edns.expect("EDNS client gets an OPT");
+        assert_eq!(
+            opt.options,
+            vec![crate::protocol::edns::EdnsOption::extended_error(6)]
+        );
+
+        // Non-EDNS client: plain SERVFAIL, no OPT.
+        let resp = build_cached_response_fast(
+            &entry,
+            7,
+            true,
+            &qname,
+            RecordType::A,
+            RecordClass::IN,
+            None,
+        );
+        let msg = Message::decode(&resp).unwrap();
+        assert_eq!(msg.header.rcode, Rcode::ServFail);
+        assert!(msg.edns.is_none());
+    }
+
+    #[test]
+    fn parse_query_fast_reads_cd() {
+        let mut q = crate::resolver::transport::build_query(
+            9,
+            &DnsName::from_str("example.com").unwrap(),
+            RecordType::A,
+            Default::default(),
+        )
+        .encode();
+        assert!(!parse_query_fast(&q).unwrap().cd);
+        q[3] |= 0x10; // CD
+        let fq = parse_query_fast(&q).unwrap();
+        assert!(fq.cd);
+        assert_eq!(fq.id, 9);
     }
 }

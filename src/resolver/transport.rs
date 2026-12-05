@@ -269,6 +269,12 @@ pub(crate) mod test_server {
 
     /// Start a mock server; the handler returns `None` to drop a query.
     pub async fn start(handler: Handler) -> MockServer {
+        start_delayed(handler, Duration::ZERO).await
+    }
+
+    /// Like [`start`], but every UDP answer is sent `delay` after the query
+    /// arrives (lets tests overlap concurrent lookups).
+    pub async fn start_delayed(handler: Handler, delay: Duration) -> MockServer {
         // UDP and TCP must share a port; retry if the TCP side is taken.
         let (udp, tcp) = loop {
             let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -283,6 +289,7 @@ pub(crate) mod test_server {
 
         let h = handler.clone();
         let count = udp_queries.clone();
+        let udp = Arc::new(udp);
         tokio::spawn(async move {
             let mut buf = vec![0u8; 65535];
             loop {
@@ -294,7 +301,16 @@ pub(crate) mod test_server {
                     continue;
                 };
                 if let Some(resp) = h(&q, Via::Udp) {
-                    let _ = udp.send_to(&resp.encode(), src).await;
+                    let wire = resp.encode();
+                    if delay.is_zero() {
+                        let _ = udp.send_to(&wire, src).await;
+                    } else {
+                        let udp = udp.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(delay).await;
+                            let _ = udp.send_to(&wire, src).await;
+                        });
+                    }
                 }
             }
         });
