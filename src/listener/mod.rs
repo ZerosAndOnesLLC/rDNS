@@ -10,6 +10,7 @@ pub use stream_context::StreamContext;
 use crate::auth::engine::{AuthEngine, AuthResult};
 use crate::cache::CacheStore;
 use crate::cache::entry::CacheKey;
+use crate::dnssec::response::ClientDnssec;
 use crate::protocol::edns::{self, EdnsOpt, MIN_UDP_PAYLOAD_SIZE};
 use crate::protocol::header::{HEADER_SIZE, Header};
 use crate::protocol::message::Message;
@@ -17,6 +18,7 @@ use crate::protocol::name::DnsName;
 use crate::protocol::rcode::Rcode;
 use crate::protocol::record::{RecordClass, RecordType};
 use crate::resolver::Resolver;
+use crate::resolver::context::ClientFlags;
 use crate::rpz::RpzEngine;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -183,13 +185,15 @@ pub(crate) fn effective_udp_response_size(client_edns: Option<&EdnsOpt>) -> usiz
 /// The OPT record we attach to a response. Emitted only when the query
 /// carried OPT — RFC 6891 §6.1.1 forbids introducing an OPT the client
 /// did not ask for.
-pub(crate) fn server_edns_opt() -> EdnsOpt {
+///
+/// `dnssec_ok` echoes the client's DO bit (RFC 3225 §3): it tells a DO
+/// client that DNSSEC records were not stripped.
+pub(crate) fn server_edns_opt(dnssec_ok: bool) -> EdnsOpt {
     EdnsOpt {
         udp_payload_size: edns::runtime().udp_payload_size,
         extended_rcode: 0,
         version: 0,
-        // We don't yet validate DNSSEC; don't claim AD/DO capability.
-        dnssec_ok: false,
+        dnssec_ok,
         z: 0,
         options: Vec::new(),
     }
@@ -214,6 +218,27 @@ pub(crate) struct FastQuery {
     pub rd: bool,
     /// Checking Disabled (RFC 4035 §3.2.2).
     pub cd: bool,
+    /// Authentic Data in the query (RFC 6840 §5.7).
+    pub ad: bool,
+}
+
+impl FastQuery {
+    /// The client's DNSSEC-relevant flags: CD and AD from the header, DO
+    /// from its OPT.
+    pub fn client_flags(&self, client_edns: Option<&EdnsOpt>) -> ClientFlags {
+        ClientFlags {
+            cd: self.cd,
+            dnssec: ClientDnssec {
+                dnssec_ok: client_edns.is_some_and(|o| o.dnssec_ok),
+                ad: self.ad,
+            },
+        }
+    }
+}
+
+/// The client's DO bit.
+pub(crate) fn client_do(client_edns: Option<&EdnsOpt>) -> bool {
+    client_edns.is_some_and(|o| o.dnssec_ok)
 }
 
 /// Fast-path: extract query name and type from raw wire format without full decode.
@@ -230,6 +255,7 @@ pub(crate) fn parse_query_fast(buf: &[u8]) -> Option<FastQuery> {
         return None; // This is a response, not a query
     }
     let rd = (flags >> 8) & 1 == 1;
+    let ad = (flags >> 5) & 1 == 1;
     let cd = (flags >> 4) & 1 == 1;
     let qd_count = u16::from_be_bytes([buf[4], buf[5]]);
     if qd_count != 1 {
@@ -252,12 +278,18 @@ pub(crate) fn parse_query_fast(buf: &[u8]) -> Option<FastQuery> {
         id,
         rd,
         cd,
+        ad,
     })
 }
 
 /// Build a cached response directly into wire format, avoiding full Message construction.
 /// When `client_edns` is `Some`, appends our server OPT as the final
 /// additional record and bumps ar_count accordingly (RFC 6891 §6.1.1).
+///
+/// DNSSEC (plan Phase 5): DO clients get the variant with RRSIGs and
+/// denial records, others the one without; AD only for Secure entries and
+/// clients that sent DO or AD; CD echoed.
+#[allow(clippy::too_many_arguments)]
 fn build_cached_response_fast(
     entry: &crate::cache::entry::CacheEntry,
     id: u16,
@@ -266,14 +298,19 @@ fn build_cached_response_fast(
     qtype: RecordType,
     qclass: RecordClass,
     client_edns: Option<&EdnsOpt>,
+    client: ClientFlags,
 ) -> Vec<u8> {
     // The response body (question + answers + authority, compression
     // resolved) is identical for every hit on this entry — the entry is
     // keyed by exactly this (qname, qtype, qclass), so build it once and
     // reuse. Only the header and the record TTLs vary per hit.
-    let wire = entry
-        .wire
-        .get_or_init(|| encode_cached_wire(entry, qname, qtype, qclass));
+    let dnssec_ok = client.dnssec.dnssec_ok;
+    let cell = if dnssec_ok {
+        &entry.wire_do
+    } else {
+        &entry.wire
+    };
+    let wire = cell.get_or_init(|| encode_cached_wire(entry, qname, qtype, qclass, dnssec_ok));
 
     let rcode = if entry.negative {
         entry.negative_rcode
@@ -291,8 +328,8 @@ fn build_cached_response_fast(
         tc: false,
         rd,
         ra: true,
-        ad: false,
-        cd: false,
+        ad: crate::dnssec::response::ad_bit(entry.status, client.dnssec),
+        cd: client.cd,
         rcode,
         qd_count: 1,
         an_count: wire.an_count,
@@ -317,7 +354,7 @@ fn build_cached_response_fast(
 
     // OPT is always owner-name "." with no compressible rdata.
     if client_edns.is_some() {
-        let mut opt = server_edns_opt();
+        let mut opt = server_edns_opt(dnssec_ok);
         if let Some(code) = entry.ede {
             opt.options
                 .push(crate::protocol::edns::EdnsOption::extended_error(code));
@@ -326,6 +363,32 @@ fn build_cached_response_fast(
     }
 
     buf
+}
+
+/// Answer from the cache, if the entry may serve this client. A CD=1
+/// client gets past a Bogus SERVFAIL entry to the data, which only the
+/// resolver can fetch (plan H3) — so with a resolver, such a hit is a miss.
+pub(crate) fn cached_answer(
+    cache: &CacheStore,
+    fq: &FastQuery,
+    client_edns: Option<&EdnsOpt>,
+    have_resolver: bool,
+) -> Option<Vec<u8>> {
+    let key = CacheKey::new(fq.name.clone(), fq.qtype, fq.qclass);
+    let entry = cache.lookup(&key)?;
+    if fq.cd && entry.is_bogus() && have_resolver {
+        return None;
+    }
+    Some(build_cached_response_fast(
+        &entry,
+        fq.id,
+        fq.rd,
+        &fq.name,
+        fq.qtype,
+        fq.qclass,
+        client_edns,
+        fq.client_flags(client_edns),
+    ))
 }
 
 /// DNS message header length in bytes.
@@ -341,13 +404,29 @@ const OPT_RR_LEN: usize = 11;
 /// buffer seeded with a 12-byte placeholder that is then stripped. TTL
 /// fields are written as zero and their offsets recorded so the sender can
 /// patch them per hit. See [`crate::cache::entry::CachedWire`].
+///
+/// Without `dnssec_ok`, RRSIG / NSEC / NSEC3 are left out (unless asked
+/// for). With it, they stay, and a positive entry also carries its denial
+/// records (a wildcard expansion's proof, RFC 4035 §3.1.3.3).
 fn encode_cached_wire(
     entry: &crate::cache::entry::CacheEntry,
     qname: &DnsName,
     qtype: RecordType,
     qclass: RecordClass,
+    dnssec_ok: bool,
 ) -> crate::cache::entry::CachedWire {
-    let keep_authority = minimal_keep_authority(entry.negative);
+    use crate::dnssec::response::{is_denial_record, is_dnssec_only};
+    let shown = |rr: &&crate::protocol::record::ResourceRecord| {
+        dnssec_ok || !is_dnssec_only(rr.rtype, qtype)
+    };
+    let answers: Vec<_> = entry.answers.iter().filter(shown).cloned().collect();
+    let authority: Vec<_> = entry
+        .authority
+        .iter()
+        .filter(shown)
+        .filter(|rr| minimal_keep_authority(entry.negative) || is_denial_record(rr))
+        .cloned()
+        .collect();
 
     // Seed with a 12-byte placeholder header so recorded offsets and
     // compression pointers are message-absolute (matching the real layout).
@@ -360,14 +439,10 @@ fn encode_cached_wire(
     buf.extend_from_slice(&u16::from(qclass).to_be_bytes());
 
     let mut ttl_offsets = Vec::new();
-    encode_records_collect_ttl(&mut buf, &mut map, &entry.answers, &mut ttl_offsets);
-    let an_count = entry.answers.len() as u16;
-    let ns_count = if keep_authority {
-        encode_records_collect_ttl(&mut buf, &mut map, &entry.authority, &mut ttl_offsets);
-        entry.authority.len() as u16
-    } else {
-        0
-    };
+    encode_records_collect_ttl(&mut buf, &mut map, &answers, &mut ttl_offsets);
+    encode_records_collect_ttl(&mut buf, &mut map, &authority, &mut ttl_offsets);
+    let an_count = answers.len() as u16;
+    let ns_count = authority.len() as u16;
 
     // Strip the placeholder header; rebase TTL offsets to body-relative.
     let body = buf[HEADER_LEN..].to_vec();
@@ -445,7 +520,7 @@ fn build_refused_fast(
     buf.extend_from_slice(&u16::from(qtype).to_be_bytes());
     buf.extend_from_slice(&u16::from(qclass).to_be_bytes());
     if client_edns.is_some() {
-        server_edns_opt().encode_rr(&mut buf);
+        server_edns_opt(client_do(client_edns)).encode_rr(&mut buf);
     }
     buf
 }
@@ -522,27 +597,31 @@ pub(crate) async fn handle_query(
     let client_edns_ref = client_edns.as_ref();
 
     // Fast path: parse just the question from wire format
-    if let Some(FastQuery {
-        name,
-        qtype,
-        qclass,
-        id,
-        rd,
-        cd,
-    }) = parse_query_fast(buf)
-    {
+    let dnssec_ok = client_do(client_edns_ref);
+    if let Some(fq) = parse_query_fast(buf) {
+        let client = fq.client_flags(client_edns_ref);
+        let FastQuery {
+            ref name,
+            qtype,
+            qclass,
+            id,
+            rd,
+            ..
+        } = fq;
         // RPZ check
-        if let Some(action) = rpz.check(&name) {
+        if let Some(action) = rpz.check(name) {
             // Drop action: return empty response (caller must not send anything)
             if action == crate::rpz::policy::PolicyAction::Drop {
                 return Vec::new();
             }
             // Need full decode for RPZ response building
+            // Rewritten answers are never AD (they are rpz.apply_action's
+            // own records, built with AD clear).
             if let Ok(query) = Message::decode(buf)
                 && let Some(mut response) = rpz.apply_action(&action, &query)
             {
                 if client_edns.is_some() {
-                    response.edns = Some(server_edns_opt());
+                    response.edns = Some(server_edns_opt(dnssec_ok));
                 }
                 return response.encode();
             }
@@ -550,12 +629,12 @@ pub(crate) async fn handle_query(
 
         // Authoritative check (always allowed regardless of ACL)
         if let Some(auth_engine) = auth {
-            match auth_engine.query(&name, qtype, qclass) {
+            match auth_engine.query(name, qtype, qclass) {
                 AuthResult::Answer(mut response) => {
                     response.header.id = id;
                     response.header.rd = rd;
                     if client_edns.is_some() {
-                        response.edns = Some(server_edns_opt());
+                        response.edns = Some(server_edns_opt(dnssec_ok));
                     }
                     return response.encode();
                 }
@@ -566,41 +645,31 @@ pub(crate) async fn handle_query(
         // Resolver (checks cache internally first) — only if source is allowed
         if let Some(resolver) = resolver {
             if recursion_allowed {
-                let client = crate::resolver::context::ClientFlags { cd };
-                let mut response = resolver.resolve(&name, qtype, qclass, client).await;
+                let mut response = resolver.resolve(name, qtype, qclass, client).await;
                 response.header.id = id;
                 response.header.rd = rd;
                 // The resolver's OPT carries only options meant for the
                 // client (EDE); send them inside our server OPT.
                 let options = response.edns.take().map(|o| o.options).unwrap_or_default();
                 if client_edns.is_some() {
-                    let mut opt = server_edns_opt();
+                    let mut opt = server_edns_opt(dnssec_ok);
                     opt.options = options;
                     response.edns = Some(opt);
                 }
                 return response.encode();
             } else {
                 // Client wants recursion but is not allowed — return REFUSED
-                return build_refused_fast(id, rd, &name, qtype, qclass, client_edns_ref);
+                return build_refused_fast(id, rd, name, qtype, qclass, client_edns_ref);
             }
         }
 
         // Direct cache lookup (no resolver mode)
-        let key = CacheKey::new(name.clone(), qtype, qclass);
-        if let Some(entry) = cache.lookup(&key) {
-            return build_cached_response_fast(
-                &entry,
-                id,
-                rd,
-                &name,
-                qtype,
-                qclass,
-                client_edns_ref,
-            );
+        if let Some(response) = cached_answer(cache, &fq, client_edns_ref, false) {
+            return response;
         }
 
         // SERVFAIL
-        return build_servfail_fast(id, rd, &name, qtype, qclass, client_edns_ref);
+        return build_servfail_fast(id, rd, name, qtype, qclass, client_edns_ref);
     }
 
     // Slow path: full decode for malformed/multi-question queries
@@ -839,10 +908,14 @@ fn build_servfail_fast(
     buf.extend_from_slice(&u16::from(qtype).to_be_bytes());
     buf.extend_from_slice(&u16::from(qclass).to_be_bytes());
     if client_edns.is_some() {
-        server_edns_opt().encode_rr(&mut buf);
+        server_edns_opt(client_do(client_edns)).encode_rr(&mut buf);
     }
     buf
 }
+
+#[cfg(test)]
+#[path = "dnssec_tests.rs"]
+mod dnssec_tests;
 
 #[cfg(test)]
 mod accept_error_tests {
@@ -1137,7 +1210,7 @@ mod edns_listener_tests {
         // Pad past the 512 B ceiling.
         buf.extend(std::iter::repeat_n(0u8, 600));
 
-        let server_opt = server_edns_opt();
+        let server_opt = server_edns_opt(false);
         truncate_udp_response(&mut buf, LEGACY_UDP_LIMIT, Some(&server_opt));
 
         // TC set
@@ -1502,6 +1575,7 @@ mod cached_wire_tests {
             RecordType::A,
             RecordClass::IN,
             None,
+            ClientFlags::default(),
         );
         let msg = Message::decode(&resp).expect("cached response must parse");
 
@@ -1553,6 +1627,7 @@ mod cached_wire_tests {
             RecordType::A,
             RecordClass::IN,
             None,
+            ClientFlags::default(),
         );
         let msg = Message::decode(&resp).expect("negative response must parse");
         assert_eq!(msg.header.rcode, Rcode::NxDomain);
@@ -1587,6 +1662,7 @@ mod cached_wire_tests {
             RecordType::A,
             RecordClass::IN,
             None,
+            ClientFlags::default(),
         );
         assert!(
             entry.wire.get().is_some(),
@@ -1600,6 +1676,7 @@ mod cached_wire_tests {
             RecordType::A,
             RecordClass::IN,
             None,
+            ClientFlags::default(),
         );
         assert_eq!(first, second, "memoized rebuild must be byte-identical");
         let m = Message::decode(&first).unwrap();
@@ -1614,6 +1691,7 @@ mod cached_wire_tests {
             RecordType::A,
             RecordClass::IN,
             None,
+            ClientFlags::default(),
         );
         let aged_msg = Message::decode(&aged).unwrap();
         assert!(
@@ -1627,7 +1705,7 @@ mod cached_wire_tests {
     fn cached_bogus_entry_is_servfail_with_ede() {
         let qname = DnsName::from_str("forged.example").unwrap();
         let entry = CacheEntry::bogus(60, crate::protocol::edns::ede::DNSSEC_BOGUS);
-        let client = server_edns_opt();
+        let client = server_edns_opt(false);
 
         let resp = build_cached_response_fast(
             &entry,
@@ -1637,6 +1715,7 @@ mod cached_wire_tests {
             RecordType::A,
             RecordClass::IN,
             Some(&client),
+            ClientFlags::default(),
         );
         let msg = Message::decode(&resp).expect("must parse");
         assert_eq!(msg.header.rcode, Rcode::ServFail);
@@ -1657,6 +1736,7 @@ mod cached_wire_tests {
             RecordType::A,
             RecordClass::IN,
             None,
+            ClientFlags::default(),
         );
         let msg = Message::decode(&resp).unwrap();
         assert_eq!(msg.header.rcode, Rcode::ServFail);

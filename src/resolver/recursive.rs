@@ -1,7 +1,7 @@
 use crate::cache::CacheStore;
 use crate::cache::entry::{CacheEntry, CacheKey};
 use crate::config::ForwardZoneConfig;
-use crate::dnssec::{DnssecValidator, ValidationStatus};
+use crate::dnssec::{DnssecValidator, ValidationStatus, response};
 use crate::protocol::edns::{self, EdnsOpt, EdnsOption};
 use crate::protocol::message::Message;
 use crate::protocol::name::DnsName;
@@ -31,6 +31,15 @@ mod chain;
 
 /// Longest CNAME chain followed for one query (recursion and DNS64).
 const MAX_CNAME_HOPS: usize = 8;
+
+/// Outcome of DNS64 synthesis.
+enum Dns64 {
+    Synthesized(Vec<crate::protocol::record::ResourceRecord>),
+    /// The A answer is DNSSEC-Bogus (EDE code): answer SERVFAIL.
+    Bogus(u16),
+    /// Nothing to synthesize from: keep the original answer.
+    Nothing,
+}
 
 /// A resolution result with its DNSSEC validation status.
 #[derive(Clone)]
@@ -270,7 +279,7 @@ impl Resolver {
         name: &DnsName,
         rclass: RecordClass,
         prefix: std::net::Ipv6Addr,
-    ) -> Option<Vec<crate::protocol::record::ResourceRecord>> {
+    ) -> Dns64 {
         use crate::protocol::rdata::RData;
 
         let mut chain: Vec<crate::protocol::record::ResourceRecord> = Vec::new();
@@ -279,23 +288,36 @@ impl Resolver {
         for _ in 0..MAX_CNAME_HOPS {
             let a_resp = Box::pin(self.resolve_in(ctx, &qname, RecordType::A, rclass)).await;
             if a_resp.header.rcode != Rcode::NoError {
-                return None;
+                // A SERVFAIL carrying an EDE is a DNSSEC failure.
+                if a_resp.header.rcode == Rcode::ServFail
+                    && let Some(code) = a_resp
+                        .edns
+                        .iter()
+                        .flat_map(|o| &o.options)
+                        .find(|o| o.code == edns::opt_code::EXTENDED_ERROR && o.data.len() >= 2)
+                        .map(|o| u16::from_be_bytes([o.data[0], o.data[1]]))
+                {
+                    return Dns64::Bogus(code);
+                }
+                return Dns64::Nothing;
             }
             let records = synthesize_aaaa_records(&a_resp.answers, prefix);
             if records.iter().any(|r| r.rtype == RecordType::AAAA) {
                 chain.extend(records);
-                return Some(chain);
+                return Dns64::Synthesized(chain);
             }
             // No A records in this hop — follow the terminal CNAME, if any.
-            let target = a_resp.answers.iter().rev().find_map(|rr| match &rr.rdata {
+            let Some(target) = a_resp.answers.iter().rev().find_map(|rr| match &rr.rdata {
                 RData::CNAME(t) => Some(t.clone()),
                 _ => None,
-            })?;
+            }) else {
+                return Dns64::Nothing;
+            };
             // Keep the chain records (CNAMEs) for the final answer section.
             chain.extend(records);
             qname = target;
         }
-        None
+        Dns64::Nothing
     }
 
     /// Enable DNS64 synthesis (RFC 6147) with the given /96 prefix.
@@ -404,29 +426,51 @@ impl Resolver {
                 // key, replacing the upstream NODATA — otherwise the
                 // negative entry would suppress synthesis on every cache
                 // hit. NXDOMAIN is never synthesized.
-                // TODO: skip synthesis when the response is DNSSEC-Secure
-                // once cryptographic validation lands (the validator never
-                // returns Secure today).
+                //
+                // DNSSEC (RFC 6147 §5.5): the AAAA NODATA was validated
+                // above (Bogus never gets here without CD). When we
+                // validate, a client with CD and DO validates itself, so
+                // it gets the real answer, unsynthesized. A Bogus A answer
+                // is SERVFAIL, not an excuse to return the NODATA.
+                // Synthesized records are never AD: they carry no
+                // signatures (a deliberate choice over §5.5's "SHOULD set
+                // AD").
                 if let Some(prefix) = self.inner.dns64_prefix
                     && rtype == RecordType::AAAA
                     && status != ValidationStatus::Bogus
+                    && !(self.inner.dnssec_validator.is_enabled()
+                        && ctx.client.cd
+                        && ctx.client.dnssec.dnssec_ok)
                     && message.header.rcode == Rcode::NoError
                     && !message.answers.iter().any(|r| r.rtype == RecordType::AAAA)
-                    && let Some(records) = self.dns64_synthesize(ctx, name, rclass, prefix).await
                 {
-                    tracing::debug!(name = %name, count = records.len(), "DNS64 synthesized AAAA");
-                    message.answers = records;
-                    // Drop the negative-answer SOA — this is a positive
-                    // answer now.
-                    message.authority.clear();
-                    // Synthesized data is never Secure (RFC 6147 §5.5).
-                    self.cache_response(&key, &message, ValidationStatus::Insecure);
-                    message.header.ad = false;
-                    message.edns = None;
-                    return message;
+                    match self.dns64_synthesize(ctx, name, rclass, prefix).await {
+                        Dns64::Synthesized(records) => {
+                            tracing::debug!(name = %name, count = records.len(), "DNS64 synthesized AAAA");
+                            message.answers = records;
+                            // Drop the negative-answer SOA — this is a
+                            // positive answer now.
+                            message.authority.clear();
+                            self.cache_response(&key, &message, ValidationStatus::Insecure);
+                            self.shape_for_client(
+                                ctx,
+                                &mut message,
+                                rtype,
+                                ValidationStatus::Insecure,
+                            );
+                            message.edns = None;
+                            return message;
+                        }
+                        Dns64::Bogus(ede) => {
+                            let mut servfail = self.build_servfail(name, rtype, rclass);
+                            servfail.edns = Some(ede_opt(ede));
+                            return servfail;
+                        }
+                        Dns64::Nothing => {}
+                    }
                 }
 
-                DnssecValidator::set_ad_bit(&mut message, status);
+                self.shape_for_client(ctx, &mut message, rtype, status);
                 // Upstream's OPT (and its options) is not ours to relay.
                 message.edns = None;
                 message
@@ -445,11 +489,32 @@ impl Resolver {
                         staleness_secs = stale.staleness_secs(),
                         "Upstream failed; serving stale answer"
                     );
-                    return self.build_stale_response(name, rtype, rclass, &stale);
+                    let mut message = self.build_stale_response(name, rtype, rclass, &stale);
+                    // Stale data is never AD.
+                    self.shape_for_client(ctx, &mut message, rtype, ValidationStatus::Insecure);
+                    return message;
                 }
                 tracing::warn!(name = %name, rtype = %rtype, error = %e, "Resolution failed");
                 self.build_servfail(name, rtype, rclass)
             }
+        }
+    }
+
+    /// Apply the client's DNSSEC view to an answer of `status`: AD only
+    /// for Secure data and clients that sent DO or AD, CD echoed, and no
+    /// DNSSEC records for clients without DO (RFC 4035 §3.2, RFC 6840
+    /// §5.8).
+    fn shape_for_client(
+        &self,
+        ctx: &QueryCtx,
+        message: &mut Message,
+        rtype: RecordType,
+        status: ValidationStatus,
+    ) {
+        message.header.ad = response::ad_bit(status, ctx.client.dnssec);
+        message.header.cd = ctx.client.cd;
+        if !ctx.client.dnssec.dnssec_ok {
+            response::strip_for_non_do(message, rtype);
         }
     }
 
@@ -652,7 +717,7 @@ impl Resolver {
             }
             let earlier: Vec<_> = std::mem::take(&mut merged.authority)
                 .into_iter()
-                .filter(is_denial_record)
+                .filter(response::is_denial_record)
                 .collect();
             merged.authority = next.authority;
             for rr in earlier {
@@ -793,10 +858,15 @@ impl Resolver {
             })
             .cloned()
             .collect();
+        // Denial records (NSEC / NSEC3 and their RRSIGs) are kept whatever
+        // their owner: DO clients get them with negative answers and
+        // wildcard expansions (RFC 4035 §3.1.3).
         let authority: Vec<_> = response
             .authority
             .iter()
-            .filter(|rr| is_in_bailiwick_authority(&rr.name, query_name))
+            .filter(|rr| {
+                is_in_bailiwick_authority(&rr.name, query_name) || response::is_denial_record(rr)
+            })
             .cloned()
             .collect();
         let additional: Vec<_> = response
@@ -869,12 +939,17 @@ impl Resolver {
             }],
             answers: entry.answers_with_adjusted_ttl(),
             // minimal-responses: keep authority only when the client needs
-            // SOA for negative caching; drop additional unconditionally.
-            authority: if crate::listener::minimal_keep_authority(entry.negative) {
-                entry.authority_with_adjusted_ttl()
-            } else {
-                Vec::new()
-            },
+            // SOA for negative caching (or, with DO, the denial records of
+            // a wildcard answer); drop additional unconditionally. Records
+            // a non-DO client must not see are stripped later.
+            authority: entry
+                .authority_with_adjusted_ttl()
+                .into_iter()
+                .filter(|rr| {
+                    crate::listener::minimal_keep_authority(entry.negative)
+                        || response::is_denial_record(rr)
+                })
+                .collect(),
             additional: Vec::new(),
             edns: None,
         }
@@ -936,11 +1011,13 @@ impl Resolver {
                 qclass: rclass,
             }],
             answers: with_stale_ttl(&entry.answers),
-            authority: if crate::listener::minimal_keep_authority(entry.negative) {
-                with_stale_ttl(&entry.authority)
-            } else {
-                Vec::new()
-            },
+            authority: with_stale_ttl(&entry.authority)
+                .into_iter()
+                .filter(|rr| {
+                    crate::listener::minimal_keep_authority(entry.negative)
+                        || response::is_denial_record(rr)
+                })
+                .collect(),
             additional: Vec::new(),
             edns: None,
         }
@@ -1048,18 +1125,6 @@ fn signature_ttl_ceiling<'a>(
             left.min(sig.original_ttl)
         })
         .min()
-}
-
-/// NSEC / NSEC3 records and the RRSIGs over them.
-fn is_denial_record(rr: &crate::protocol::record::ResourceRecord) -> bool {
-    use crate::dnssec::records::Rrsig;
-    use crate::protocol::rdata::RData;
-    match rr.rtype {
-        RecordType::NSEC | RecordType::NSEC3 => true,
-        RecordType::RRSIG => matches!(&rr.rdata, RData::Raw { data, .. }
-            if Rrsig::parse(data).is_ok_and(|s| matches!(s.type_covered, RecordType::NSEC | RecordType::NSEC3))),
-        _ => false,
-    }
 }
 
 /// Check if a record name is in-bailiwick for the query.
@@ -1332,6 +1397,7 @@ mod tests {
             ede: None,
             ttl_ceiling: None,
             wire: std::sync::OnceLock::new(),
+            wire_do: std::sync::OnceLock::new(),
         };
 
         let msg = resolver.build_cached_response(&qname, RecordType::A, RecordClass::IN, &entry);
@@ -1387,6 +1453,7 @@ mod tests {
             ede: None,
             ttl_ceiling: None,
             wire: std::sync::OnceLock::new(),
+            wire_do: std::sync::OnceLock::new(),
         };
 
         let msg = resolver.build_cached_response(&qname, RecordType::A, RecordClass::IN, &entry);

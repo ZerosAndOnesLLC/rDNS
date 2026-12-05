@@ -15,6 +15,7 @@ pub mod nsec3;
 mod parser_fuzz;
 #[allow(dead_code)]
 pub mod records;
+pub mod response;
 #[cfg(test)]
 mod rfc_vectors;
 #[cfg(test)]

@@ -14,7 +14,7 @@ fn n(s: &str) -> DnsName {
 }
 
 async fn query(r: &Resolver, name: &str, rtype: RecordType) -> Message {
-    r.resolve(&n(name), rtype, RecordClass::IN, ClientFlags::default())
+    r.resolve(&n(name), rtype, RecordClass::IN, ClientFlags::with_do())
         .await
 }
 
@@ -452,7 +452,10 @@ async fn cd_client_gets_bogus_data() {
             &n("www.example.test"),
             RecordType::A,
             RecordClass::IN,
-            ClientFlags { cd: true },
+            ClientFlags {
+                cd: true,
+                ..Default::default()
+            },
         )
         .await;
     assert_eq!(m.header.rcode, Rcode::NoError);

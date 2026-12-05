@@ -38,6 +38,8 @@ All notable changes to rDNS are documented in this file. The format is based on
   lookups and 15 seconds across everything it triggers (CNAME targets,
   nameserver address lookups, DNS64). Exceeding a bound answers SERVFAIL.
 - Upstream EDNS options are no longer relayed to clients.
+- Responses echo the client's DO bit in the OPT record (RFC 3225) and its
+  CD bit in the header (RFC 4035 §3.2.2).
 
 ### Fixed
 - Truncated upstream answers (TC=1, or a UDP answer larger than the payload

@@ -60,10 +60,15 @@ pub struct CacheEntry {
     /// nor the TTL of the records can keep signed data past the moment its
     /// signatures expire.
     pub ttl_ceiling: Option<u32>,
-    /// Lazily-built precomputed wire response body (see [`CachedWire`]).
-    /// Interior-mutable so it can fill on the first hit while the entry is
-    /// shared read-only behind an `Arc`.
+    /// Lazily-built precomputed wire response body (see [`CachedWire`])
+    /// for clients without DO: DNSSEC records left out. Interior-mutable
+    /// so it can fill on the first hit while the entry is shared
+    /// read-only behind an `Arc`.
     pub wire: OnceLock<CachedWire>,
+    /// The same for DO clients: RRSIGs, and the NSEC / NSEC3 records of
+    /// negative and wildcard answers (plan M2). Built only on the first
+    /// DO hit, so entries no DO client asks for pay nothing for it.
+    pub wire_do: OnceLock<CachedWire>,
 }
 
 /// Cache lookup key: (name, type, class)
@@ -106,6 +111,7 @@ impl CacheEntry {
             ede: None,
             ttl_ceiling: None,
             wire: OnceLock::new(),
+            wire_do: OnceLock::new(),
         }
     }
 

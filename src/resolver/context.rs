@@ -54,6 +54,22 @@ pub struct ClientFlags {
     /// Checking disabled (RFC 4035 §3.2.2): the client validates itself and
     /// wants the data even when we consider it Bogus.
     pub cd: bool,
+    /// DO / AD from the query: which DNSSEC records and whether AD.
+    pub dnssec: crate::dnssec::response::ClientDnssec,
+}
+
+impl ClientFlags {
+    /// A client that sent DO (and so may get AD and DNSSEC records).
+    #[cfg(test)]
+    pub fn with_do() -> Self {
+        Self {
+            cd: false,
+            dnssec: crate::dnssec::response::ClientDnssec {
+                dnssec_ok: true,
+                ad: false,
+            },
+        }
+    }
 }
 
 /// What a context is currently blocked on, published so other contexts can

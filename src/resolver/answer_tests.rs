@@ -15,7 +15,7 @@ fn n(s: &str) -> DnsName {
 }
 
 async fn query(r: &Resolver, name: &str, rtype: RecordType) -> Message {
-    r.resolve(&n(name), rtype, RecordClass::IN, ClientFlags::default())
+    r.resolve(&n(name), rtype, RecordClass::IN, ClientFlags::with_do())
         .await
 }
 

@@ -1214,6 +1214,53 @@ impl Lab {
         )
     }
 
+    /// An iterating, validating resolver that uses `cache` (so a test can
+    /// look at the entries, or serve them from the listener fast path).
+    pub fn resolver_with_cache(&self, cache: CacheStore) -> Resolver {
+        Resolver::lab(
+            cache,
+            vec![self.mocks[&DnsName::root()].addr],
+            self.map.clone(),
+            self.validator(),
+        )
+    }
+
+    /// A mock recursive resolver (an upstream forwarder) answering from
+    /// the lab zones: each question goes to the deepest zone holding the
+    /// name (the parent for DS at a cut). `tamper` edits every response —
+    /// a forwarder, or the path to it, that forges or strips data.
+    pub async fn forwarder(
+        &self,
+        tamper: impl Fn(&mut Message) + Send + Sync + 'static,
+    ) -> MockServer {
+        let zones: Vec<(DnsName, Arc<RwLock<ServedZone>>)> = self
+            .served
+            .iter()
+            .map(|(name, zone)| (name.clone(), zone.clone()))
+            .collect();
+        test_server::start(Arc::new(move |q, _| {
+            let question = q.questions.first()?;
+            let (_, zone) = zones
+                .iter()
+                .filter(|(z, _)| {
+                    question.name.is_subdomain_of(z)
+                        && !(question.qtype == RecordType::DS && question.name == *z)
+                })
+                .max_by_key(|(z, _)| z.label_count())?;
+            let mut resp = zone.read().answer(q);
+            resp.header.aa = false;
+            resp.header.ra = true;
+            tamper(&mut resp);
+            Some(resp)
+        }))
+        .await
+    }
+
+    /// A validating resolver that forwards everything to `forwarder`.
+    pub fn forwarding_resolver(&self, forwarder: SocketAddr, cache: CacheStore) -> Resolver {
+        Resolver::new(cache, vec![forwarder], 10, self.validator(), false, 30)
+    }
+
     /// The mock server of a zone (for query counts).
     pub fn server(&self, zone: &str) -> &MockServer {
         &self.mocks[&n(zone)]

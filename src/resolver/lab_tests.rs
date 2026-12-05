@@ -97,7 +97,7 @@ async fn resolve(r: &Resolver, n: &str) -> Message {
         &name(n),
         RecordType::A,
         RecordClass::IN,
-        ClientFlags::default(),
+        ClientFlags::with_do(),
     )
     .await
 }
@@ -484,7 +484,10 @@ async fn bogus_answer_is_servfail_with_ede_and_cached_without_data() {
             &name("forged.test"),
             RecordType::A,
             RecordClass::IN,
-            ClientFlags { cd: true },
+            ClientFlags {
+                cd: true,
+                ..Default::default()
+            },
         )
         .await;
     assert_eq!(resp.header.rcode, Rcode::NoError);
