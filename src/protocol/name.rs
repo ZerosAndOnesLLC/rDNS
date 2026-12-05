@@ -1,11 +1,46 @@
 /// DNS domain name with support for wire-format encoding/decoding
 /// including label compression (RFC 1035 Section 4.1.4).
 ///
-/// Names are stored as lowercase labels for case-insensitive comparison.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// Labels are raw octets (RFC 2181 §11): any byte value is kept exactly, so
+/// a decoded name re-encodes to the same wire bytes. Comparison and hashing
+/// are ASCII case-insensitive (RFC 4343). Every constructor lowercases except
+/// [`DnsName::decode_preserving_case`], which exists for rdata names that are
+/// not lowercased in DNSSEC canonical form (RFC 4034 §6.2), e.g. SVCB/HTTPS
+/// targets.
+#[derive(Debug, Clone)]
 pub struct DnsName {
     /// Labels in order: ["www", "example", "com"] for "www.example.com."
-    labels: Vec<String>,
+    labels: Vec<Vec<u8>>,
+}
+
+impl PartialEq for DnsName {
+    fn eq(&self, other: &Self) -> bool {
+        self.labels.len() == other.labels.len()
+            && self
+                .labels
+                .iter()
+                .zip(&other.labels)
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    }
+}
+
+impl Eq for DnsName {}
+
+impl std::hash::Hash for DnsName {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // Hash the lowercased wire form, one write per label (labels are
+        // at most 63 bytes, so the stack buffer always fits).
+        let mut lower = [0u8; 64];
+        for label in &self.labels {
+            let n = label.len().min(63);
+            lower[0] = n as u8;
+            for (dst, src) in lower[1..=n].iter_mut().zip(label.iter()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            state.write(&lower[..=n]);
+        }
+        state.write_u8(0);
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -24,6 +59,12 @@ pub enum NameError {
 
     #[error("invalid label type: 0x{0:02x}")]
     InvalidLabelType(u8),
+
+    #[error("empty label")]
+    EmptyLabel,
+
+    #[error("invalid escape sequence in name")]
+    InvalidEscape,
 }
 
 /// Maximum pointer follows to prevent infinite loops
@@ -35,11 +76,24 @@ const MAX_POINTERS: usize = 16;
 pub const MAX_COMPRESSION_OFFSET: u16 = 0x3FFF;
 
 /// Compression state threaded through a single message encode. Maps a
-/// lowercased label suffix to the byte offset where that suffix begins
+/// label suffix (exact bytes) to the byte offset where that suffix begins
 /// in the output buffer. Use `CompressionMap::default()` at the start of
 /// every message encode — never reuse across messages.
 pub type CompressionMap =
-    std::collections::HashMap<Vec<String>, u16, crate::fasthash::FxBuildHasher>;
+    std::collections::HashMap<Vec<Vec<u8>>, u16, crate::fasthash::FxBuildHasher>;
+
+fn check_lengths(labels: &[Vec<u8>]) -> Result<(), NameError> {
+    for label in labels {
+        if label.len() > 63 {
+            return Err(NameError::LabelTooLong(label.len()));
+        }
+    }
+    let wire_len: usize = labels.iter().map(|l| 1 + l.len()).sum::<usize>() + 1;
+    if wire_len > 255 {
+        return Err(NameError::NameTooLong(wire_len));
+    }
+    Ok(())
+}
 
 impl DnsName {
     /// Create a root name (empty label list, represents ".").
@@ -47,49 +101,90 @@ impl DnsName {
         Self { labels: Vec::new() }
     }
 
-    /// Create a name from a slice of labels with validation.
-    pub fn from_labels(labels: &[String]) -> Result<Self, NameError> {
-        let normalized: Vec<String> = labels.iter().map(|l| l.to_ascii_lowercase()).collect();
-        for label in &normalized {
-            if label.len() > 63 {
-                return Err(NameError::LabelTooLong(label.len()));
-            }
-        }
-        let wire_len: usize = normalized.iter().map(|l| 1 + l.len()).sum::<usize>() + 1;
-        if wire_len > 255 {
-            return Err(NameError::NameTooLong(wire_len));
-        }
+    /// Create a name from a slice of labels (raw octets) with validation.
+    pub fn from_labels<L: AsRef<[u8]>>(labels: &[L]) -> Result<Self, NameError> {
+        let normalized: Vec<Vec<u8>> = labels
+            .iter()
+            .map(|l| l.as_ref().to_ascii_lowercase())
+            .collect();
+        check_lengths(&normalized)?;
         Ok(Self { labels: normalized })
     }
 
-    /// Create a name from a dotted string (e.g., "www.example.com" or "www.example.com.").
+    /// Create a name from presentation format (e.g., "www.example.com" or
+    /// "www.example.com."). RFC 1035 §5.1 escapes are understood: `\.` is a
+    /// literal dot inside a label and `\DDD` is the octet with decimal value
+    /// DDD.
     pub fn from_str(s: &str) -> Result<Self, NameError> {
-        let s = s.strip_suffix('.').unwrap_or(s);
-        if s.is_empty() {
+        if s == "." || s.is_empty() {
             return Ok(Self::root());
         }
-
-        let labels: Vec<String> = s.split('.').map(|l| l.to_ascii_lowercase()).collect();
-
-        // Validate
-        for label in &labels {
-            if label.len() > 63 {
-                return Err(NameError::LabelTooLong(label.len()));
+        let bytes = s.as_bytes();
+        let mut labels = Vec::new();
+        let mut cur = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => {
+                    let rest = &bytes[i + 1..];
+                    if rest.len() >= 3 && rest[..3].iter().all(u8::is_ascii_digit) {
+                        let v = (rest[0] - b'0') as u32 * 100
+                            + (rest[1] - b'0') as u32 * 10
+                            + (rest[2] - b'0') as u32;
+                        if v > 255 {
+                            return Err(NameError::InvalidEscape);
+                        }
+                        cur.push(v as u8);
+                        i += 4;
+                    } else if let Some(&c) = rest.first() {
+                        cur.push(c);
+                        i += 2;
+                    } else {
+                        return Err(NameError::InvalidEscape);
+                    }
+                }
+                b'.' => {
+                    if cur.is_empty() {
+                        return Err(NameError::EmptyLabel);
+                    }
+                    labels.push(std::mem::take(&mut cur));
+                    i += 1;
+                }
+                c => {
+                    cur.push(c);
+                    i += 1;
+                }
             }
         }
-
-        // Total wire length: sum of (1 + label.len()) + 1 (root)
-        let wire_len: usize = labels.iter().map(|l| 1 + l.len()).sum::<usize>() + 1;
-        if wire_len > 255 {
-            return Err(NameError::NameTooLong(wire_len));
+        // A trailing unescaped dot leaves `cur` empty: absolute name.
+        if !cur.is_empty() {
+            labels.push(cur);
         }
-
+        for label in &mut labels {
+            label.make_ascii_lowercase();
+        }
+        check_lengths(&labels)?;
         Ok(Self { labels })
     }
 
     /// Decode a domain name from DNS wire format, handling compression pointers.
     /// Returns the name and the number of bytes consumed from the current position.
     pub fn decode(buf: &[u8], offset: usize) -> Result<(Self, usize), NameError> {
+        Self::decode_inner(buf, offset, true)
+    }
+
+    /// Like [`DnsName::decode`] but keeps the label case as received. Use
+    /// only for rdata names whose DNSSEC canonical form keeps case
+    /// (RFC 4034 §6.2 / RFC 6840 §5.1 list the ones that are lowercased).
+    pub fn decode_preserving_case(buf: &[u8], offset: usize) -> Result<(Self, usize), NameError> {
+        Self::decode_inner(buf, offset, false)
+    }
+
+    fn decode_inner(
+        buf: &[u8],
+        offset: usize,
+        lowercase: bool,
+    ) -> Result<(Self, usize), NameError> {
         let mut labels = Vec::new();
         let mut pos = offset;
         let mut bytes_consumed = None; // Track where we first jumped
@@ -152,18 +247,10 @@ impl DnsName {
 
             wire_len += 1 + label_len; // length byte + label data
 
-            // DNS labels are octets; use lossy conversion but hex-encode non-UTF8
-            // bytes to prevent collisions between different binary labels
-            let label = match std::str::from_utf8(&buf[label_start..label_end]) {
-                Ok(s) => s.to_ascii_lowercase(),
-                Err(_) => {
-                    // Hex-encode binary labels to preserve uniqueness
-                    buf[label_start..label_end]
-                        .iter()
-                        .map(|b| format!("{:02x}", b))
-                        .collect::<String>()
-                }
-            };
+            let mut label = buf[label_start..label_end].to_vec();
+            if lowercase {
+                label.make_ascii_lowercase();
+            }
 
             labels.push(label);
             pos = label_end;
@@ -187,7 +274,7 @@ impl DnsName {
     pub fn encode(&self, buf: &mut Vec<u8>) {
         for label in &self.labels {
             buf.push(label.len() as u8);
-            buf.extend_from_slice(label.as_bytes());
+            buf.extend_from_slice(label);
         }
         buf.push(0); // Root label
     }
@@ -215,7 +302,7 @@ impl DnsName {
         let mut match_idx = self.labels.len();
         let mut match_offset: Option<u16> = None;
         for i in 0..self.labels.len() {
-            // Probe with a borrowed `&[String]` — `Vec<String>: Borrow<[String]>`,
+            // Probe with a borrowed `&[Vec<u8>]` — `Vec<T>: Borrow<[T]>`,
             // so no throwaway allocation per label (this ran for every label of
             // every name in every response).
             if let Some(&off) = map.get(&self.labels[i..]) {
@@ -236,7 +323,7 @@ impl DnsName {
             }
             let label = &self.labels[i];
             buf.push(label.len() as u8);
-            buf.extend_from_slice(label.as_bytes());
+            buf.extend_from_slice(label);
         }
 
         match match_offset {
@@ -253,13 +340,39 @@ impl DnsName {
         self.labels.iter().map(|l| 1 + l.len()).sum::<usize>() + 1
     }
 
-    /// Return the dotted string representation (e.g., "www.example.com.").
+    /// Return the presentation form (e.g., "www.example.com."), lowercased.
+    /// Dots and backslashes inside a label are escaped as `\.` and `\\`;
+    /// control bytes, space, DEL, and the non-ASCII bytes of labels that are
+    /// not valid UTF-8 are written as `\DDD` (RFC 1035 §5.1), so
+    /// `from_str(to_dotted(n)) == n` for every name.
     pub fn to_dotted(&self) -> String {
         if self.labels.is_empty() {
             return ".".to_string();
         }
-        let mut s = self.labels.join(".");
-        s.push('.');
+        let mut s = String::with_capacity(self.wire_len());
+        for label in &self.labels {
+            match std::str::from_utf8(label) {
+                Ok(text) => {
+                    for c in text.chars() {
+                        if c.is_ascii() {
+                            push_presentation_byte(&mut s, c as u8);
+                        } else {
+                            s.push(c);
+                        }
+                    }
+                }
+                Err(_) => {
+                    for &b in label {
+                        if b.is_ascii() {
+                            push_presentation_byte(&mut s, b);
+                        } else {
+                            s.push_str(&format!("\\{b:03}"));
+                        }
+                    }
+                }
+            }
+            s.push('.');
+        }
         s
     }
 
@@ -273,8 +386,9 @@ impl DnsName {
         self.labels.is_empty()
     }
 
-    /// Get labels slice.
-    pub fn labels(&self) -> &[String] {
+    /// Get labels slice (raw octets; lowercase unless this name came from
+    /// [`DnsName::decode_preserving_case`]).
+    pub fn labels(&self) -> &[Vec<u8>] {
         &self.labels
     }
 
@@ -286,7 +400,38 @@ impl DnsName {
         }
         // Compare from the right (TLD end)
         let offset = self.labels.len() - parent.labels.len();
-        self.labels[offset..] == parent.labels[..]
+        self.labels[offset..]
+            .iter()
+            .zip(&parent.labels)
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    }
+
+    /// A copy of this name with every label lowercased — the DNSSEC
+    /// canonical form of a name (RFC 4034 §6.2).
+    pub fn to_lowercase(&self) -> Self {
+        Self {
+            labels: self.labels.iter().map(|l| l.to_ascii_lowercase()).collect(),
+        }
+    }
+
+    /// The name with the leftmost `n` labels removed, or `None` if it has
+    /// fewer than `n` labels.
+    pub fn trim_left(&self, n: usize) -> Option<Self> {
+        (n <= self.labels.len()).then(|| Self {
+            labels: self.labels[n..].to_vec(),
+        })
+    }
+}
+
+/// Append one ASCII byte of a label in presentation form, lowercased.
+fn push_presentation_byte(s: &mut String, b: u8) {
+    match b {
+        b'.' | b'\\' => {
+            s.push('\\');
+            s.push(b as char);
+        }
+        0x00..=0x20 | 0x7F => s.push_str(&format!("\\{b:03}")),
+        _ => s.push(b.to_ascii_lowercase() as char),
     }
 }
 
@@ -303,14 +448,20 @@ mod tests {
     #[test]
     fn test_name_from_str() {
         let name = DnsName::from_str("www.example.com").unwrap();
-        assert_eq!(name.labels(), &["www", "example", "com"]);
+        assert_eq!(
+            name.labels(),
+            &[b"www".to_vec(), b"example".to_vec(), b"com".to_vec()]
+        );
         assert_eq!(name.to_dotted(), "www.example.com.");
     }
 
     #[test]
     fn test_name_from_str_trailing_dot() {
         let name = DnsName::from_str("www.example.com.").unwrap();
-        assert_eq!(name.labels(), &["www", "example", "com"]);
+        assert_eq!(
+            name.labels(),
+            &[b"www".to_vec(), b"example".to_vec(), b"com".to_vec()]
+        );
     }
 
     #[test]
@@ -362,7 +513,10 @@ mod tests {
     #[test]
     fn test_name_case_insensitive() {
         let name = DnsName::from_str("WWW.Example.COM").unwrap();
-        assert_eq!(name.labels(), &["www", "example", "com"]);
+        assert_eq!(
+            name.labels(),
+            &[b"www".to_vec(), b"example".to_vec(), b"com".to_vec()]
+        );
     }
 
     #[test]
@@ -381,10 +535,10 @@ mod tests {
         assert_eq!(buf, b"\x07example\x03com\x00");
         // Suffixes recorded for later reuse.
         assert_eq!(
-            map.get(&vec!["example".to_string(), "com".to_string()]),
+            map.get(&vec![b"example".to_vec(), b"com".to_vec()]),
             Some(&0)
         );
-        assert_eq!(map.get(&vec!["com".to_string()]), Some(&8));
+        assert_eq!(map.get(&vec![b"com".to_vec()]), Some(&8));
     }
 
     #[test]
@@ -467,5 +621,85 @@ mod tests {
         assert_eq!(buf.len() - before, 13);
         // No entries recorded — all positions were ≥ 0x4000.
         assert!(map.is_empty());
+    }
+
+    // ---- Lossless octets and case handling (DNSSEC canonical form) ----
+
+    fn wire(labels: &[&[u8]]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        for l in labels {
+            buf.push(l.len() as u8);
+            buf.extend_from_slice(l);
+        }
+        buf.push(0);
+        buf
+    }
+
+    #[test]
+    fn non_utf8_label_roundtrips_exactly() {
+        let buf = wire(&[b"\xff\x00a.b", b"example"]);
+        let (name, consumed) = DnsName::decode(&buf, 0).unwrap();
+        assert_eq!(consumed, buf.len());
+        let mut out = Vec::new();
+        name.encode(&mut out);
+        assert_eq!(out, buf);
+    }
+
+    #[test]
+    fn binary_label_does_not_collide_with_hex_text() {
+        // Formerly both decoded to the label "ff".
+        let (bin, _) = DnsName::decode(&wire(&[b"\xff"]), 0).unwrap();
+        let (text, _) = DnsName::decode(&wire(&[b"ff"]), 0).unwrap();
+        assert_ne!(bin, text);
+    }
+
+    #[test]
+    fn presentation_form_roundtrips_escapes() {
+        for labels in [
+            &[&b"\xff\x00a.b"[..], b"example"][..],
+            &[b"a\\b", b"sp ace"],
+            &[b"caf\xc3\xa9"],
+        ] {
+            let (name, _) = DnsName::decode(&wire(labels), 0).unwrap();
+            let text = name.to_dotted();
+            assert_eq!(DnsName::from_str(&text).unwrap(), name, "{text}");
+        }
+        let (name, _) = DnsName::decode(&wire(&[b"a.b", b"\x01"]), 0).unwrap();
+        assert_eq!(name.to_dotted(), "a\\.b.\\001.");
+    }
+
+    #[test]
+    fn from_str_rejects_bad_names() {
+        assert!(DnsName::from_str("a..b").is_err());
+        assert!(DnsName::from_str("a\\").is_err());
+        assert!(DnsName::from_str("\\256.com").is_err());
+    }
+
+    #[test]
+    fn preserving_case_decode_compares_case_insensitively() {
+        use std::hash::{BuildHasher, BuildHasherDefault};
+        let buf = wire(&[b"WwW", b"Example", b"COM"]);
+        let (kept, _) = DnsName::decode_preserving_case(&buf, 0).unwrap();
+        let (lower, _) = DnsName::decode(&buf, 0).unwrap();
+        // Case kept on the wire...
+        let mut out = Vec::new();
+        kept.encode(&mut out);
+        assert_eq!(out, buf);
+        assert_eq!(lower.labels()[0], b"www");
+        // ...but equal and hashing alike.
+        assert_eq!(kept, lower);
+        let h = BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default();
+        assert_eq!(h.hash_one(&kept), h.hash_one(&lower));
+        assert_eq!(kept.to_lowercase().labels(), lower.labels());
+        assert_eq!(kept.to_dotted(), "www.example.com.");
+        assert!(kept.is_subdomain_of(&DnsName::from_str("example.com").unwrap()));
+    }
+
+    #[test]
+    fn trim_left_strips_labels() {
+        let name = DnsName::from_str("a.b.example.com").unwrap();
+        assert_eq!(name.trim_left(2).unwrap().to_dotted(), "example.com.");
+        assert!(name.trim_left(4).unwrap().is_root());
+        assert!(name.trim_left(5).is_none());
     }
 }

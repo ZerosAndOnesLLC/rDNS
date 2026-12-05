@@ -6,26 +6,28 @@ use super::rdata::RData;
 #[allow(clippy::upper_case_acronyms)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RecordType {
-    A,      // 1 - IPv4 address
-    NS,     // 2 - Name server
-    CNAME,  // 5 - Canonical name
-    SOA,    // 6 - Start of authority
-    PTR,    // 12 - Pointer
-    HINFO,  // 13 - Host info (used for RFC 8482 ANY responses)
-    MX,     // 15 - Mail exchange
-    TXT,    // 16 - Text
-    AAAA,   // 28 - IPv6 address
-    SRV,    // 33 - Service locator
-    OPT,    // 41 - EDNS(0) pseudo-record
-    DS,     // 43 - Delegation signer (DNSSEC)
-    RRSIG,  // 46 - DNSSEC signature
-    NSEC,   // 47 - Next secure (DNSSEC)
-    DNSKEY, // 48 - DNS key (DNSSEC)
-    NSEC3,  // 50 - NSEC3 (DNSSEC)
-    SVCB,   // 64 - Service binding (RFC 9460)
-    HTTPS,  // 65 - HTTPS service binding (RFC 9460)
-    CAA,    // 257 - Certification authority authorization
-    ANY,    // 255 - Wildcard query type (QTYPE only)
+    A,          // 1 - IPv4 address
+    NS,         // 2 - Name server
+    CNAME,      // 5 - Canonical name
+    SOA,        // 6 - Start of authority
+    PTR,        // 12 - Pointer
+    HINFO,      // 13 - Host info (used for RFC 8482 ANY responses)
+    MX,         // 15 - Mail exchange
+    TXT,        // 16 - Text
+    AAAA,       // 28 - IPv6 address
+    SRV,        // 33 - Service locator
+    DNAME,      // 39 - Subtree redirection (RFC 6672)
+    OPT,        // 41 - EDNS(0) pseudo-record
+    DS,         // 43 - Delegation signer (DNSSEC)
+    RRSIG,      // 46 - DNSSEC signature
+    NSEC,       // 47 - Next secure (DNSSEC)
+    DNSKEY,     // 48 - DNS key (DNSSEC)
+    NSEC3,      // 50 - NSEC3 (DNSSEC)
+    NSEC3PARAM, // 51 - NSEC3 parameters (DNSSEC)
+    SVCB,       // 64 - Service binding (RFC 9460)
+    HTTPS,      // 65 - HTTPS service binding (RFC 9460)
+    CAA,        // 257 - Certification authority authorization
+    ANY,        // 255 - Wildcard query type (QTYPE only)
     Unknown(u16),
 }
 
@@ -42,12 +44,14 @@ impl From<u16> for RecordType {
             16 => Self::TXT,
             28 => Self::AAAA,
             33 => Self::SRV,
+            39 => Self::DNAME,
             41 => Self::OPT,
             43 => Self::DS,
             46 => Self::RRSIG,
             47 => Self::NSEC,
             48 => Self::DNSKEY,
             50 => Self::NSEC3,
+            51 => Self::NSEC3PARAM,
             64 => Self::SVCB,
             65 => Self::HTTPS,
             255 => Self::ANY,
@@ -70,12 +74,14 @@ impl From<RecordType> for u16 {
             RecordType::TXT => 16,
             RecordType::AAAA => 28,
             RecordType::SRV => 33,
+            RecordType::DNAME => 39,
             RecordType::OPT => 41,
             RecordType::DS => 43,
             RecordType::RRSIG => 46,
             RecordType::NSEC => 47,
             RecordType::DNSKEY => 48,
             RecordType::NSEC3 => 50,
+            RecordType::NSEC3PARAM => 51,
             RecordType::SVCB => 64,
             RecordType::HTTPS => 65,
             RecordType::ANY => 255,
@@ -98,12 +104,14 @@ impl std::fmt::Display for RecordType {
             Self::TXT => write!(f, "TXT"),
             Self::AAAA => write!(f, "AAAA"),
             Self::SRV => write!(f, "SRV"),
+            Self::DNAME => write!(f, "DNAME"),
             Self::OPT => write!(f, "OPT"),
             Self::DS => write!(f, "DS"),
             Self::RRSIG => write!(f, "RRSIG"),
             Self::NSEC => write!(f, "NSEC"),
             Self::DNSKEY => write!(f, "DNSKEY"),
             Self::NSEC3 => write!(f, "NSEC3"),
+            Self::NSEC3PARAM => write!(f, "NSEC3PARAM"),
             Self::SVCB => write!(f, "SVCB"),
             Self::HTTPS => write!(f, "HTTPS"),
             Self::ANY => write!(f, "ANY"),
