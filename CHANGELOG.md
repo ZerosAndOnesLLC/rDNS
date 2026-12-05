@@ -4,7 +4,7 @@ All notable changes to rDNS are documented in this file. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.19.1] - 2026-12-05
 
 ### Security
 - **DNSSEC validation was advertised but never performed.** `resolver.dnssec`
