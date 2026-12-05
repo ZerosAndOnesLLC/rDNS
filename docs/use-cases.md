@@ -13,13 +13,12 @@ description: rDNS deployment recipes — self-hosted homelab resolver, network-w
 
       <div class="use-case">
         <h3>{% include icons/server.svg %} Self-hosted homelab resolver</h3>
-        <p>Replace your router's DNS with something you control. Encrypted queries to upstream, full DNSSEC validation, local cache.</p>
+        <p>Replace your router's DNS with something you control. Encrypted queries to upstream, local cache.</p>
         <pre><code>[server]
 mode = "resolver"
 
 [resolver]
 forwarders = ["1.1.1.1", "9.9.9.9"]
-dnssec = true
 qname_minimization = true
 
 [cache]

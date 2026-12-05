@@ -140,7 +140,11 @@ pub struct ResolverConfig {
     #[serde(default)]
     pub forwarders: Vec<String>,
 
-    #[serde(default = "default_true")]
+    /// Request DNSSEC validation. Off by default, and rejected at load
+    /// while validation is not implemented (see
+    /// `dnssec::VALIDATION_IMPLEMENTED`): accepting it would promise
+    /// protection rDNS does not provide.
+    #[serde(default)]
     pub dnssec: bool,
 
     #[serde(default = "default_true")]
@@ -358,7 +362,7 @@ impl Default for ResolverConfig {
     fn default() -> Self {
         Self {
             forwarders: Vec::new(),
-            dnssec: true,
+            dnssec: false,
             qname_minimization: true,
             max_recursion_depth: 30,
             forward_zones: Vec::new(),
@@ -437,9 +441,29 @@ impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let content = std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("Failed to read config file {}: {}", path.display(), e))?;
-        let config: Config = toml::from_str(&content)
+        Self::parse(&content)
+    }
+
+    /// Parse and validate a config from TOML text.
+    pub fn parse(content: &str) -> anyhow::Result<Self> {
+        let config: Config = toml::from_str(content)
             .map_err(|e| anyhow::anyhow!("Failed to parse config: {}", e))?;
+        config.validate()?;
         Ok(config)
+    }
+
+    /// Reject settings that would promise behaviour rDNS doesn't provide.
+    fn validate(&self) -> anyhow::Result<()> {
+        if self.resolver.dnssec && !crate::dnssec::VALIDATION_IMPLEMENTED {
+            anyhow::bail!(
+                "resolver.dnssec = true is not supported: rDNS does not yet \
+                 perform DNSSEC validation and would serve unverified answers. \
+                 Remove the setting or set resolver.dnssec = false. If you \
+                 need DNSSEC validation, run a validating resolver \
+                 (e.g. Unbound or BIND) upstream or in front of rDNS."
+            );
+        }
+        Ok(())
     }
 }
 
@@ -470,4 +494,45 @@ pub fn init_logging(cfg: &LoggingConfig) -> WorkerGuard {
     }
 
     guard
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MINIMAL: &str = "[server]\nmode = \"resolver\"\n";
+
+    #[test]
+    fn dnssec_defaults_off() {
+        assert!(!ResolverConfig::default().dnssec);
+        let cfg = Config::parse(MINIMAL).unwrap();
+        assert!(!cfg.resolver.dnssec);
+    }
+
+    #[test]
+    fn dnssec_false_is_accepted() {
+        let cfg = Config::parse(&format!("{MINIMAL}[resolver]\ndnssec = false\n")).unwrap();
+        assert!(!cfg.resolver.dnssec);
+    }
+
+    /// Regression guard: until signatures are actually verified, asking for
+    /// DNSSEC validation must fail loudly instead of silently serving
+    /// unverified data.
+    #[test]
+    fn dnssec_true_rejected_until_validation_implemented() {
+        let res = Config::parse(&format!("{MINIMAL}[resolver]\ndnssec = true\n"));
+        if crate::dnssec::VALIDATION_IMPLEMENTED {
+            assert!(res.is_ok());
+        } else {
+            let err = res.unwrap_err().to_string();
+            assert!(err.contains("resolver.dnssec"), "unexpected error: {err}");
+        }
+    }
+
+    /// The shipped example config must load as-is.
+    #[test]
+    fn example_config_loads() {
+        let example = include_str!("../rdns.toml.example");
+        Config::parse(example).unwrap();
+    }
 }

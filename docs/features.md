@@ -4,7 +4,7 @@ title: Features
 heading: Everything a modern DNS server needs.
 eyebrow: Features
 lede: From a homelab resolver to an ISP-scale authoritative cluster — rDNS covers it in one binary.
-description: rDNS features — recursive resolver, authoritative server, DNS-over-TLS, DNSSEC validation, RPZ filtering, sharded cache, Prometheus metrics, FreeBSD Capsicum sandbox.
+description: rDNS features — recursive resolver, authoritative server, DNS-over-TLS, RPZ filtering, sharded cache, Prometheus metrics, FreeBSD Capsicum sandbox.
 ---
 
 <section class="section">
@@ -18,7 +18,6 @@ description: rDNS features — recursive resolver, authoritative server, DNS-ove
     </div>
     <pre><code>[resolver]
 forwarders = []
-dnssec = true
 qname_minimization = true
 max_recursion_depth = 30</code></pre>
   </div>
@@ -49,11 +48,11 @@ key  = "/etc/rdns/tls/key.pem"</code></pre>
 
   <div class="split-row">
     <div>
-      <h2>{% include icons/shield.svg %} DNSSEC validation</h2>
-      <p>Chain of trust verification from root trust anchors. Disable per-query if needed; validated by default.</p>
+      <h2>{% include icons/shield.svg %} DNSSEC</h2>
+      <p>DNSSEC validation is <strong>not yet implemented</strong>. rDNS does not verify signatures or set the AD bit, and it refuses to start with <code>dnssec = true</code>. If you need validation, run a validating resolver upstream.</p>
     </div>
     <pre><code>[resolver]
-dnssec = true</code></pre>
+dnssec = false   # default; true is rejected</code></pre>
   </div>
 
   <div class="split-row">

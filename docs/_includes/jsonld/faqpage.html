@@ -8,7 +8,7 @@
       "name": "How does rDNS compare to Unbound?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "rDNS measures on par with a fully multi-threaded Unbound 1.19 on cached query throughput in identical hardware tests (ahead at low concurrency, ~640K QPS peak). Both are recursive resolvers with DNSSEC and DoT; rDNS adds an authoritative mode, a PostgreSQL backend, and is memory-safe by construction (Rust)."
+        "text": "rDNS measures on par with a fully multi-threaded Unbound 1.19 on cached query throughput in identical hardware tests (ahead at low concurrency, ~640K QPS peak). Both are recursive resolvers with DoT; Unbound validates DNSSEC, which rDNS does not yet do. rDNS adds an authoritative mode, a PostgreSQL backend, and is memory-safe by construction (Rust)."
       }
     },
     {
@@ -16,7 +16,7 @@
       "name": "Can rDNS replace BIND?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "For most authoritative and recursive workloads, yes. rDNS supports RFC 1035 zone files, DNSSEC, DoT, and RPZ. BIND has more decades of features (e.g. complex view ACLs, full RFC catalog); rDNS targets the common 95% in a far smaller, safer codebase."
+        "text": "For most authoritative and recursive workloads, yes. rDNS supports RFC 1035 zone files, DoT, and RPZ (DNSSEC validation is not yet implemented). BIND has more decades of features (e.g. complex view ACLs, full RFC catalog); rDNS targets the common 95% in a far smaller, safer codebase."
       }
     },
     {
@@ -24,7 +24,7 @@
       "name": "Is rDNS a Pi-hole alternative?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "Yes for the DNS layer. rDNS handles upstream encryption (DoT), DNSSEC validation, caching, and RPZ-based blocking with standards-compliant blocklists. It does not ship a web admin UI."
+        "text": "Yes for the DNS layer. rDNS handles upstream encryption (DoT), caching, and RPZ-based blocking with standards-compliant blocklists. It does not ship a web admin UI."
       }
     },
     {

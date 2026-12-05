@@ -8,7 +8,7 @@
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20FreeBSD%20%7C%20macOS-informational)](#deployment)
 [![Performance](https://img.shields.io/badge/perf-640K%20QPS-success)](https://zerosandonesllc.github.io/rDNS/benchmarks/)
 
-A high-performance, security-focused DNS server written in Rust. Supports recursive resolution, authoritative serving, DNS-over-TLS, DNSSEC validation, and RPZ filtering. **~640K cached queries per second** — on par with a fully multi-threaded Unbound 1.19 on identical hardware, and faster at low-to-moderate concurrency.
+A high-performance, security-focused DNS server written in Rust. Supports recursive resolution, authoritative serving, DNS-over-TLS, and RPZ filtering. **~640K cached queries per second** — on par with a fully multi-threaded Unbound 1.19 on identical hardware, and faster at low-to-moderate concurrency.
 
 **Project site:** https://zerosandonesllc.github.io/rDNS/ — features, benchmarks, install guides, and use cases.
 
@@ -18,7 +18,7 @@ A high-performance, security-focused DNS server written in Rust. Supports recurs
 - **Forwarder Mode** — Forward queries to upstream resolvers (Cloudflare, Google, etc.)
 - **Authoritative Server** — Serve zones from RFC 1035 zone files or PostgreSQL
 - **DNS-over-TLS** — RFC 7858 encrypted DNS on port 853 via rustls
-- **DNSSEC Validation** — Chain of trust verification from root trust anchors
+- **DNSSEC** — Validation is **not yet implemented**; `resolver.dnssec = true` is rejected at startup. Run a validating resolver upstream if you need it.
 - **RPZ Filtering** — Block/redirect domains via Response Policy Zones
 - **Sharded Cache** — Concurrent cache with TTL eviction, negative caching, configurable bounds
 - **Control Interface** — Unix socket control with `rdns-control` CLI

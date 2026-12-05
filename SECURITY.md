@@ -87,8 +87,11 @@ Key security properties and the settings that matter:
 - Query IDs come from the OS CSPRNG (`getrandom`).
 - Recursive queries to authoritative servers use a fresh UDP socket with an
   OS-assigned ephemeral source port per query.
-- DNSSEC validation (`resolver.dnssec`, on by default) verifies the chain of
-  trust from the root trust anchors.
+- rDNS does **not** perform DNSSEC validation yet. It does not verify RRSIGs,
+  request DNSSEC records upstream, or set the AD bit, and it refuses to start
+  with `resolver.dnssec = true`. Answers for signed zones get no more
+  protection than unsigned ones. If you need validation, put a validating
+  resolver (e.g. Unbound or BIND) upstream of rDNS.
 
 ### Privilege reduction and sandboxing
 
