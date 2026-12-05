@@ -1,16 +1,25 @@
 use super::algorithms::{Algorithm, DnskeyData};
 
-/// Root trust anchor keys.
-/// These are the IANA root zone KSK keys used to validate the DNSSEC chain.
-/// Updated per RFC 5011 (automated trust anchor update).
+/// Root trust anchor keys (DS digests), from
+/// <https://data.iana.org/root-anchors/root-anchors.xml>.
+///
+/// Not yet used: rDNS does not perform DNSSEC validation
+/// (see `dnssec::VALIDATION_IMPLEMENTED`). RFC 5011 rollover is not
+/// implemented either; update this list when IANA publishes a new KSK.
 pub fn root_trust_anchors() -> Vec<TrustAnchor> {
     vec![
-        // Root KSK-2024 (Key Tag: 38696)
-        // Current root zone KSK as of 2024
+        // Root KSK-2017 (Key Tag 20326), valid from 2017-02-02
         TrustAnchor {
             key_tag: 20326,
             algorithm: Algorithm::RsaSha256,
             digest_hex: "E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D"
+                .to_string(),
+        },
+        // Root KSK-2024 (Key Tag 38696), valid from 2024-07-18
+        TrustAnchor {
+            key_tag: 38696,
+            algorithm: Algorithm::RsaSha256,
+            digest_hex: "683D2D0ACB8C9B712A1948B27F741219298D0A450D612C483AF444A4C0FB2B16"
                 .to_string(),
         },
     ]
@@ -89,8 +98,14 @@ mod tests {
     #[test]
     fn test_root_trust_anchors() {
         let anchors = root_trust_anchors();
-        assert!(!anchors.is_empty());
-        assert_eq!(anchors[0].key_tag, 20326);
-        assert_eq!(anchors[0].algorithm, Algorithm::RsaSha256);
+        let tags: Vec<u16> = anchors.iter().map(|a| a.key_tag).collect();
+        // KSK-2017 and KSK-2024 must both be present.
+        assert!(tags.contains(&20326), "missing root KSK-2017");
+        assert!(tags.contains(&38696), "missing root KSK-2024");
+        for a in &anchors {
+            assert_eq!(a.algorithm, Algorithm::RsaSha256);
+            assert_eq!(a.digest_hex.len(), 64, "SHA-256 digest must be 32 bytes");
+            assert!(a.digest_hex.chars().all(|c| c.is_ascii_hexdigit()));
+        }
     }
 }

@@ -118,8 +118,7 @@ udp = ["0.0.0.0:53", "[::]:53"]
 tcp = ["0.0.0.0:53", "[::]:53"]
 
 [resolver]
-forwarders = ["1.1.1.1", "8.8.8.8"]
-dnssec = true</code></pre>
+forwarders = ["1.1.1.1", "8.8.8.8"]</code></pre>
 
     <p>See the <a href="{{ '/docs/' | relative_url }}">configuration reference</a> for every option, or the <a href="{{ '/use-cases/' | relative_url }}">use cases</a> page for ready-made configs.</p>
   </div>

@@ -1,7 +1,7 @@
 ---
 layout: default
 title: null
-description: rDNS is a high-performance Rust DNS server. Recursive resolver, authoritative, DNS-over-TLS, DNSSEC, RPZ. ~640K cached QPS, on par with multi-threaded Unbound. MIT licensed.
+description: rDNS is a high-performance Rust DNS server. Recursive resolver, authoritative, DNS-over-TLS, RPZ. ~640K cached QPS, on par with multi-threaded Unbound. MIT licensed.
 jsonld: software-application
 ---
 
@@ -9,7 +9,7 @@ jsonld: software-application
   <div class="container">
     <p class="hero-eyebrow"><span class="dot"></span> v{{ site.version }} · MIT licensed · Production ready</p>
     <h1>A <span class="gradient-text">fast, safe</span> DNS server. Written in Rust.</h1>
-    <p class="lead">Recursive resolver, authoritative server, DNS-over-TLS, DNSSEC validation, and RPZ filtering — in a single static binary. {% include icons/bolt.svg %}</p>
+    <p class="lead">Recursive resolver, authoritative server, DNS-over-TLS, and RPZ filtering — in a single static binary. {% include icons/bolt.svg %}</p>
     <div class="hero-actions">
       <a class="btn btn-primary" href="{{ '/install/' | relative_url }}">Install rDNS →</a>
       <a class="btn btn-ghost" href="{{ '/benchmarks/' | relative_url }}">See the benchmarks</a>
@@ -53,11 +53,6 @@ jsonld: software-application
         {% include icons/lock.svg %}
         <h3>DNS-over-TLS</h3>
         <p>RFC 7858 encrypted DNS on port 853, via rustls. No OpenSSL dependency.</p>
-      </div>
-      <div class="feature-card">
-        {% include icons/shield.svg %}
-        <h3>DNSSEC validation</h3>
-        <p>Chain of trust verification from root trust anchors. Validated by default.</p>
       </div>
       <div class="feature-card">
         {% include icons/filter.svg %}

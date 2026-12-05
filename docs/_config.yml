@@ -2,7 +2,7 @@ title: rDNS
 tagline: A fast, safe DNS server. Written in Rust.
 description: >-
   rDNS is a high-performance, security-focused DNS server written in Rust.
-  Recursive resolver, authoritative server, DNS-over-TLS, DNSSEC, RPZ filtering.
+  Recursive resolver, authoritative server, DNS-over-TLS, RPZ filtering.
   437,000 queries per second. 32 microsecond latency. MIT licensed.
 url: "https://zerosandonesllc.github.io"
 baseurl: "/rDNS"

@@ -52,7 +52,7 @@ point the listeners in a copy of `rdns.toml.example` at a high port instead.
 | `src/resolver/` | Recursive resolution and forwarding |
 | `src/auth/` | Authoritative engine, zone files, optional PostgreSQL backend |
 | `src/cache/` | Sharded cache with TTL and negative caching |
-| `src/dnssec/` | DNSSEC validation |
+| `src/dnssec/` | DNSSEC scaffolding (validation not yet implemented) |
 | `src/rpz/` | Response Policy Zones |
 | `src/security/` | ACLs, rate limiting, privilege dropping, sandboxing (Capsicum on FreeBSD), PID files |
 | `src/control/`, `src/bin/rdns_control.rs` | Unix-socket control interface and the `rdns-control` CLI |

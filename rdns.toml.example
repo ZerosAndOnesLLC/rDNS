@@ -37,7 +37,7 @@ stale_answer_ttl = 30       # TTL sent to clients on stale answers
 # Set to upstream servers for forwarder mode
 forwarders = []
 # forwarders = ["1.1.1.1", "8.8.8.8"]
-dnssec = true
+# dnssec = false  # validation not yet implemented; true is rejected at startup
 qname_minimization = true
 max_recursion_depth = 30
 # DNS64 (RFC 6147): synthesize AAAA from A records for v6-only clients

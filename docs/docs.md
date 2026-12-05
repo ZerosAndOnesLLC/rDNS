@@ -32,7 +32,7 @@ key  = "/etc/rdns/tls/key.pem"</code></pre>
     <h2><code>[resolver]</code></h2>
     <pre><code>[resolver]
 forwarders = []                  # empty = full recursive from root hints
-dnssec = true
+dnssec = false                   # validation not yet implemented; true is rejected
 qname_minimization = true
 max_recursion_depth = 30</code></pre>
 

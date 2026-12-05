@@ -6,6 +6,27 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+### Security
+- **DNSSEC validation was advertised but never performed.** `resolver.dnssec`
+  defaulted to `true` and the README, SECURITY.md and website said rDNS
+  verified the chain of trust from the root trust anchors. In fact no RRSIG
+  was ever verified, so forged, expired, corrupted or stripped answers for
+  signed zones were served as NOERROR and cached. (rDNS never set the AD bit,
+  so clients that check AD were not misled.) Fixed by being honest about it:
+  - `resolver.dnssec` now defaults to `false`, and `resolver.dnssec = true`
+    is rejected at startup with an error, so configs that ask for validation
+    no longer run without it. **Remove the setting or set it to `false` when
+    upgrading.** If you need validation, run a validating resolver (Unbound,
+    BIND) upstream of rDNS.
+  - All docs, the example config and the website now say validation is not
+    implemented.
+  - Tests guard against regressions: the config must reject
+    `dnssec = true`, the validator must never report `Secure` or set AD for
+    an unverified response, and no user-facing doc may claim validation,
+    until validation is actually implemented.
+- TLS now uses only the aws-lc-rs provider, so DoT clients that support it
+  negotiate the post-quantum hybrid key exchange X25519MLKEM768.
+
 ### Fixed
 - Building with `--features postgres` no longer makes the DNS-over-TLS listener
   panic at startup. sqlx pulled in rustls' `ring` provider next to the default
@@ -13,10 +34,9 @@ All notable changes to rDNS are documented in this file. The format is based on
   sqlx now uses `tls-rustls-aws-lc-rs`, the server installs aws-lc-rs as the
   process-wide provider at startup, and the DoT acceptor pins it explicitly
   ([#104](https://github.com/ZerosAndOnesLLC/rDNS/issues/104)).
-
-### Security
-- TLS now uses only the aws-lc-rs provider, so DoT clients that support it
-  negotiate the post-quantum hybrid key exchange X25519MLKEM768.
+- The root trust anchor list now includes KSK-2024 (key tag 38696) alongside
+  KSK-2017 (20326); the comment previously named KSK-2024 but listed only
+  KSK-2017.
 
 ## [1.19.0] - 2026-11-24
 
