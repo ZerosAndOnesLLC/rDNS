@@ -165,7 +165,7 @@ Client → UDP/TCP/TLS Listener → Query Router
 - **Tokio async** multi-threaded runtime
 - **256-shard cache** on `parking_lot::RwLock` (read-locked hits, per-instance seeded key hash against hash flooding, batch eviction, coarse seconds clock for TTLs)
 - **rustls** with the **aws-lc-rs** provider for TLS (no OpenSSL, no `ring`); DoT clients that support it negotiate the post-quantum hybrid key exchange X25519MLKEM768
-- Zone data held in memory, loaded from files or PostgreSQL
+- Zone data held in memory, loaded from files or PostgreSQL; zones are published lock-free (copy-on-write snapshot), indexed by owner name, and common authoritative answers (exact match, CNAME, NODATA, NXDOMAIN) are served from memoized wire bytes
 - PostgreSQL LISTEN/NOTIFY for real-time zone reload
 
 ## AiFw HA Integration
