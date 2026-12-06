@@ -732,6 +732,36 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 
+    /// A datagram whose header claims 50 000 answers is refused at once,
+    /// before any decoding.
+    #[tokio::test]
+    async fn huge_announced_count_fails_fast() {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 512];
+            let (len, src) = sock.recv_from(&mut buf).await.unwrap();
+            let mut reply = buf[..len].to_vec();
+            reply[2] |= 0x80; // QR
+            reply[6..8].copy_from_slice(&50_000u16.to_be_bytes());
+            reply.extend_from_slice(&[0u8; 64]);
+            sock.send_to(&reply, src).await.unwrap();
+        });
+        let name = DnsName::from_str("huge.test").unwrap();
+        let started = std::time::Instant::now();
+        let err = exchange(
+            addr,
+            &name,
+            RecordType::A,
+            QueryFlags::default(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("too many records"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
     #[test]
     fn wire_count_limits() {
         let header = |an: u16, ns: u16, ar: u16| {

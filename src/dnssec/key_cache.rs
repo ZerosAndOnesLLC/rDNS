@@ -22,6 +22,8 @@ const MAX_NOT_A_CUT_TTL: u32 = 3_600;
 /// signature failure (plan H5) — a broken zone must not turn every query
 /// into a DNSKEY fetch.
 pub const REFETCH_INTERVAL: Duration = Duration::from_secs(60);
+/// Upper bound on zones remembered for the re-fetch rate limit.
+const MAX_REFETCH_ENTRIES: usize = 16_384;
 
 /// Trust learnt for a name.
 #[derive(Debug, Clone)]
@@ -153,8 +155,24 @@ impl KeyCache {
         {
             return false;
         }
-        if refetched.len() >= MAX_ENTRIES {
+        if refetched.len() >= MAX_REFETCH_ENTRIES && !refetched.contains_key(zone) {
+            // Entries older than the interval no longer limit anything.
             refetched.retain(|_, at| now.duration_since(*at) < REFETCH_INTERVAL);
+            if refetched.len() >= MAX_REFETCH_ENTRIES {
+                // Full of live entries (many broken zones within a
+                // minute): forget an arbitrary eighth, as the entries map
+                // does, so the map stays bounded and the full scan runs at
+                // most once per MAX/8 inserts. A forgotten zone may be
+                // re-fetched early, which is only a little extra work.
+                let victims: Vec<DnsName> = refetched
+                    .keys()
+                    .take(MAX_REFETCH_ENTRIES / 8)
+                    .cloned()
+                    .collect();
+                for v in victims {
+                    refetched.remove(&v);
+                }
+            }
         }
         refetched.insert(zone.clone(), now);
         true
@@ -216,5 +234,25 @@ mod tests {
         *c.refetched.write().get_mut(&n("example.test")).unwrap() =
             Instant::now() - REFETCH_INTERVAL;
         assert!(c.allow_refetch(&n("example.test")));
+    }
+
+    /// Regression (P36): the re-fetch map used to grow past its cap when
+    /// every entry was recent, then rescan itself on every call.
+    #[test]
+    fn refetch_map_stays_bounded() {
+        let c = KeyCache::new();
+        let started = Instant::now();
+        for i in 0..MAX_REFETCH_ENTRIES * 3 {
+            assert!(c.allow_refetch(&n(&format!("z{i}.broken.example"))));
+            assert!(c.refetched.read().len() <= MAX_REFETCH_ENTRIES);
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        // The most recent zone is still rate limited.
+        let last = n(&format!("z{}.broken.example", MAX_REFETCH_ENTRIES * 3 - 1));
+        assert!(!c.allow_refetch(&last));
     }
 }
