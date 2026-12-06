@@ -592,7 +592,6 @@ async fn bogus_is_not_rescued_by_serve_stale() {
     );
     r.inner.cache.set_stale_window(86_400);
     let key = CacheKey::new(name("flip.test"), RecordType::A, RecordClass::IN);
-    let expired = std::time::Instant::now() - Duration::from_secs(400);
 
     // An older good answer, expired but inside the stale window. The
     // refresh comes back Bogus: that is a verdict, not an upstream
@@ -605,7 +604,7 @@ async fn bogus_is_not_rescued_by_serve_stale() {
         false,
         Rcode::NoError,
     );
-    good.inserted_at = expired;
+    good.backdate(400);
     r.inner.cache.insert(key.clone(), good);
     let resp = resolve(&r, "flip.test").await;
     assert_eq!(resp.header.rcode, Rcode::ServFail);
@@ -614,7 +613,7 @@ async fn bogus_is_not_rescued_by_serve_stale() {
 
     // An expired Bogus entry with upstream down: serve-stale skips it.
     let mut bogus = CacheEntry::bogus(60, edns::ede::DNSSEC_BOGUS);
-    bogus.inserted_at = expired;
+    bogus.backdate(400);
     r.inner.cache.insert(key, bogus);
     up.store(false, Ordering::SeqCst);
     let resp = resolve(&r, "flip.test").await;

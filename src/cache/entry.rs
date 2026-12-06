@@ -1,9 +1,9 @@
+use super::clock;
 use crate::dnssec::ValidationStatus;
 use crate::protocol::name::DnsName;
 use crate::protocol::rcode::Rcode;
 use crate::protocol::record::{RecordClass, RecordType, ResourceRecord};
 use std::sync::OnceLock;
-use std::time::Instant;
 
 /// Precomputed wire form of a cached response body: the question section
 /// followed by the answer and (for negative entries) authority records,
@@ -21,9 +21,9 @@ use std::time::Instant;
 pub struct CachedWire {
     /// Body bytes: question + answer RRs + authority RRs. TTL fields are
     /// zero placeholders — the sender patches them per hit.
-    pub body: Vec<u8>,
+    pub body: Box<[u8]>,
     /// Body-relative offsets of each 4-byte TTL field to patch per hit.
-    pub ttl_offsets: Vec<u32>,
+    pub ttl_offsets: Box<[u32]>,
     /// Answer record count baked into `body`.
     pub an_count: u16,
     /// Authority record count baked into `body` (0 unless kept).
@@ -43,13 +43,12 @@ pub struct CacheEntry {
     pub negative: bool,
     /// Original rcode for negative entries (NxDomain vs NoError/NODATA)
     pub negative_rcode: Rcode,
-    /// Original TTL in seconds (as received)
+    /// Original TTL in seconds (as received; clamped on cache insert)
     pub original_ttl: u32,
-    /// When this entry was inserted
-    pub inserted_at: Instant,
-    /// Number of times this entry has been accessed (used by old CacheStore)
-    #[allow(dead_code)]
-    pub hit_count: u64,
+    /// When this entry was created, in coarse-clock seconds
+    /// ([`clock::now_secs`]). With `original_ttl` it fixes the absolute
+    /// expiry ([`CacheEntry::expires_at`]).
+    pub inserted_at: u32,
     /// DNSSEC validation status of the cached data.
     pub status: ValidationStatus,
     /// Extended DNS Error (RFC 8914) info code returned with this entry —
@@ -67,8 +66,9 @@ pub struct CacheEntry {
     pub wire: OnceLock<CachedWire>,
     /// The same for DO clients: RRSIGs, and the NSEC / NSEC3 records of
     /// negative and wildcard answers (plan M2). Built only on the first
-    /// DO hit, so entries no DO client asks for pay nothing for it.
-    pub wire_do: OnceLock<CachedWire>,
+    /// DO hit, and boxed so entries no DO client asks for pay one pointer
+    /// for it rather than a whole inline `CachedWire`.
+    pub wire_do: OnceLock<Box<CachedWire>>,
 }
 
 /// Cache lookup key: (name, type, class)
@@ -105,8 +105,7 @@ impl CacheEntry {
             negative,
             negative_rcode,
             original_ttl: ttl,
-            inserted_at: Instant::now(),
-            hit_count: 0,
+            inserted_at: clock::now_secs(),
             status: ValidationStatus::Insecure,
             ede: None,
             ttl_ceiling: None,
@@ -137,19 +136,52 @@ impl CacheEntry {
         entry
     }
 
+    /// Test helper: pretend the entry was created `secs` seconds earlier.
+    #[cfg(test)]
+    pub fn backdate(&mut self, secs: u32) {
+        self.inserted_at = self.inserted_at.saturating_sub(secs);
+    }
+
     pub fn is_bogus(&self) -> bool {
         self.status == ValidationStatus::Bogus
     }
 
+    /// Absolute coarse-clock second at which the original TTL runs out.
+    #[inline]
+    pub fn expires_at(&self) -> u32 {
+        self.inserted_at.saturating_add(self.original_ttl)
+    }
+
+    #[inline]
+    fn elapsed_at(&self, now: u32) -> u32 {
+        now.saturating_sub(self.inserted_at)
+    }
+
     /// Remaining TTL in seconds. Returns 0 if expired.
+    #[inline]
     pub fn remaining_ttl(&self) -> u32 {
-        let elapsed = self.inserted_at.elapsed().as_secs() as u32;
-        self.original_ttl.saturating_sub(elapsed)
+        self.remaining_ttl_at(clock::now_secs())
+    }
+
+    /// [`remaining_ttl`](Self::remaining_ttl) at coarse time `now`.
+    #[inline]
+    pub fn remaining_ttl_at(&self, now: u32) -> u32 {
+        // Clamped so a (never expected) `now` before `inserted_at` cannot
+        // report more than the original TTL.
+        self.expires_at().saturating_sub(now).min(self.original_ttl)
     }
 
     /// Whether this entry has expired (past its original TTL).
+    #[inline]
+    #[cfg(test)]
     pub fn is_expired(&self) -> bool {
-        self.remaining_ttl() == 0
+        self.is_expired_at(clock::now_secs())
+    }
+
+    /// [`is_expired`](Self::is_expired) at coarse time `now`.
+    #[inline]
+    pub fn is_expired_at(&self, now: u32) -> bool {
+        self.remaining_ttl_at(now) == 0
     }
 
     /// Seconds elapsed since this entry's original TTL ran out. Zero if the
@@ -157,8 +189,13 @@ impl CacheEntry {
     /// an expired entry is still within the operator-configured grace
     /// window (RFC 8767).
     pub fn staleness_secs(&self) -> u32 {
-        let elapsed = self.inserted_at.elapsed().as_secs() as u32;
-        elapsed.saturating_sub(self.original_ttl)
+        self.staleness_secs_at(clock::now_secs())
+    }
+
+    /// [`staleness_secs`](Self::staleness_secs) at coarse time `now`.
+    #[inline]
+    pub fn staleness_secs_at(&self, now: u32) -> u32 {
+        self.elapsed_at(now).saturating_sub(self.original_ttl)
     }
 
     /// True when the entry is expired but still within `stale_window_secs`
@@ -166,24 +203,36 @@ impl CacheEntry {
     /// Bogus entries are never served stale, and signed data only until
     /// its signatures expire (`ttl_ceiling`): stale must not extend it
     /// (plan H3).
+    #[cfg(test)]
     pub fn is_stale_usable(&self, stale_window_secs: u32) -> bool {
+        self.is_stale_usable_at(stale_window_secs, clock::now_secs())
+    }
+
+    /// [`is_stale_usable`](Self::is_stale_usable) at coarse time `now`.
+    pub fn is_stale_usable_at(&self, stale_window_secs: u32, now: u32) -> bool {
         stale_window_secs > 0
             && !self.is_bogus()
-            && self
-                .ttl_ceiling
-                .is_none_or(|c| self.inserted_at.elapsed().as_secs() < u64::from(c))
-            && self.is_expired()
-            && self.staleness_secs() <= stale_window_secs
+            && self.ttl_ceiling.is_none_or(|c| self.elapsed_at(now) < c)
+            && self.is_expired_at(now)
+            && self.staleness_secs_at(now) <= stale_window_secs
     }
 
     /// True when the entry is past `original_ttl + stale_window_secs` and
     /// should no longer be kept, even for serve-stale. Also true whenever
     /// the entry is simply expired and stale is disabled.
+    #[cfg(test)]
     pub fn is_past_stale_window(&self, stale_window_secs: u32) -> bool {
-        if !self.is_expired() {
+        self.is_past_stale_window_at(stale_window_secs, clock::now_secs())
+    }
+
+    /// [`is_past_stale_window`](Self::is_past_stale_window) at coarse time
+    /// `now`.
+    #[inline]
+    pub fn is_past_stale_window_at(&self, stale_window_secs: u32, now: u32) -> bool {
+        if !self.is_expired_at(now) {
             return false;
         }
-        stale_window_secs == 0 || self.staleness_secs() > stale_window_secs
+        stale_window_secs == 0 || self.staleness_secs_at(now) > stale_window_secs
     }
 
     /// Get the answer records with TTLs adjusted to remaining time.
@@ -264,6 +313,38 @@ mod tests {
     }
 
     #[test]
+    fn ttl_counts_down_with_coarse_clock() {
+        let rr = make_a_record("example.com", Ipv4Addr::new(1, 2, 3, 4), 300);
+        let entry = CacheEntry::new(vec![rr], vec![], vec![], 300, false, Rcode::NoError);
+        let start = entry.remaining_ttl();
+        std::thread::sleep(std::time::Duration::from_millis(1300));
+        let later = entry.remaining_ttl();
+        assert!(
+            (1..=2).contains(&(start - later)),
+            "TTL {start} -> {later} after 1.3 s"
+        );
+    }
+
+    #[test]
+    fn deadline_arithmetic() {
+        let rr = make_a_record("example.com", Ipv4Addr::new(1, 2, 3, 4), 300);
+        let entry = CacheEntry::new(vec![rr], vec![], vec![], 300, false, Rcode::NoError);
+        let t0 = entry.inserted_at;
+        assert_eq!(entry.expires_at(), t0 + 300);
+        assert_eq!(entry.remaining_ttl_at(t0), 300);
+        assert_eq!(entry.remaining_ttl_at(t0 + 100), 200);
+        assert!(!entry.is_expired_at(t0 + 299));
+        assert!(entry.is_expired_at(t0 + 300));
+        assert_eq!(entry.staleness_secs_at(t0 + 310), 10);
+        assert!(entry.is_stale_usable_at(10, t0 + 310));
+        assert!(!entry.is_stale_usable_at(9, t0 + 310));
+        assert!(entry.is_past_stale_window_at(9, t0 + 310));
+        assert!(!entry.is_past_stale_window_at(10, t0 + 310));
+        // A clock reading before insertion never inflates the TTL.
+        assert_eq!(entry.remaining_ttl_at(t0 - 5), 300);
+    }
+
+    #[test]
     fn test_cache_entry_adjusted_ttl() {
         let rr = make_a_record("example.com", Ipv4Addr::new(1, 2, 3, 4), 300);
         let entry = CacheEntry::new(vec![rr], vec![], vec![], 300, false, Rcode::NoError);
@@ -278,7 +359,7 @@ mod tests {
         let rr = make_a_record("example.com", Ipv4Addr::new(1, 2, 3, 4), 300);
         let mut entry = CacheEntry::new(vec![rr], vec![], vec![], 300, false, Rcode::NoError);
         // Back-date so the entry is definitely expired.
-        entry.inserted_at = std::time::Instant::now() - std::time::Duration::from_secs(400);
+        entry.backdate(400);
         assert!(entry.is_expired());
         assert!(!entry.is_stale_usable(0));
         assert!(
@@ -292,7 +373,7 @@ mod tests {
         let rr = make_a_record("example.com", Ipv4Addr::new(1, 2, 3, 4), 300);
         let mut entry = CacheEntry::new(vec![rr], vec![], vec![], 300, false, Rcode::NoError);
         // 10 seconds past expiry.
-        entry.inserted_at = std::time::Instant::now() - std::time::Duration::from_secs(310);
+        entry.backdate(310);
         assert!(entry.is_expired());
         assert!(entry.is_stale_usable(86400));
         assert!(!entry.is_past_stale_window(86400));
@@ -303,8 +384,7 @@ mod tests {
         let rr = make_a_record("example.com", Ipv4Addr::new(1, 2, 3, 4), 300);
         let mut entry = CacheEntry::new(vec![rr], vec![], vec![], 300, false, Rcode::NoError);
         // Two days past expiry; cap is one day.
-        entry.inserted_at =
-            std::time::Instant::now() - std::time::Duration::from_secs(300 + 2 * 86400);
+        entry.backdate(300 + 2 * 86400);
         assert!(entry.is_expired());
         assert!(!entry.is_stale_usable(86400));
         assert!(entry.is_past_stale_window(86400));
@@ -332,23 +412,22 @@ mod tests {
     #[test]
     fn bogus_and_signed_entries_are_never_stale_usable() {
         let rr = make_a_record("example.com", Ipv4Addr::new(1, 2, 3, 4), 300);
-        let back = std::time::Instant::now() - std::time::Duration::from_secs(310);
 
         let mut bogus = CacheEntry::bogus(300, 6);
-        bogus.inserted_at = back;
+        bogus.backdate(310);
         assert!(!bogus.is_stale_usable(86400));
 
         // Signatures expired at 300 s: no stale service after that...
         let mut signed =
             CacheEntry::new(vec![rr.clone()], vec![], vec![], 300, false, Rcode::NoError)
                 .with_ttl_ceiling(Some(300));
-        signed.inserted_at = back;
+        signed.backdate(310);
         assert!(!signed.is_stale_usable(86400));
 
         // ...but data whose TTL ran out before its signatures did may be.
         let mut signed = CacheEntry::new(vec![rr], vec![], vec![], 300, false, Rcode::NoError)
             .with_ttl_ceiling(Some(3600));
-        signed.inserted_at = back;
+        signed.backdate(310);
         assert!(signed.is_stale_usable(86400));
     }
 
@@ -365,5 +444,13 @@ mod tests {
             RecordClass::IN,
         );
         assert_eq!(k1, k2); // Case insensitive due to DnsName normalization
+    }
+
+    /// Memory regression guard (review P35): was 248 bytes before the
+    /// coarse clock, the dropped hit counter and the boxed DO wire form.
+    #[test]
+    fn entry_stays_compact() {
+        assert!(std::mem::size_of::<CacheEntry>() <= 160);
+        assert!(std::mem::size_of::<CachedWire>() <= 40);
     }
 }
