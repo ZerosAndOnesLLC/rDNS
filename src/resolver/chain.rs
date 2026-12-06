@@ -63,6 +63,10 @@ pub(super) enum Trust {
     Bogus(u16),
 }
 
+/// Most DNSKEYs of one zone that are parsed and kept (real zones publish a
+/// handful; multi-signer and rollover setups a few more).
+const MAX_ZONE_KEYS: usize = 32;
+
 /// One RRset's validation result.
 pub(super) struct RrsetResult {
     pub verdict: Verdict,
@@ -434,10 +438,20 @@ impl Resolver {
                         };
                         match self.verify(ctx, set, &ksk) {
                             Ok(verified) => {
+                                // At most MAX_ZONE_KEYS keys are parsed and
+                                // cached, the one that just verified the
+                                // set first: a zone publishing hundreds of
+                                // keys (Ed448 decoding is slow) can't make
+                                // every chain walk do unbounded work
+                                // (PR #110 review R5).
+                                if dnskeys.len() > MAX_ZONE_KEYS {
+                                    tracing::debug!(zone = %zone, keys = dnskeys.len(), "DNSKEY set larger than {MAX_ZONE_KEYS}; extra keys ignored");
+                                }
                                 let zone_keys = ZoneKeys {
                                     zone: zone.clone(),
-                                    keys: dnskeys
-                                        .iter()
+                                    keys: std::iter::once(key)
+                                        .chain(dnskeys.iter().filter(|k| !std::ptr::eq(*k, key)))
+                                        .take(MAX_ZONE_KEYS)
                                         .filter_map(|k| PublicKey::from_dnskey(k, allow_sha1).ok())
                                         .collect(),
                                 };

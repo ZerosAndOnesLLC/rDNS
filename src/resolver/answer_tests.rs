@@ -629,9 +629,9 @@ async fn cname_query_below_a_dname_is_secure() {
         let m = query(&lab.resolver(), "www.old.example.test", RecordType::CNAME).await;
         assert_rcode_ad(&m, Rcode::NoError, true);
         assert!(m.answers.iter().any(|x| x.rtype == RecordType::DNAME));
-        assert!(m
-            .answers
-            .iter()
-            .any(|x| x.name == n("www.old.example.test") && x.rdata == RData::CNAME(n("www.other.test"))));
+        assert!(
+            m.answers.iter().any(|x| x.name == n("www.old.example.test")
+                && x.rdata == RData::CNAME(n("www.other.test")))
+        );
     }
 }

@@ -573,3 +573,23 @@ async fn cd_client_gets_bogus_data() {
     assert!(!m.answers.is_empty());
     assert!(!m.header.ad);
 }
+
+/// Regression (PR #110 review R5): a zone publishing a huge DNSKEY set
+/// still validates, but at most MAX_ZONE_KEYS keys are parsed and kept —
+/// the one that verified the set among them.
+#[tokio::test]
+async fn huge_dnskey_set_is_bounded() {
+    let mut b = LabBuilder::new();
+    b.zone("test");
+    let z = b.zone("example.test").a("www.example.test", 1);
+    z.extra_dnskeys = (0..100)
+        .map(|_| LabKey::generate(KeyAlg::EcdsaP256, false).dnskey())
+        .collect();
+    let lab = b.build().await;
+    let r = lab.resolver();
+    assert_secure(&a(&r, "www.example.test").await);
+    let Some(ZoneTrust::Secure(keys)) = trust(&r, "example.test") else {
+        panic!("example.test not Secure");
+    };
+    assert!(keys.keys.len() <= 32, "{} keys kept", keys.keys.len());
+}
