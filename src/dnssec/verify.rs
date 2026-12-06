@@ -221,18 +221,23 @@ fn wildcard_owner(owner: &DnsName, sig: &Rrsig) -> Option<DnsName> {
 pub fn rrsets_with_sigs(records: &[ResourceRecord]) -> Vec<SignedRrset<'_>> {
     use super::records::Rrsig;
     use crate::protocol::rdata::RData;
+    use std::collections::HashMap;
+    use std::collections::hash_map::Entry;
 
+    // (owner, type) → index in `out`: linear in the section size, where a
+    // scan of `out` per record was quadratic in attacker-chosen input.
+    let mut index: HashMap<(&DnsName, RecordType), usize> = HashMap::new();
     let mut out: Vec<SignedRrset<'_>> = Vec::new();
     for rr in records.iter().filter(|rr| rr.rtype != RecordType::RRSIG) {
-        match out
-            .iter_mut()
-            .find(|s| s.name() == &rr.name && s.rtype() == rr.rtype)
-        {
-            Some(set) => set.records.push(rr),
-            None => out.push(SignedRrset {
-                records: vec![rr],
-                sigs: Vec::new(),
-            }),
+        match index.entry((&rr.name, rr.rtype)) {
+            Entry::Occupied(at) => out[*at.get()].records.push(rr),
+            Entry::Vacant(slot) => {
+                slot.insert(out.len());
+                out.push(SignedRrset {
+                    records: vec![rr],
+                    sigs: Vec::new(),
+                });
+            }
         }
     }
     for rr in records.iter().filter(|rr| rr.rtype == RecordType::RRSIG) {
@@ -242,11 +247,8 @@ pub fn rrsets_with_sigs(records: &[ResourceRecord]) -> Vec<SignedRrset<'_>> {
         let Ok(sig) = Rrsig::parse(data) else {
             continue;
         };
-        if let Some(set) = out
-            .iter_mut()
-            .find(|s| s.name() == &rr.name && s.rtype() == sig.type_covered)
-        {
-            set.sigs.push(sig);
+        if let Some(&at) = index.get(&(&rr.name, sig.type_covered)) {
+            out[at].sigs.push(sig);
         }
     }
     out
