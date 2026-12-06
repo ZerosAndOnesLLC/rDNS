@@ -395,10 +395,20 @@ impl Resolver {
         // use (RSA < 1024 bits, a disabled algorithm) is the zone Insecure.
         // A supported DS whose key is missing is Bogus (review C4/C12).
         let mut only_unsupported = vec![false; supported.len()];
+        // Key tags computed once per key, so pairing each DS with the
+        // keys it could match is a cheap comparison, not a key-tag
+        // computation per (DS, DNSKEY) pair.
+        let key_tags: Vec<u16> = dnskeys.iter().map(Dnskey::key_tag).collect();
         for (i, ds) in supported.iter().enumerate() {
             let mut matched = false;
             let mut usable = false;
-            for key in dnskeys.iter().filter(|k| crypto::ds_matches(ds, zone, k)) {
+            for key in dnskeys
+                .iter()
+                .zip(&key_tags)
+                .filter(|(k, tag)| **tag == ds.key_tag && k.algorithm == ds.algorithm)
+                .map(|(k, _)| k)
+                .filter(|k| crypto::ds_matches(ds, zone, k))
+            {
                 matched = true;
                 match PublicKey::from_dnskey(key, allow_sha1) {
                     Ok(pk) => {
