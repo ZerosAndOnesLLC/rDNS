@@ -154,7 +154,6 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             rate_limit = cfg.security.rate_limit,
             "Per-source rate limiting enforced"
         );
-        let _cleanup_handle = rate_limiter.clone().spawn_cleanup_task();
     }
 
     // Create recursion ACL

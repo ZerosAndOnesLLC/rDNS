@@ -364,6 +364,12 @@ impl Resolver {
         self
     }
 
+    /// Whether DNS64 synthesis is on (a cached AAAA NODATA may then
+    /// still need synthesis, so it is not a plain cache hit).
+    pub fn dns64_enabled(&self) -> bool {
+        self.inner.dns64_prefix.is_some()
+    }
+
     /// Upstream servers of the most specific forward zone holding `name`.
     fn match_forward_zone(&self, name: &DnsName) -> Option<&[SocketAddr]> {
         self.forward_zone(name).map(|fz| fz.servers.as_slice())

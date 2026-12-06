@@ -120,14 +120,13 @@ pub(crate) fn parse_edns_from_query(buf: &[u8]) -> Option<EdnsOpt> {
         return None;
     }
 
+    // Names are skipped, not decoded: no allocation on the per-packet path.
     let mut offset = HEADER_SIZE;
     for _ in 0..qd {
-        let (_, consumed) = DnsName::decode(buf, offset).ok()?;
-        offset = offset.checked_add(consumed)?.checked_add(4)?; // qtype + qclass
+        offset = skip_name_wire(buf, offset)?.checked_add(4)?; // qtype + qclass
     }
     for _ in 0..(an as u32 + ns as u32) {
-        let (_, consumed) = DnsName::decode(buf, offset).ok()?;
-        offset = offset.checked_add(consumed)?;
+        offset = skip_name_wire(buf, offset)?;
         if offset.checked_add(10)? > buf.len() {
             return None;
         }
@@ -135,8 +134,7 @@ pub(crate) fn parse_edns_from_query(buf: &[u8]) -> Option<EdnsOpt> {
         offset = offset.checked_add(10)?.checked_add(rdlen)?;
     }
     for _ in 0..ar {
-        let (_, consumed) = DnsName::decode(buf, offset).ok()?;
-        offset = offset.checked_add(consumed)?;
+        offset = skip_name_wire(buf, offset)?;
         if offset.checked_add(10)? > buf.len() {
             return None;
         }
@@ -300,6 +298,31 @@ pub(crate) async fn handle_query(
     response
 }
 
+/// Resolve a parsed query with the resolver and encode the response
+/// (without the CD echo — callers apply [`echo_cd`]). The resolver checks
+/// its cache first.
+pub(crate) async fn resolve_encoded(
+    resolver: &Resolver,
+    fq: &FastQuery,
+    client_edns: Option<&EdnsOpt>,
+) -> Vec<u8> {
+    let client = fq.client_flags(client_edns);
+    let mut response = resolver
+        .resolve(&fq.name, fq.qtype, fq.qclass, client)
+        .await;
+    response.header.id = fq.id;
+    response.header.rd = fq.rd;
+    // The resolver's OPT carries only options meant for the client (EDE);
+    // send them inside our server OPT.
+    let options = response.edns.take().map(|o| o.options).unwrap_or_default();
+    if client_edns.is_some() {
+        let mut opt = server_edns_opt(client_do(client_edns));
+        opt.options = options;
+        response.edns = Some(opt);
+    }
+    response.encode()
+}
+
 /// Copy the query's CD bit into the response header (RFC 4035 §3.2.2) —
 /// on every path: answers, SERVFAIL, REFUSED, RPZ, auth, BADVERS
 /// (review C17). Byte 3 of the header holds RA, Z, AD, CD, RCODE.
@@ -342,7 +365,6 @@ async fn handle_query_inner(
     // Fast path: parse just the question from wire format
     let dnssec_ok = client_do(client_edns_ref);
     if let Some(fq) = parse_query_fast(buf) {
-        let client = fq.client_flags(client_edns_ref);
         let FastQuery {
             ref name,
             qtype,
@@ -385,21 +407,21 @@ async fn handle_query_inner(
             }
         }
 
-        // Resolver (checks cache internally first) — only if source is allowed
+        // Resolver — only if source is allowed
         if let Some(resolver) = resolver {
             if recursion_allowed {
-                let mut response = resolver.resolve(name, qtype, qclass, client).await;
-                response.header.id = id;
-                response.header.rd = rd;
-                // The resolver's OPT carries only options meant for the
-                // client (EDE); send them inside our server OPT.
-                let options = response.edns.take().map(|o| o.options).unwrap_or_default();
-                if client_edns.is_some() {
-                    let mut opt = server_edns_opt(dnssec_ok);
-                    opt.options = options;
-                    response.edns = Some(opt);
+                // Cache hit: answer from the entry's precomputed wire form
+                // (the UDP fast path's answer) instead of rebuilding the
+                // message in the resolver. The listener's cache is the
+                // resolver's cache. Same exclusions as the resolver's own
+                // cache fast path: AAAA under DNS64 (a cached NODATA may
+                // need synthesis) and CD at a Bogus entry (cached_answer).
+                if !(qtype == RecordType::AAAA && resolver.dns64_enabled())
+                    && let Some(response) = cached_answer(cache, &fq, client_edns_ref, true)
+                {
+                    return response;
                 }
-                return response.encode();
+                return resolve_encoded(resolver, &fq, client_edns_ref).await;
             } else {
                 // Client wants recursion but is not allowed — return REFUSED
                 return build_refused_fast(id, rd, name, qtype, qclass, client_edns_ref);
@@ -1265,5 +1287,224 @@ mod fuzz_lite_tests {
         buf.extend_from_slice(&[1, b'x', 0]);
         let r = drive(&buf).await;
         assert!(is_valid_response(&r));
+    }
+}
+
+#[cfg(test)]
+mod perf_path_tests {
+    //! The allocation-free EDNS walk, and the listener's cached-wire answer
+    //! for resolver-mode cache hits (TCP / DoT / UDP miss task).
+
+    use super::*;
+    use crate::dnssec::lab::LabBuilder;
+    use crate::protocol::rdata::RData;
+    use crate::protocol::record::ResourceRecord;
+    use crate::resolver::transport::{QueryFlags, build_query};
+
+    /// The previous implementation, which decoded every name.
+    fn parse_edns_reference(buf: &[u8]) -> Option<EdnsOpt> {
+        if buf.len() < HEADER_SIZE {
+            return None;
+        }
+        let qd = u16::from_be_bytes([buf[4], buf[5]]);
+        let an = u16::from_be_bytes([buf[6], buf[7]]);
+        let ns = u16::from_be_bytes([buf[8], buf[9]]);
+        let ar = u16::from_be_bytes([buf[10], buf[11]]);
+        if ar == 0 {
+            return None;
+        }
+        let mut offset = HEADER_SIZE;
+        for _ in 0..qd {
+            let (_, consumed) = DnsName::decode(buf, offset).ok()?;
+            offset = offset.checked_add(consumed)?.checked_add(4)?;
+        }
+        for _ in 0..(an as u32 + ns as u32) {
+            let (_, consumed) = DnsName::decode(buf, offset).ok()?;
+            offset = offset.checked_add(consumed)?;
+            if offset.checked_add(10)? > buf.len() {
+                return None;
+            }
+            let rdlen = u16::from_be_bytes([buf[offset + 8], buf[offset + 9]]) as usize;
+            offset = offset.checked_add(10)?.checked_add(rdlen)?;
+        }
+        for _ in 0..ar {
+            let (_, consumed) = DnsName::decode(buf, offset).ok()?;
+            offset = offset.checked_add(consumed)?;
+            if offset.checked_add(10)? > buf.len() {
+                return None;
+            }
+            let rtype = u16::from_be_bytes([buf[offset], buf[offset + 1]]);
+            let class = u16::from_be_bytes([buf[offset + 2], buf[offset + 3]]);
+            let ttl = u32::from_be_bytes([
+                buf[offset + 4],
+                buf[offset + 5],
+                buf[offset + 6],
+                buf[offset + 7],
+            ]);
+            let rdlen = u16::from_be_bytes([buf[offset + 8], buf[offset + 9]]) as usize;
+            let start = offset + 10;
+            let end = start.checked_add(rdlen)?;
+            if end > buf.len() {
+                return None;
+            }
+            if rtype == u16::from(RecordType::OPT) {
+                return EdnsOpt::from_rr_fields(class, ttl, &buf[start..end]).ok();
+            }
+            offset = end;
+        }
+        None
+    }
+
+    fn rr(name: &str) -> ResourceRecord {
+        ResourceRecord {
+            name: DnsName::from_str(name).unwrap(),
+            rtype: RecordType::A,
+            rclass: RecordClass::IN,
+            ttl: 60,
+            rdata: RData::A("192.0.2.1".parse().unwrap()),
+        }
+    }
+
+    /// A query carrying answer, authority and additional records before
+    /// its OPT — compressed (via `Message::encode`) or not.
+    fn message_with_sections(compress: bool) -> Vec<u8> {
+        let mut q = build_query(
+            7,
+            &DnsName::from_str("www.example.com").unwrap(),
+            RecordType::A,
+            QueryFlags {
+                rd: true,
+                dnssec_ok: true,
+                cd: false,
+            },
+        );
+        q.answers.push(rr("www.example.com"));
+        q.authority.push(rr("ns.example.com"));
+        q.additional.push(rr("glue.example.com"));
+        if compress {
+            return q.encode();
+        }
+        let mut buf = Vec::new();
+        q.header.qd_count = 1;
+        q.header.an_count = 1;
+        q.header.ns_count = 1;
+        q.header.ar_count = 2;
+        q.header.encode(&mut buf);
+        q.questions[0].name.encode(&mut buf);
+        buf.extend_from_slice(&1u16.to_be_bytes());
+        buf.extend_from_slice(&1u16.to_be_bytes());
+        for r in q.answers.iter().chain(&q.authority).chain(&q.additional) {
+            r.name.encode(&mut buf);
+            buf.extend_from_slice(&u16::from(r.rtype).to_be_bytes());
+            buf.extend_from_slice(&1u16.to_be_bytes());
+            buf.extend_from_slice(&60u32.to_be_bytes());
+            buf.extend_from_slice(&4u16.to_be_bytes());
+            buf.extend_from_slice(&[192, 0, 2, 1]);
+        }
+        q.edns.as_ref().unwrap().encode_rr(&mut buf);
+        buf
+    }
+
+    #[test]
+    fn edns_walk_matches_decoding_walk() {
+        let bases = [message_with_sections(true), message_with_sections(false)];
+        for base in &bases {
+            let opt = parse_edns_from_query(base).expect("OPT found past an/ns/ar records");
+            assert!(opt.dnssec_ok);
+        }
+        // Every truncation of each case too (malformed ⇒ both None).
+        for (i, base) in bases.iter().enumerate() {
+            for cut in 0..=base.len() {
+                let case = &base[..cut];
+                assert_eq!(
+                    parse_edns_from_query(case),
+                    parse_edns_reference(case),
+                    "base {i} cut {cut}"
+                );
+            }
+        }
+    }
+
+    fn strip_ttls(m: &mut Message) {
+        for r in m
+            .answers
+            .iter_mut()
+            .chain(&mut m.authority)
+            .chain(&mut m.additional)
+        {
+            r.ttl = 0;
+        }
+    }
+
+    /// A resolver-mode cache hit through `handle_query` (now the
+    /// precomputed wire form) answers exactly what the resolver's own
+    /// cache path does.
+    #[tokio::test]
+    async fn cached_hit_wire_path_equals_resolver_path() {
+        let mut b = LabBuilder::new();
+        b.zone("test");
+        b.zone("example.test").a("www.example.test", 1);
+        b.unsigned_zone("unsigned.test").a("host.unsigned.test", 6);
+        let lab = b.build().await;
+        let cache = CacheStore::new(10_000, 0, 86_400, 300);
+        let r = lab.resolver_with_cache(cache.clone());
+        let resolver = Some(r.clone());
+        let rpz = RpzEngine::new();
+
+        for name in [
+            "www.example.test",
+            "host.unsigned.test",
+            "nope.example.test",
+        ] {
+            for (dnssec_ok, cd, edns) in [
+                (false, false, false),
+                (false, false, true),
+                (true, false, true),
+                (true, true, true),
+            ] {
+                let mut q = build_query(
+                    0x1234,
+                    &DnsName::from_str(name).unwrap(),
+                    RecordType::A,
+                    QueryFlags {
+                        rd: true,
+                        dnssec_ok,
+                        cd,
+                    },
+                );
+                if !edns {
+                    q.edns = None;
+                }
+                let wire = q.encode();
+                // Warm the cache.
+                handle_query(&wire, &cache, &resolver, &None, &rpz, true).await;
+
+                let fq = parse_query_fast(&wire).unwrap();
+                let client_edns = parse_edns_from_query(&wire);
+                assert!(
+                    cached_answer(&cache, &fq, client_edns.as_ref(), true).is_some(),
+                    "{name} cached"
+                );
+                let wire_path = handle_query(&wire, &cache, &resolver, &None, &rpz, true).await;
+                let mut resolver_path = resolve_encoded(&r, &fq, client_edns.as_ref()).await;
+                echo_cd(&wire, &mut resolver_path);
+
+                let mut a = Message::decode(&wire_path).unwrap();
+                let mut b = Message::decode(&resolver_path).unwrap();
+                strip_ttls(&mut a);
+                strip_ttls(&mut b);
+                let ctx = format!("{name} do={dnssec_ok} cd={cd} edns={edns}");
+                assert_eq!(a.header.id, b.header.id, "{ctx}");
+                assert_eq!(a.header.rcode, b.header.rcode, "{ctx}");
+                assert_eq!(a.header.ad, b.header.ad, "{ctx}");
+                assert_eq!(a.header.cd, b.header.cd, "{ctx}");
+                assert_eq!(a.header.ra, b.header.ra, "{ctx}");
+                assert_eq!(a.header.rd, b.header.rd, "{ctx}");
+                assert_eq!(a.questions, b.questions, "{ctx}");
+                assert_eq!(a.answers, b.answers, "{ctx}");
+                assert_eq!(a.authority, b.authority, "{ctx}");
+                assert_eq!(a.edns, b.edns, "{ctx}");
+            }
+        }
     }
 }

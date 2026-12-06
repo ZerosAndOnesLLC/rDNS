@@ -5,11 +5,9 @@ use crate::resolver::Resolver;
 use crate::rpz::RpzEngine;
 use crate::security::acl::RecursionAcl;
 use crate::security::rate_limit::RateLimiter;
-use parking_lot::Mutex;
-use std::collections::HashMap;
+use crate::security::rrl::ResponseRateLimiter;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
 use tokio::net::UdpSocket;
 use tokio::sync::Semaphore;
 
@@ -33,82 +31,6 @@ const UDP_BATCH_SIZE: usize = 64;
 /// so a client that doesn't get an answer in this window will retry before
 /// its own deadline rather than timing out on the user.
 const UDP_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// RRL bucket key: (source /24 prefix, qname hash, rcode).
-type RrlKey = (u32, u64, u8);
-
-/// Simple DNS Response Rate Limiting (RRL).
-/// Throttles identical responses to the same source prefix.
-struct ResponseRateLimiter {
-    /// (source /24 prefix, qname hash, rcode) -> (count, window_start)
-    state: Mutex<HashMap<RrlKey, (u32, Instant)>>,
-    /// Max identical responses per second per /24
-    limit: u32,
-}
-
-impl ResponseRateLimiter {
-    fn new(limit: u32) -> Self {
-        Self {
-            state: Mutex::new(HashMap::new()),
-            limit,
-        }
-    }
-
-    /// Check if this response should be sent. Returns false if rate-limited.
-    fn check(&self, src: &std::net::SocketAddr, qname_hash: u64, rcode: u8) -> bool {
-        if self.limit == 0 {
-            return true;
-        }
-        // RRL defends against external amplification attacks (a spoofed source
-        // gets flooded by our replies). It must NOT throttle trusted LAN
-        // traffic: a home or office can legitimately see many devices on the
-        // same /24 resolving the same popular name (google.com, apple.com,
-        // update servers) within the same second. With the prior blanket
-        // default of 10/s, a busy household could have its own devices race
-        // each other and silently starve — exactly the symptom behind the
-        // "DNS hangs under load" reports. Skip RRL for loopback and RFC 1918 /
-        // ULA ranges; keep it for public sources where amplification matters.
-        let is_trusted = match src.ip() {
-            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
-            std::net::IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
-        };
-        if is_trusted {
-            return true;
-        }
-        let prefix = match src.ip() {
-            std::net::IpAddr::V4(v4) => {
-                let o = v4.octets();
-                u32::from_be_bytes([o[0], o[1], o[2], 0])
-            }
-            std::net::IpAddr::V6(v6) => {
-                let o = v6.octets();
-                u32::from_be_bytes([o[0], o[1], o[2], o[3]])
-            }
-        };
-        let key = (prefix, qname_hash, rcode);
-        let now = Instant::now();
-        let mut state = self.state.lock();
-        // Cap entries to prevent memory exhaustion
-        const MAX_RRL_ENTRIES: usize = 100_000;
-        if state.len() >= MAX_RRL_ENTRIES && !state.contains_key(&key) {
-            return false;
-        }
-        let entry = state.entry(key).or_insert((0, now));
-        if now.duration_since(entry.1).as_secs() >= 1 {
-            entry.0 = 1;
-            entry.1 = now;
-            return true;
-        }
-        entry.0 += 1;
-        entry.0 <= self.limit
-    }
-
-    fn evict_stale(&self) {
-        let cutoff = Instant::now() - std::time::Duration::from_secs(10);
-        let mut state = self.state.lock();
-        state.retain(|_, (_, ts)| *ts > cutoff);
-    }
-}
 
 /// Shared context for all UDP query handlers.
 struct QueryContext {
@@ -140,7 +62,7 @@ pub async fn serve(
         acl,
         inflight: Arc::new(Semaphore::new(MAX_UDP_INFLIGHT)),
         // RRL defends public-facing resolvers against amplification; LAN
-        // sources are exempted inside check(). 100/s per public /24 per
+        // sources are exempted inside check(). 100/s per public /24 (IPv6 /56) per
         // (qname, rcode) is still tight enough to blunt amplification while
         // leaving legitimate remote clients unaffected — BIND and Unbound
         // default to 0 (disabled) here, so 100 is conservative.
@@ -185,16 +107,6 @@ pub async fn serve(
             handles.push(spawn_recv_worker(socket, ctx));
         }
     }
-
-    // Spawn RRL cleanup task
-    let rrl_ref = ctx.clone();
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(10));
-        loop {
-            ticker.tick().await;
-            rrl_ref.rrl.evict_stale();
-        }
-    });
 
     for h in handles {
         h.await.ok();
@@ -242,70 +154,120 @@ async fn recv_loop(socket: Arc<UdpSocket>, ctx: Arc<QueryContext>) {
             }
         };
 
-        // Rate limit check — drop packet silently if over limit
-        if !ctx.rate_limiter.check(src.ip()) {
-            continue;
+        if let Some(response) = process_datagram(&buf[..len], src, &ctx, &socket) {
+            let _ = socket.send_to(&response, src).await;
         }
+    }
+}
 
-        let recursion_allowed = ctx.acl.is_allowed(src.ip());
+/// Handle one received datagram. Returns the response to send now (a
+/// synchronous answer that passed RRL); `None` when there is nothing to
+/// send now — dropped (rate limit, RPZ Drop, RRL, at capacity) or handed
+/// to a resolution task that sends its own reply.
+#[inline]
+fn process_datagram(
+    buf: &[u8],
+    src: SocketAddr,
+    ctx: &Arc<QueryContext>,
+    socket: &Arc<UdpSocket>,
+) -> Option<Vec<u8>> {
+    // Rate limit check — drop packet silently if over limit
+    if !ctx.rate_limiter.check(src.ip()) {
+        return None;
+    }
 
-        // EDNS / buffer-size negotiation — parsed once and reused for the
-        // fast-path fall-through and truncation.
-        let client_edns = super::parse_edns_from_query(&buf[..len]);
-        let effective_size = super::effective_udp_response_size(client_edns.as_ref());
-        let server_opt = if client_edns.is_some() {
-            Some(super::server_edns_opt(super::client_do(
-                client_edns.as_ref(),
-            )))
-        } else {
-            None
-        };
+    let recursion_allowed = ctx.acl.is_allowed(src.ip());
 
-        // Sync fast path: cache hit, auth, RPZ — no task spawn
-        if let Some(mut response) =
-            try_handle_sync(&buf[..len], &ctx, recursion_allowed, client_edns.as_ref())
-        {
-            if !response.is_empty() {
-                super::truncate_udp_response(&mut response, effective_size, server_opt.as_ref());
-                // RRL check before sending
-                let qname_hash = qname_hash_from_buf(&buf[..len]);
-                let rcode = if response.len() >= 4 {
-                    response[3] & 0x0F
-                } else {
-                    0
-                };
-                if ctx.rrl.check(&src, qname_hash, rcode) {
-                    let _ = socket.send_to(&response, src).await;
-                    super::log_query(src, &buf[..len], &response, "udp");
+    // EDNS / buffer-size negotiation — parsed once and reused for the
+    // fast path, the resolution task and truncation.
+    let client_edns = super::parse_edns_from_query(buf);
+    let fq = super::parse_query_fast(buf);
+
+    // Sync fast path: cache hit, auth, RPZ — no task spawn
+    if let Some(fq) = &fq
+        && let Some(mut response) =
+            try_handle_sync(buf, fq, ctx, recursion_allowed, client_edns.as_ref())
+    {
+        // Empty response = RPZ Drop — silently discard
+        if response.is_empty() {
+            return None;
+        }
+        finish_udp_response(&mut response, client_edns.as_ref());
+        // RRL check before sending
+        if !ctx.rrl.check(&src, buf, &response) {
+            return None;
+        }
+        super::log_query(src, buf, &response, "udp");
+        return Some(response);
+    }
+
+    // Cache miss (or a question the fast parser can't handle) — spawn an
+    // async task for resolution; it sends its own reply.
+    spawn_resolution(
+        socket.clone(),
+        ctx.clone(),
+        buf.to_vec(),
+        fq,
+        client_edns,
+        recursion_allowed,
+        src,
+    );
+    None
+}
+
+/// Truncate a UDP response to the client's negotiated size.
+#[inline]
+fn finish_udp_response(
+    response: &mut Vec<u8>,
+    client_edns: Option<&crate::protocol::edns::EdnsOpt>,
+) {
+    let effective_size = super::effective_udp_response_size(client_edns);
+    let server_opt = client_edns.map(|o| super::server_edns_opt(o.dnssec_ok));
+    super::truncate_udp_response(response, effective_size, server_opt.as_ref());
+}
+
+/// Resolve a query the synchronous path could not answer, in its own
+/// task, and send the reply. A query the fast path parsed (`fq`) already
+/// had its ACL, BADVERS, RPZ, auth and cache checks done there, so it goes
+/// straight to the resolver; anything else takes the full query path.
+fn spawn_resolution(
+    socket: Arc<UdpSocket>,
+    ctx: Arc<QueryContext>,
+    query_data: Vec<u8>,
+    fq: Option<super::FastQuery>,
+    client_edns: Option<crate::protocol::edns::EdnsOpt>,
+    recursion_allowed: bool,
+    src: SocketAddr,
+) {
+    let permit = match ctx.inflight.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => return, // At capacity, drop query
+    };
+    tokio::spawn(async move {
+        let _permit = permit;
+        let work = async {
+            match (&fq, &ctx.resolver) {
+                (Some(fq), Some(resolver)) => {
+                    let mut resp = super::resolve_encoded(resolver, fq, client_edns.as_ref()).await;
+                    super::echo_cd(&query_data, &mut resp);
+                    resp
+                }
+                _ => {
+                    super::handle_query(
+                        &query_data,
+                        &ctx.cache,
+                        &ctx.resolver,
+                        &ctx.auth,
+                        &ctx.rpz,
+                        recursion_allowed,
+                    )
+                    .await
                 }
             }
-            // Empty response = RPZ Drop — silently discard
-            continue;
-        }
-
-        // Cache miss — spawn async task for resolution
-        let permit = match ctx.inflight.clone().try_acquire_owned() {
-            Ok(p) => p,
-            Err(_) => continue, // At capacity, drop query
         };
-
-        let query_data = buf[..len].to_vec();
-        let socket = socket.clone();
-        let ctx = ctx.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            let mut resp = match tokio::time::timeout(
-                super::effective_query_timeout(UDP_QUERY_TIMEOUT),
-                super::handle_query(
-                    &query_data,
-                    &ctx.cache,
-                    &ctx.resolver,
-                    &ctx.auth,
-                    &ctx.rpz,
-                    recursion_allowed,
-                ),
-            )
-            .await
+        let mut resp =
+            match tokio::time::timeout(super::effective_query_timeout(UDP_QUERY_TIMEOUT), work)
+                .await
             {
                 Ok(r) => r,
                 Err(_) => {
@@ -317,18 +279,15 @@ async fn recv_loop(socket: Arc<UdpSocket>, ctx: Arc<QueryContext>) {
                     return;
                 }
             };
-            if !resp.is_empty() {
-                super::truncate_udp_response(&mut resp, effective_size, server_opt.as_ref());
-                // RRL check before sending
-                let qname_hash = qname_hash_from_buf(&query_data);
-                let rcode = if resp.len() >= 4 { resp[3] & 0x0F } else { 0 };
-                if ctx.rrl.check(&src, qname_hash, rcode) {
-                    let _ = socket.send_to(&resp, src).await;
-                    super::log_query(src, &query_data, &resp, "udp");
-                }
+        if !resp.is_empty() {
+            finish_udp_response(&mut resp, client_edns.as_ref());
+            // RRL check before sending
+            if ctx.rrl.check(&src, &query_data, &resp) {
+                let _ = socket.send_to(&resp, src).await;
+                super::log_query(src, &query_data, &resp, "udp");
             }
-        });
-    }
+        }
+    });
 }
 
 /// Batched receive loop (Linux). One `recvmmsg` drains up to
@@ -346,6 +305,9 @@ async fn recv_loop_batched(socket: Arc<UdpSocket>, ctx: Arc<QueryContext>, batch
 
     let batch_size = batch_size.clamp(1, UDP_BATCH_SIZE);
     let fd = socket.as_raw_fd();
+    // The kernel reports source addresses in the socket's own family; the
+    // receive scratch headers are kept per family (see udp_batch).
+    let ipv6 = socket.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
     let mut recv_batch = udp_batch::alloc_recv_batch(batch_size);
     let mut send_batch: Vec<SendPacket> = Vec::with_capacity(batch_size);
 
@@ -354,7 +316,7 @@ async fn recv_loop_batched(socket: Arc<UdpSocket>, ctx: Arc<QueryContext>, batch
         // drain up to UDP_BATCH_SIZE of them in one syscall.
         let n = match socket
             .async_io(Interest::READABLE, || {
-                udp_batch::recvmmsg_batch(fd, &mut recv_batch)
+                udp_batch::recvmmsg_batch(fd, &mut recv_batch, ipv6)
             })
             .await
         {
@@ -368,98 +330,21 @@ async fn recv_loop_batched(socket: Arc<UdpSocket>, ctx: Arc<QueryContext>, batch
 
         send_batch.clear();
         for pkt in recv_batch.iter().take(n) {
-            let len = pkt.len;
-            let src = pkt.src;
-            let buf = &pkt.buf[..len];
-
-            // Rate limit — drop silently if over limit.
-            if !ctx.rate_limiter.check(src.ip()) {
-                continue;
+            // Sync answers are queued for the batched send; misses spawn a
+            // task that sends inline.
+            if let Some(response) = process_datagram(&pkt.buf[..pkt.len], pkt.src, &ctx, &socket) {
+                send_batch.push(SendPacket {
+                    data: response,
+                    dest: pkt.src,
+                });
             }
-
-            let recursion_allowed = ctx.acl.is_allowed(src.ip());
-            let client_edns = super::parse_edns_from_query(buf);
-            let effective_size = super::effective_udp_response_size(client_edns.as_ref());
-            let server_opt = if client_edns.is_some() {
-                Some(super::server_edns_opt(super::client_do(
-                    client_edns.as_ref(),
-                )))
-            } else {
-                None
-            };
-
-            // Sync fast path: cache hit, auth, RPZ — queue the reply for the
-            // batched send instead of sending it inline.
-            if let Some(mut response) =
-                try_handle_sync(buf, &ctx, recursion_allowed, client_edns.as_ref())
-            {
-                if !response.is_empty() {
-                    super::truncate_udp_response(
-                        &mut response,
-                        effective_size,
-                        server_opt.as_ref(),
-                    );
-                    let qname_hash = qname_hash_from_buf(buf);
-                    let rcode = if response.len() >= 4 {
-                        response[3] & 0x0F
-                    } else {
-                        0
-                    };
-                    if ctx.rrl.check(&src, qname_hash, rcode) {
-                        super::log_query(src, buf, &response, "udp");
-                        send_batch.push(SendPacket {
-                            data: response,
-                            dest: src,
-                        });
-                    }
-                }
-                // Empty response = RPZ Drop — silently discard.
-                continue;
-            }
-
-            // Cache miss — spawn an async task for resolution (sends inline).
-            let permit = match ctx.inflight.clone().try_acquire_owned() {
-                Ok(p) => p,
-                Err(_) => continue, // At capacity, drop query
-            };
-            let query_data = buf.to_vec();
-            let socket = socket.clone();
-            let ctx = ctx.clone();
-            tokio::spawn(async move {
-                let _permit = permit;
-                let mut resp = match tokio::time::timeout(
-                    super::effective_query_timeout(UDP_QUERY_TIMEOUT),
-                    super::handle_query(
-                        &query_data,
-                        &ctx.cache,
-                        &ctx.resolver,
-                        &ctx.auth,
-                        &ctx.rpz,
-                        recursion_allowed,
-                    ),
-                )
-                .await
-                {
-                    Ok(r) => r,
-                    Err(_) => {
-                        tracing::debug!("UDP query resolution timed out");
-                        return;
-                    }
-                };
-                if !resp.is_empty() {
-                    super::truncate_udp_response(&mut resp, effective_size, server_opt.as_ref());
-                    let qname_hash = qname_hash_from_buf(&query_data);
-                    let rcode = if resp.len() >= 4 { resp[3] & 0x0F } else { 0 };
-                    if ctx.rrl.check(&src, qname_hash, rcode) {
-                        let _ = socket.send_to(&resp, src).await;
-                        super::log_query(src, &query_data, &resp, "udp");
-                    }
-                }
-            });
         }
 
-        // Batch-send all queued cache-hit responses. sendmmsg may send fewer
-        // than requested under pressure; loop over the remainder.
+        // Batch-send all queued responses. sendmmsg may send fewer than
+        // requested under pressure; loop over the remainder. sendmmsg
+        // reports an error only for the first message of a call, so an
+        // error means that one destination failed (unreachable, refused,
+        // ...): skip it and carry on with the rest of the batch.
         let mut sent = 0;
         while sent < send_batch.len() {
             match socket
@@ -471,8 +356,8 @@ async fn recv_loop_batched(socket: Arc<UdpSocket>, ctx: Arc<QueryContext>, batch
                 Ok(0) => break, // avoid spinning if nothing progressed
                 Ok(c) => sent += c,
                 Err(e) => {
-                    tracing::debug!(error = %e, "UDP sendmmsg error");
-                    break;
+                    tracing::debug!(error = %e, dest = %send_batch[sent].dest, "UDP sendmmsg error; skipping packet");
+                    sent += 1;
                 }
             }
         }
@@ -485,11 +370,12 @@ async fn recv_loop_batched(socket: Arc<UdpSocket>, ctx: Arc<QueryContext>, batch
 #[inline(always)]
 fn try_handle_sync(
     buf: &[u8],
+    fq: &super::FastQuery,
     ctx: &QueryContext,
     recursion_allowed: bool,
     client_edns: Option<&crate::protocol::edns::EdnsOpt>,
 ) -> Option<Vec<u8>> {
-    let mut response = try_handle_sync_inner(buf, ctx, recursion_allowed, client_edns)?;
+    let mut response = try_handle_sync_inner(buf, fq, ctx, recursion_allowed, client_edns)?;
     super::echo_cd(buf, &mut response);
     Some(response)
 }
@@ -497,11 +383,11 @@ fn try_handle_sync(
 #[inline(always)]
 fn try_handle_sync_inner(
     buf: &[u8],
+    fq: &super::FastQuery,
     ctx: &QueryContext,
     recursion_allowed: bool,
     client_edns: Option<&crate::protocol::edns::EdnsOpt>,
 ) -> Option<Vec<u8>> {
-    let fq = super::parse_query_fast(buf)?;
     let dnssec_ok = super::client_do(client_edns);
     let super::FastQuery {
         ref name,
@@ -510,7 +396,7 @@ fn try_handle_sync_inner(
         id,
         rd,
         ..
-    } = fq;
+    } = *fq;
 
     // BADVERS short-circuit — no point consulting auth / cache / resolver.
     if let Some(opt) = client_edns
@@ -564,7 +450,7 @@ fn try_handle_sync_inner(
 
     // Cache
     if let Some(response) =
-        super::cached_answer(&ctx.cache, &fq, client_edns, ctx.resolver.is_some())
+        super::cached_answer(&ctx.cache, fq, client_edns, ctx.resolver.is_some())
     {
         return Some(response);
     }
@@ -619,18 +505,6 @@ fn bind_reuseport(addr: SocketAddr) -> anyhow::Result<UdpSocket> {
 
     let std_socket: std::net::UdpSocket = socket.into();
     Ok(UdpSocket::from_std(std_socket)?)
-}
-
-/// Quick hash of the QNAME from a raw DNS query buffer for RRL keying.
-fn qname_hash_from_buf(buf: &[u8]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    // Hash the question section bytes (starting at offset 12)
-    if buf.len() > 12 {
-        let qsection = &buf[12..buf.len().min(128)];
-        qsection.hash(&mut hasher);
-    }
-    hasher.finish()
 }
 
 fn num_cpus() -> usize {
