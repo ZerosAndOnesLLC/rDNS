@@ -1,4 +1,4 @@
-use crate::auth::engine::{AuthEngine, AuthResult};
+use crate::auth::engine::AuthEngine;
 use crate::cache::CacheStore;
 use crate::protocol::message::Message;
 use crate::resolver::Resolver;
@@ -537,16 +537,11 @@ fn try_handle_sync_inner(
 
     // Authoritative (always allowed)
     if let Some(ref auth_engine) = ctx.auth {
-        match auth_engine.query(name, qtype, qclass) {
-            AuthResult::Answer(mut response) => {
-                response.header.id = id;
-                response.header.rd = rd;
-                if client_edns.is_some() {
-                    response.edns = Some(super::server_edns_opt(dnssec_ok));
-                }
-                return Some(response.encode());
-            }
-            AuthResult::NotAuthoritative => {}
+        let server_opt = client_edns.map(|_| super::server_edns_opt(dnssec_ok));
+        if let Some(response) =
+            auth_engine.respond(name, qtype, qclass, id, rd, server_opt.as_ref())
+        {
+            return Some(response);
         }
     }
 

@@ -3,7 +3,7 @@
 //! responses (REFUSED, SERVFAIL, BADVERS), truncation and query logging.
 
 use super::*;
-use crate::auth::engine::{AuthEngine, AuthResult};
+use crate::auth::engine::AuthEngine;
 use crate::cache::CacheStore;
 use crate::protocol::edns::{self, EdnsOpt, MIN_UDP_PAYLOAD_SIZE};
 use crate::protocol::header::{HEADER_SIZE, Header};
@@ -372,16 +372,11 @@ async fn handle_query_inner(
 
         // Authoritative check (always allowed regardless of ACL)
         if let Some(auth_engine) = auth {
-            match auth_engine.query(name, qtype, qclass) {
-                AuthResult::Answer(mut response) => {
-                    response.header.id = id;
-                    response.header.rd = rd;
-                    if client_edns.is_some() {
-                        response.edns = Some(server_edns_opt(dnssec_ok));
-                    }
-                    return response.encode();
-                }
-                AuthResult::NotAuthoritative => {}
+            let server_opt = client_edns.is_some().then(|| server_edns_opt(dnssec_ok));
+            if let Some(response) =
+                auth_engine.respond(name, qtype, qclass, id, rd, server_opt.as_ref())
+            {
+                return response;
             }
         }
 
