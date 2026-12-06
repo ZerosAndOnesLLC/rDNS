@@ -151,6 +151,60 @@ pub fn check_response(
     Ok(())
 }
 
+/// Most records accepted in one section of an upstream response. Real
+/// answers stay far below this; more is an attacker inflating the work
+/// every pass over the sections does (bailiwick and glue filters, RRset
+/// grouping), so the response counts as a failure of that server and the
+/// next one is tried — as Unbound and PowerDNS do.
+pub const MAX_SECTION_RRS: usize = 512;
+/// Most records accepted in all sections of one upstream response.
+pub const MAX_RESPONSE_RRS: usize = 1024;
+
+/// Reject a response whose header announces more records than we process
+/// (see [`MAX_SECTION_RRS`]). Read from the raw header, so an oversized
+/// message is refused before any decoding work.
+pub fn check_wire_counts(buf: &[u8]) -> anyhow::Result<()> {
+    if buf.len() < 12 {
+        // Too short to be a message: decoding reports it.
+        return Ok(());
+    }
+    let count = |at: usize| usize::from(u16::from_be_bytes([buf[at], buf[at + 1]]));
+    let (an, ns, ar) = (count(6), count(8), count(10));
+    if an > MAX_SECTION_RRS
+        || ns > MAX_SECTION_RRS
+        || ar > MAX_SECTION_RRS
+        || an + ns + ar > MAX_RESPONSE_RRS
+    {
+        anyhow::bail!(
+            "upstream response has too many records ({an} answer, {ns} authority, {ar} additional)"
+        );
+    }
+    Ok(())
+}
+
+/// An upstream exchange that got no answer in time. Kept apart from other
+/// failures (ICMP unreachable, malformed answers) so callers can back off
+/// and retransmit.
+#[derive(Debug)]
+pub struct Timeout {
+    pub server: SocketAddr,
+    pub proto: &'static str,
+}
+
+impl std::fmt::Display for Timeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} query to {} timed out", self.proto, self.server)
+    }
+}
+
+impl std::error::Error for Timeout {}
+
+/// Whether an exchange failed by timing out (rather than being refused,
+/// unreachable or answered with garbage).
+pub fn is_timeout(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Timeout>().is_some()
+}
+
 /// Query `server`: UDP first, TCP when the UDP answer is truncated or
 /// larger than our advertised buffer.
 pub async fn exchange(
@@ -160,11 +214,25 @@ pub async fn exchange(
     flags: QueryFlags,
     timeout: Duration,
 ) -> anyhow::Result<Message> {
-    match exchange_udp(server, name, rtype, flags, timeout).await? {
+    exchange_with(server, name, rtype, flags, timeout, timeout).await
+}
+
+/// [`exchange`] with separate budgets for the UDP attempt and for the TCP
+/// retry of a truncated answer (a handshake plus the exchange: several
+/// round trips, so it gets more than an RTT-based UDP timeout).
+pub async fn exchange_with(
+    server: SocketAddr,
+    name: &DnsName,
+    rtype: RecordType,
+    flags: QueryFlags,
+    udp_timeout: Duration,
+    tcp_timeout: Duration,
+) -> anyhow::Result<Message> {
+    match exchange_udp(server, name, rtype, flags, udp_timeout).await? {
         UdpReply::Complete(resp) => Ok(resp),
         UdpReply::Truncated => {
             tracing::debug!(%server, name = %name, rtype = %rtype, "UDP answer truncated; retrying over TCP");
-            exchange_tcp(server, name, rtype, flags, timeout).await
+            exchange_tcp(server, name, rtype, flags, tcp_timeout).await
         }
     }
 }
@@ -176,7 +244,10 @@ pub enum UdpReply {
     Truncated,
 }
 
-/// One UDP query/response exchange.
+/// One UDP query/response exchange. The socket is connected to `server`:
+/// the kernel drops datagrams from anyone else, and ICMP port / host
+/// unreachable surfaces as an error, so a closed port fails at once
+/// instead of costing the whole timeout.
 pub async fn exchange_udp(
     server: SocketAddr,
     name: &DnsName,
@@ -190,30 +261,37 @@ pub async fn exchange_udp(
         "[::]:0"
     })
     .await?;
+    socket.connect(server).await?;
 
     let id = super::iterator::rand_id();
     let wire = build_query(id, name, rtype, flags).encode();
-    socket.send_to(&wire, server).await?;
 
     let mut buf = vec![0u8; udp_recv_buf_len()];
     tokio::time::timeout(timeout, async {
+        socket.send(&wire).await?;
         loop {
-            let (len, src) = socket.recv_from(&mut buf).await?;
-            // Only the server we queried, and only our ID; anything else is
-            // stray or spoofed — keep waiting for the real answer.
-            if src != server || len < 2 || u16::from_be_bytes([buf[0], buf[1]]) != id {
+            let len = socket.recv(&mut buf).await?;
+            // Only our ID; anything else is stray or spoofed — keep
+            // waiting for the real answer.
+            if len < 2 || u16::from_be_bytes([buf[0], buf[1]]) != id {
                 continue;
             }
             if wire_truncated(&buf[..len]) || udp_oversized(len) {
                 return Ok(UdpReply::Truncated);
             }
+            check_wire_counts(&buf[..len])?;
             let resp = Message::decode(&buf[..len])?;
             check_response(&resp, id, name, rtype)?;
             return Ok(UdpReply::Complete(resp));
         }
     })
     .await
-    .map_err(|_| anyhow::anyhow!("UDP query to {server} timed out"))?
+    .map_err(|_| {
+        anyhow::Error::new(Timeout {
+            server,
+            proto: "UDP",
+        })
+    })?
 }
 
 /// One TCP query/response exchange (RFC 1035 §4.2.2 two-byte framing).
@@ -237,6 +315,7 @@ pub async fn exchange_tcp(
         let resp_len = usize::from(stream.read_u16().await?);
         let mut buf = vec![0u8; resp_len];
         stream.read_exact(&mut buf).await?;
+        check_wire_counts(&buf)?;
         let resp = Message::decode(&buf)?;
         check_response(&resp, id, name, rtype)?;
         if resp.header.tc {
@@ -247,7 +326,12 @@ pub async fn exchange_tcp(
         Ok(resp)
     })
     .await
-    .map_err(|_| anyhow::anyhow!("TCP query to {server} timed out"))?
+    .map_err(|_| {
+        anyhow::Error::new(Timeout {
+            server,
+            proto: "TCP",
+        })
+    })?
 }
 
 #[cfg(test)]
@@ -568,6 +652,103 @@ mod tests {
         )
         .await;
         assert!(res.is_err());
+    }
+
+    /// P38: the exchange socket is connected, so ICMP port unreachable
+    /// fails the exchange at once instead of costing the whole timeout.
+    #[tokio::test]
+    async fn closed_port_fails_fast() {
+        let closed = {
+            let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            s.local_addr().unwrap()
+        };
+        let name = DnsName::from_str("closed.test").unwrap();
+        let started = std::time::Instant::now();
+        let err = exchange(
+            closed,
+            &name,
+            RecordType::A,
+            QueryFlags::default(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert!(!is_timeout(&err), "{err}");
+    }
+
+    #[tokio::test]
+    async fn silent_server_is_a_timeout() {
+        let server = test_server::start(Arc::new(|_, _| None)).await;
+        let name = DnsName::from_str("silent.test").unwrap();
+        let err = exchange(
+            server.addr,
+            &name,
+            RecordType::A,
+            QueryFlags::default(),
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err();
+        assert!(is_timeout(&err), "{err}");
+    }
+
+    /// P11: a response with more records than we process is a failure of
+    /// that server, refused from the header before decoding.
+    #[tokio::test]
+    async fn oversized_record_counts_are_rejected() {
+        let name = DnsName::from_str("many.test").unwrap();
+        let n = name.clone();
+        // Over TCP (the only way to carry this many records).
+        let server = test_server::start(Arc::new(move |q, via| {
+            let mut resp = test_server::reply_to(q);
+            match via {
+                Via::Udp => resp.header.tc = true,
+                Via::Tcp => {
+                    resp.answers = (0..MAX_SECTION_RRS + 1)
+                        .map(|i| a_record(&n, i as u8))
+                        .collect()
+                }
+            }
+            Some(resp)
+        }))
+        .await;
+        let started = std::time::Instant::now();
+        let err = exchange(
+            server.addr,
+            &name,
+            RecordType::A,
+            QueryFlags::default(),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("too many records"), "{err}");
+        assert!(!is_timeout(&err));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn wire_count_limits() {
+        let header = |an: u16, ns: u16, ar: u16| {
+            let mut b = vec![0u8; 12];
+            b[6..8].copy_from_slice(&an.to_be_bytes());
+            b[8..10].copy_from_slice(&ns.to_be_bytes());
+            b[10..12].copy_from_slice(&ar.to_be_bytes());
+            b
+        };
+        let max = MAX_SECTION_RRS as u16;
+        assert!(check_wire_counts(&header(max, 0, 0)).is_ok());
+        assert!(check_wire_counts(&header(max + 1, 0, 0)).is_err());
+        assert!(check_wire_counts(&header(0, max + 1, 0)).is_err());
+        assert!(check_wire_counts(&header(0, 0, max + 1)).is_err());
+        assert!(check_wire_counts(&header(max, max, 0)).is_ok());
+        assert!(check_wire_counts(&header(max, max, 1)).is_err());
+        assert!(check_wire_counts(&[0, 1]).is_ok());
     }
 
     #[tokio::test]
