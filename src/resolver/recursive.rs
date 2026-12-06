@@ -821,11 +821,21 @@ impl Resolver {
         rtype: RecordType,
     ) -> anyhow::Result<Message> {
         let mut merged = self.fetch_upstream_once(ctx, name, rtype).await?;
-        if rtype == RecordType::CNAME {
+        // CNAME queries are answered by the CNAME; ANY is never chased.
+        if matches!(rtype, RecordType::CNAME | RecordType::ANY) {
             return Ok(merged);
         }
         let mut followed: Vec<DnsName> = Vec::new();
-        while merged.header.rcode == Rcode::NoError {
+        // Chase only an incomplete answer. An SOA in the authority section
+        // is the upstream's own negative answer for the end of the chain (a
+        // recursive forwarder that already chased, or an in-zone NODATA):
+        // asking again would only repeat it (PR #110 review R1).
+        while merged.header.rcode == Rcode::NoError
+            && !merged
+                .authority
+                .iter()
+                .any(|rr| rr.rtype == RecordType::SOA)
+        {
             let (chain, _) = answer::chain_names(&merged.answers, name);
             let end = chain.last().expect("chain starts at the query name");
             if end == name
@@ -1002,6 +1012,13 @@ impl Resolver {
         status: ValidationStatus,
         ede: Option<u16>,
     ) {
+        // Only answers are cached: an upstream (or chain-hop) SERVFAIL,
+        // REFUSED or NOTIMP is not an answer, and caching it — as an empty
+        // or CNAME-only NOERROR — would serve the failure for the record's
+        // TTL after the upstream recovers (PR #110 review R2).
+        if !matches!(response.header.rcode, Rcode::NoError | Rcode::NxDomain) {
+            return;
+        }
         let ttl = response
             .answers
             .iter()

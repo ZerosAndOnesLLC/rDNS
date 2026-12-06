@@ -115,6 +115,9 @@ All notable changes to rDNS are documented in this file. The format is based on
   one per label), and name compression no longer allocates per suffix.
 
 ### Fixed
+- An upstream SERVFAIL, REFUSED or NOTIMP is no longer cached. It was
+  stored as an empty (or CNAME-only) NOERROR answer and served to every
+  client for the record's TTL, even after the upstream recovered.
 - Truncated upstream answers (TC=1, or a UDP answer larger than the payload
   size rDNS advertises) are now retried over TCP — in iterative resolution,
   the forwarder pool and single-shot forwarding. Previously they were used
@@ -133,7 +136,8 @@ All notable changes to rDNS are documented in this file. The format is based on
   upstream path — iteration, forwarders and forward zones — instead of one
   hop in iterative mode only, so an upstream that doesn't chase (e.g. an
   authoritative server behind a forward zone) still yields the whole
-  chain. A chain that ends in a missing name answers NXDOMAIN with the
+  chain. An answer that is already complete — a recursive forwarder's
+  chain ending in NODATA — is not asked again. A chain that ends in a missing name answers NXDOMAIN with the
   chain (RFC 6604) instead of NOERROR. A query for type CNAME is answered
   with the CNAME itself, never chased.
 - An authoritative server answering REFUSED, SERVFAIL or NOTIMP no longer
