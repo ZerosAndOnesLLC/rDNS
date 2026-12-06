@@ -374,14 +374,13 @@ fn try_handle_sync(
     recursion_allowed: bool,
     client_edns: Option<&crate::protocol::edns::EdnsOpt>,
 ) -> Option<Vec<u8>> {
-    let mut response = try_handle_sync_inner(buf, fq, ctx, recursion_allowed, client_edns)?;
+    let mut response = try_handle_sync_inner(fq, ctx, recursion_allowed, client_edns)?;
     super::echo_cd(buf, &mut response);
     Some(response)
 }
 
 #[inline(always)]
 fn try_handle_sync_inner(
-    buf: &[u8],
     fq: &super::FastQuery,
     ctx: &QueryContext,
     recursion_allowed: bool,
@@ -547,6 +546,7 @@ fn udp_worker_count() -> usize {
 mod tests {
     use super::*;
     use crate::dnssec::lab::LabBuilder;
+    use crate::protocol::message::Message;
     use crate::protocol::name::DnsName;
     use crate::protocol::record::RecordType;
     use crate::resolver::transport::{QueryFlags, build_query};
