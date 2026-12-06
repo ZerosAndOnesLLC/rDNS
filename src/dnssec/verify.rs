@@ -343,7 +343,7 @@ mod tests {
 
     #[test]
     fn each_algorithm_verifies() {
-        for alg in [KeyAlg::EcdsaP256, KeyAlg::Ed25519, KeyAlg::RsaSha256] {
+        for alg in KeyAlg::ALL {
             let key = LabKey::generate(alg, false);
             let rr = a("x.example.test", 2, 300);
             let sig = sign(&key, "example.test", &[&rr], NOW - 10, NOW + 3600);

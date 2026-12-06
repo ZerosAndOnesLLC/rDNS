@@ -369,7 +369,7 @@ impl Resolver {
 
         // Ignore SHA-1 digests when a stronger one is present (RFC 4509 §3)
         // — one for an algorithm we can validate: a SHA-256 DS for an
-        // unsupported algorithm (e.g. Ed448 mid-rollover) must not knock
+        // unsupported algorithm (e.g. a GOST key mid-rollover) must not knock
         // out the only usable path (review C11).
         let strong = ds_set.iter().any(|d| {
             d.algorithm.is_supported(allow_sha1)
