@@ -2,7 +2,7 @@ name: crates.io
 
 # Manually publishes rdns-server to crates.io for an existing release tag:
 #
-#   gh workflow run crates-io.yml -f tag=v1.19.0
+#   gh workflow run crates-io.yml -f tag=vX.Y.Z
 #
 # crates.io publishes are permanent (a version can only be yanked, never
 # replaced), so this never runs automatically.
@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish, e.g. v1.19.0"
+        description: "Release tag to publish, e.g. vX.Y.Z"
         required: true
       dry_run:
         description: "Package and verify only, don't upload"

@@ -3,15 +3,16 @@ name: Release
 # Builds release tarballs for every supported platform and attaches them to the
 # GitHub release for the tag.
 #
-#   gh release create v1.19.0 --prerelease --title "rDNS v1.19.0" --notes "..."
+#   gh release create vX.Y.Z --prerelease --title "rDNS vX.Y.Z" --notes "..."
 #     -> this workflow uploads the binaries to that release.
-#   git tag -a v1.19.0 -m "rDNS 1.19.0" && git push origin v1.19.0
+#   git tag -a vX.Y.Z -m "rDNS X.Y.Z" && git push origin vX.Y.Z
 #     -> this workflow creates the release as a PRE-RELEASE (notes taken from
 #        CHANGELOG.md) and uploads the binaries.
 #
 # Promote a tested pre-release with:
-#   gh release edit v1.19.0 --prerelease=false --latest
-# Promotion fires publish.yml (GHCR image + crates.io).
+#   gh release edit vX.Y.Z --prerelease=false --latest
+# Promotion fires publish.yml (GHCR image only). crates.io is published
+# separately and manually: gh workflow run crates-io.yml -f tag=vX.Y.Z
 
 on:
   push:
@@ -19,7 +20,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to (re)build, e.g. v1.19.0"
+        description: "Existing tag to (re)build, e.g. vX.Y.Z"
         required: true
 
 permissions:
