@@ -284,11 +284,11 @@ Cutting a release:
 
 ```bash
 # bump version in Cargo.toml + CHANGELOG.md, commit, then:
-git tag -a v1.19.0 -m "rDNS 1.19.0" && git push origin v1.19.0
+git tag -a v1.20.0 -m "rDNS 1.20.0" && git push origin v1.20.0
 # ...CI builds and creates the pre-release. After testing, promote it:
-gh release edit v1.19.0 --prerelease=false --latest
+gh release edit v1.20.0 --prerelease=false --latest
 # Publish to crates.io when you're ready (separate, manual):
-gh workflow run crates-io.yml -f tag=v1.19.0
+gh workflow run crates-io.yml -f tag=v1.20.0
 ```
 
 `freebsd/build-local.sh` and `freebsd/release.sh` still work for manual builds.

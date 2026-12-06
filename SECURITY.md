@@ -7,8 +7,8 @@ upgrade to receive patches.
 
 | Version | Supported |
 |---------|-----------|
-| 1.19.x  | ✅        |
-| < 1.19  | ❌        |
+| 1.20.x  | ✅        |
+| < 1.20  | ❌        |
 
 ## Reporting a Vulnerability
 

@@ -6,6 +6,8 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+## [1.20.0] - 2026-12-06
+
 ### Security
 - **DNSSEC validation was advertised but never performed**
   ([GHSA-wgf7-v5qj-7wmc](https://github.com/ZerosAndOnesLLC/rDNS/security/advisories/GHSA-wgf7-v5qj-7wmc)).
