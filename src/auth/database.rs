@@ -58,11 +58,9 @@ mod inner {
             for zone_row in &zones {
                 match self.load_zone(zone_row).await {
                     Ok(zone) => {
-                        let record_count: usize =
-                            zone.rrsets.values().map(|rs| rs.records.len()).sum();
                         tracing::info!(
                             zone = %zone_row.name,
-                            records = record_count,
+                            records = zone.record_count(),
                             "Loaded zone from database"
                         );
                         self.catalog.insert(zone);

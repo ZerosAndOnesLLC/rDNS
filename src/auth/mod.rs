@@ -3,6 +3,7 @@ pub mod catalog;
 #[cfg(feature = "postgres")]
 pub mod database;
 pub mod engine;
+mod name_key;
 #[allow(dead_code)]
 pub mod zone;
 pub mod zone_parser;

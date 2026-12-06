@@ -1,4 +1,5 @@
 use super::catalog::ZoneCatalog;
+use super::zone::{RRSet, Zone};
 use crate::protocol::header::Header;
 use crate::protocol::message::Message;
 use crate::protocol::name::DnsName;
@@ -28,12 +29,20 @@ impl AuthEngine {
 
     /// Process an authoritative query.
     pub fn query(&self, name: &DnsName, rtype: RecordType, rclass: RecordClass) -> AuthResult {
-        // Find the authoritative zone for this name
-        let zone = match self.catalog.find_zone(name) {
-            Some(z) => z,
-            None => return AuthResult::NotAuthoritative,
-        };
+        // Find the authoritative zone for this name; answer while borrowing
+        // it from the published snapshot (no copy of the zone).
+        self.catalog
+            .with_zone(name, |zone| self.query_zone(zone, name, rtype, rclass))
+            .unwrap_or(AuthResult::NotAuthoritative)
+    }
 
+    fn query_zone(
+        &self,
+        zone: &Zone,
+        name: &DnsName,
+        rtype: RecordType,
+        rclass: RecordClass,
+    ) -> AuthResult {
         // Verify the name is within the zone
         if !zone.contains_name(name) {
             return AuthResult::NotAuthoritative;
@@ -41,13 +50,13 @@ impl AuthEngine {
 
         // Check for delegation (NS records at a point between zone apex and query name)
         if let Some(ns_rrset) = zone.find_delegation(name) {
-            return AuthResult::Answer(self.build_referral(name, rtype, rclass, ns_rrset, &zone));
+            return AuthResult::Answer(self.build_referral(name, rtype, rclass, ns_rrset, zone));
         }
 
         // RFC 8482: respond to ANY queries with a minimal synthesized HINFO
         // ("RFC8482"/""). Avoids amplification and resists DNS-walk reconnaissance.
         if rtype == RecordType::ANY {
-            return AuthResult::Answer(self.build_rfc8482(name, rclass, &zone));
+            return AuthResult::Answer(self.build_rfc8482(name, rclass, zone));
         }
 
         // Look up exact match
@@ -57,7 +66,7 @@ impl AuthEngine {
                 rtype,
                 rclass,
                 rrset.records.clone(),
-                &zone,
+                zone,
             ));
         }
 
@@ -70,17 +79,17 @@ impl AuthEngine {
                 rtype,
                 rclass,
                 cname_rrset.records.clone(),
-                &zone,
+                zone,
             ));
         }
 
         // Check if name exists but no records of the requested type (NODATA)
         if zone.name_exists(name) {
-            return AuthResult::Answer(self.build_nodata(name, rtype, rclass, &zone));
+            return AuthResult::Answer(self.build_nodata(name, rtype, rclass, zone));
         }
 
         // Check for wildcard match
-        if let Some((wildcard_rrset, _wildcard_name)) = zone.find_wildcard(name, rtype) {
+        if let Some(wildcard_rrset) = zone.find_wildcard(name, rtype) {
             if wildcard_rrset.rtype == rtype || rtype == RecordType::CNAME {
                 // Synthesize records with the queried name
                 let synthesized: Vec<ResourceRecord> = wildcard_rrset
@@ -99,16 +108,16 @@ impl AuthEngine {
                     rtype,
                     rclass,
                     synthesized,
-                    &zone,
+                    zone,
                 ));
             } else {
                 // Wildcard exists but not for this type -- NODATA
-                return AuthResult::Answer(self.build_nodata(name, rtype, rclass, &zone));
+                return AuthResult::Answer(self.build_nodata(name, rtype, rclass, zone));
             }
         }
 
         // NXDOMAIN — name does not exist
-        AuthResult::Answer(self.build_nxdomain(name, rtype, rclass, &zone))
+        AuthResult::Answer(self.build_nxdomain(name, rtype, rclass, zone))
     }
 
     fn build_answer(
@@ -117,7 +126,7 @@ impl AuthEngine {
         rtype: RecordType,
         rclass: RecordClass,
         answers: Vec<ResourceRecord>,
-        zone: &crate::auth::zone::Zone,
+        zone: &Zone,
     ) -> Message {
         let mut authority = Vec::new();
         // Include NS records in authority section
@@ -159,7 +168,7 @@ impl AuthEngine {
         name: &DnsName,
         rtype: RecordType,
         rclass: RecordClass,
-        zone: &crate::auth::zone::Zone,
+        zone: &Zone,
     ) -> Message {
         Message {
             header: Header {
@@ -195,7 +204,7 @@ impl AuthEngine {
         name: &DnsName,
         rtype: RecordType,
         rclass: RecordClass,
-        zone: &crate::auth::zone::Zone,
+        zone: &Zone,
     ) -> Message {
         Message {
             header: Header {
@@ -226,12 +235,7 @@ impl AuthEngine {
         }
     }
 
-    fn build_rfc8482(
-        &self,
-        name: &DnsName,
-        rclass: RecordClass,
-        zone: &crate::auth::zone::Zone,
-    ) -> Message {
+    fn build_rfc8482(&self, name: &DnsName, rclass: RecordClass, zone: &Zone) -> Message {
         let hinfo = ResourceRecord {
             name: name.clone(),
             rtype: RecordType::HINFO,
@@ -276,8 +280,8 @@ impl AuthEngine {
         name: &DnsName,
         rtype: RecordType,
         rclass: RecordClass,
-        ns_rrset: &crate::auth::zone::RRSet,
-        zone: &crate::auth::zone::Zone,
+        ns_rrset: &RRSet,
+        zone: &Zone,
     ) -> Message {
         let mut additional = Vec::new();
 
@@ -487,8 +491,8 @@ ns2 IN  A   192.0.2.2
     // ---- Phase 4: per-record-type query path coverage ----
 
     fn full_test_engine() -> AuthEngine {
-        use crate::auth::zone::Zone;
         use crate::protocol::rdata::{CaaData, SoaData, SrvData, SvcbData};
+        use Zone;
 
         let origin = DnsName::from_str("example.com").unwrap();
         let soa = SoaData {
