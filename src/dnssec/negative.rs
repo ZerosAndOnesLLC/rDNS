@@ -46,9 +46,7 @@ pub struct Denial<'a> {
 
 /// `*.<name>`, or `None` if that would be too long.
 pub fn wildcard_of(name: &DnsName) -> Option<DnsName> {
-    let mut labels = vec![b"*".to_vec()];
-    labels.extend(name.labels().iter().cloned());
-    DnsName::from_labels(&labels).ok()
+    name.prepend(b"*").ok()
 }
 
 /// Whether a record whose type bitmap is `types` proves that its owner has

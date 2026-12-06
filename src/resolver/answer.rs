@@ -54,9 +54,7 @@ pub(super) fn dname_substitute(
         return None;
     }
     let keep = name.label_count() - owner.label_count();
-    let mut labels: Vec<Vec<u8>> = name.labels()[..keep].to_vec();
-    labels.extend(target.labels().iter().cloned());
-    DnsName::from_labels(&labels).ok()
+    name.replace_suffix(keep, target).ok()
 }
 
 /// The names on the CNAME / DNAME chain that starts at `qname` in an

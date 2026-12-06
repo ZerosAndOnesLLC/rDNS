@@ -7,20 +7,27 @@
 /// [`DnsName::decode_preserving_case`], which exists for rdata names that are
 /// not lowercased in DNSSEC canonical form (RFC 4034 §6.2), e.g. SVCB/HTTPS
 /// targets.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DnsName {
-    /// Labels in order: ["www", "example", "com"] for "www.example.com."
-    labels: Vec<Vec<u8>>,
+    /// The labels in wire form, root byte excluded: `[len][octets]...` —
+    /// "www.example.com." is `\x03www\x07example\x03com`. One allocation
+    /// per name (P23), and a label-aligned suffix is a contiguous slice.
+    wire: Box<[u8]>,
+    /// Number of labels (at most 127).
+    count: u8,
+}
+
+impl std::fmt::Debug for DnsName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DnsName({:?})", self.to_dotted())
+    }
 }
 
 impl PartialEq for DnsName {
     fn eq(&self, other: &Self) -> bool {
-        self.labels.len() == other.labels.len()
-            && self
-                .labels
-                .iter()
-                .zip(&other.labels)
-                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        // Length bytes are at most 63, below b'A', so case-folding the whole
+        // buffer only touches label octets.
+        self.count == other.count && self.wire.eq_ignore_ascii_case(&other.wire)
     }
 }
 
@@ -28,18 +35,111 @@ impl Eq for DnsName {}
 
 impl std::hash::Hash for DnsName {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        // Hash the lowercased wire form, one write per label (labels are
-        // at most 63 bytes, so the stack buffer always fits).
-        let mut lower = [0u8; 64];
-        for label in &self.labels {
-            let n = label.len().min(63);
-            lower[0] = n as u8;
-            for (dst, src) in lower[1..=n].iter_mut().zip(label.iter()) {
-                *dst = src.to_ascii_lowercase();
-            }
-            state.write(&lower[..=n]);
+        // The lowercased wire form in one write (at most 254 bytes).
+        let mut lower = [0u8; 255];
+        let n = self.wire.len();
+        for (dst, src) in lower[..n].iter_mut().zip(self.wire.iter()) {
+            *dst = src.to_ascii_lowercase();
         }
+        state.write(&lower[..n]);
         state.write_u8(0);
+    }
+}
+
+/// A view of a name's labels, leftmost first: indexable, iterable, and
+/// sliceable into label-aligned suffixes without allocating.
+#[derive(Clone, Copy)]
+pub struct Labels<'a> {
+    wire: &'a [u8],
+    /// Offset of each label's length byte in `wire`.
+    starts: [u8; 128],
+    /// The view covers labels `first..end`.
+    first: u8,
+    end: u8,
+}
+
+impl<'a> Labels<'a> {
+    fn new(wire: &'a [u8], count: u8) -> Self {
+        let mut starts = [0u8; 128];
+        let mut pos = 0usize;
+        for slot in starts.iter_mut().take(count as usize) {
+            *slot = pos as u8;
+            pos += 1 + wire[pos] as usize;
+        }
+        Self {
+            wire,
+            starts,
+            first: 0,
+            end: count,
+        }
+    }
+
+    /// Number of labels in the view.
+    pub fn len(&self) -> usize {
+        (self.end - self.first) as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.first == self.end
+    }
+
+    /// Label `i` of the view.
+    pub fn get(&self, i: usize) -> Option<&'a [u8]> {
+        (i < self.len()).then(|| {
+            let start = self.starts[self.first as usize + i] as usize;
+            let len = self.wire[start] as usize;
+            &self.wire[start + 1..start + 1 + len]
+        })
+    }
+
+    pub fn first(&self) -> Option<&'a [u8]> {
+        self.get(0)
+    }
+
+    pub fn last(&self) -> Option<&'a [u8]> {
+        self.len().checked_sub(1).and_then(|i| self.get(i))
+    }
+
+    /// The labels from `i` on (a suffix of the name; empty if `i` is past
+    /// the end).
+    pub fn suffix(&self, i: usize) -> Self {
+        Self {
+            first: (self.first as usize + i.min(self.len())) as u8,
+            ..*self
+        }
+    }
+
+    /// The wire form of the view's labels, root byte excluded. Views only
+    /// ever drop leading labels, so this is the tail of the name's buffer.
+    pub fn wire(&self) -> &'a [u8] {
+        if self.is_empty() {
+            return &[];
+        }
+        &self.wire[self.starts[self.first as usize] as usize..]
+    }
+
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &'a [u8]> + ExactSizeIterator + '_ {
+        (0..self.len()).map(move |i| self.get(i).expect("in range"))
+    }
+
+    /// The labels as owned vectors (for building new names).
+    pub fn to_vecs(self) -> Vec<Vec<u8>> {
+        self.iter().map(<[u8]>::to_vec).collect()
+    }
+}
+
+impl std::ops::Index<usize> for Labels<'_> {
+    type Output = [u8];
+    fn index(&self, i: usize) -> &[u8] {
+        self.get(i).expect("label index out of range")
+    }
+}
+
+impl std::fmt::Debug for Labels<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.iter().map(String::from_utf8_lossy))
+            .finish()
     }
 }
 
@@ -75,40 +175,121 @@ const MAX_POINTERS: usize = 16;
 /// as compression targets.
 pub const MAX_COMPRESSION_OFFSET: u16 = 0x3FFF;
 
-/// Compression state threaded through a single message encode. Maps a
-/// label suffix (exact bytes) to the byte offset where that suffix begins
-/// in the output buffer. Use `CompressionMap::default()` at the start of
-/// every message encode — never reuse across messages.
-pub type CompressionMap =
-    std::collections::HashMap<Vec<Vec<u8>>, u16, crate::fasthash::FxBuildHasher>;
+/// Compression state threaded through a single message encode: where each
+/// label suffix already written begins in the output buffer. Keyed by a
+/// 64-bit hash of the suffix's exact wire bytes — no owned keys, so
+/// recording a suffix allocates nothing (P24). A candidate is always
+/// checked against the bytes actually in the buffer before a pointer is
+/// emitted, so a hash collision can only cost compression, never
+/// correctness. Use `CompressionMap::default()` per message encode — never
+/// reuse across messages.
+#[derive(Default)]
+pub struct CompressionMap {
+    offsets: std::collections::HashMap<u64, u16, crate::fasthash::FxBuildHasher>,
+}
 
-fn check_lengths(labels: &[Vec<u8>]) -> Result<(), NameError> {
+impl CompressionMap {
+    fn key(suffix_wire: &[u8]) -> u64 {
+        use std::hash::Hasher;
+        let mut h = crate::fasthash::FxHasher::default();
+        h.write(suffix_wire);
+        h.write_usize(suffix_wire.len());
+        h.finish()
+    }
+
+    /// Where `suffix_wire` (label-aligned, root byte excluded) was written,
+    /// if it was and `buf` really holds it there.
+    fn find(&self, buf: &[u8], suffix_wire: &[u8]) -> Option<u16> {
+        let off = *self.offsets.get(&Self::key(suffix_wire))?;
+        name_at_equals(buf, off as usize, suffix_wire).then_some(off)
+    }
+
+    fn record(&mut self, suffix_wire: &[u8], offset: u16) {
+        self.offsets.entry(Self::key(suffix_wire)).or_insert(offset);
+    }
+
+    /// Number of recorded suffixes.
+    pub fn len(&self) -> usize {
+        self.offsets.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.offsets.is_empty()
+    }
+}
+
+/// Whether the (possibly compressed) name at `off` in `buf` is exactly
+/// the labels `wire` followed by the root.
+fn name_at_equals(buf: &[u8], mut off: usize, mut wire: &[u8]) -> bool {
+    let mut pointers = 0;
+    loop {
+        let Some(&len) = buf.get(off) else {
+            return false;
+        };
+        if len & 0xC0 == 0xC0 {
+            let Some(&lo) = buf.get(off + 1) else {
+                return false;
+            };
+            pointers += 1;
+            if pointers > MAX_POINTERS {
+                return false;
+            }
+            off = ((len as usize & 0x3F) << 8) | lo as usize;
+            continue;
+        }
+        if len == 0 {
+            return wire.is_empty();
+        }
+        let n = 1 + len as usize;
+        if wire.len() < n || buf.get(off..off + n) != Some(&wire[..n]) {
+            return false;
+        }
+        wire = &wire[n..];
+        off += n;
+    }
+}
+
+/// Build the stored form from labels, validating lengths.
+fn build<L: AsRef<[u8]>>(
+    labels: impl Iterator<Item = L>,
+    lowercase: bool,
+) -> Result<DnsName, NameError> {
+    let mut wire = Vec::with_capacity(32);
+    let mut count = 0usize;
     for label in labels {
+        let label = label.as_ref();
         if label.len() > 63 {
             return Err(NameError::LabelTooLong(label.len()));
         }
+        wire.push(label.len() as u8);
+        if lowercase {
+            wire.extend(label.iter().map(u8::to_ascii_lowercase));
+        } else {
+            wire.extend_from_slice(label);
+        }
+        count += 1;
     }
-    let wire_len: usize = labels.iter().map(|l| 1 + l.len()).sum::<usize>() + 1;
-    if wire_len > 255 {
-        return Err(NameError::NameTooLong(wire_len));
+    if wire.len() + 1 > 255 {
+        return Err(NameError::NameTooLong(wire.len() + 1));
     }
-    Ok(())
+    Ok(DnsName {
+        wire: wire.into_boxed_slice(),
+        count: count as u8,
+    })
 }
 
 impl DnsName {
     /// Create a root name (empty label list, represents ".").
     pub fn root() -> Self {
-        Self { labels: Vec::new() }
+        Self {
+            wire: Box::default(),
+            count: 0,
+        }
     }
 
     /// Create a name from a slice of labels (raw octets) with validation.
     pub fn from_labels<L: AsRef<[u8]>>(labels: &[L]) -> Result<Self, NameError> {
-        let normalized: Vec<Vec<u8>> = labels
-            .iter()
-            .map(|l| l.as_ref().to_ascii_lowercase())
-            .collect();
-        check_lengths(&normalized)?;
-        Ok(Self { labels: normalized })
+        build(labels.iter(), true)
     }
 
     /// Create a name from presentation format (e.g., "www.example.com" or
@@ -120,7 +301,7 @@ impl DnsName {
             return Ok(Self::root());
         }
         let bytes = s.as_bytes();
-        let mut labels = Vec::new();
+        let mut labels: Vec<Vec<u8>> = Vec::new();
         let mut cur = Vec::new();
         let mut i = 0;
         while i < bytes.len() {
@@ -160,11 +341,7 @@ impl DnsName {
         if !cur.is_empty() {
             labels.push(cur);
         }
-        for label in &mut labels {
-            label.make_ascii_lowercase();
-        }
-        check_lengths(&labels)?;
-        Ok(Self { labels })
+        build(labels.iter(), true)
     }
 
     /// Decode a domain name from DNS wire format, handling compression pointers.
@@ -185,11 +362,11 @@ impl DnsName {
         offset: usize,
         lowercase: bool,
     ) -> Result<(Self, usize), NameError> {
-        let mut labels = Vec::new();
+        let mut wire: Vec<u8> = Vec::with_capacity(32);
+        let mut count = 0usize;
         let mut pos = offset;
         let mut bytes_consumed = None; // Track where we first jumped
         let mut pointer_count = 0;
-        let mut wire_len: usize = 0; // Track total wire-format name length (C6)
 
         loop {
             if pos >= buf.len() {
@@ -200,7 +377,6 @@ impl DnsName {
 
             // Root label (end of name)
             if len_byte == 0 {
-                wire_len += 1; // root label byte
                 if bytes_consumed.is_none() {
                     bytes_consumed = Some(pos + 1 - offset);
                 }
@@ -245,20 +421,21 @@ impl DnsName {
                 return Err(NameError::UnexpectedEnd);
             }
 
-            wire_len += 1 + label_len; // length byte + label data
-
-            let mut label = buf[label_start..label_end].to_vec();
-            if lowercase {
-                label.make_ascii_lowercase();
+            // Validate total wire-format length as we go (RFC 1035: max
+            // 255 bytes including the root byte).
+            if wire.len() + 1 + label_len + 1 > 255 {
+                return Err(NameError::NameTooLong(wire.len() + 1 + label_len + 1));
             }
 
-            labels.push(label);
+            wire.push(len_byte);
+            let label = &buf[label_start..label_end];
+            if lowercase {
+                wire.extend(label.iter().map(u8::to_ascii_lowercase));
+            } else {
+                wire.extend_from_slice(label);
+            }
+            count += 1;
             pos = label_end;
-        }
-
-        // Validate total wire-format name length (RFC 1035: max 255 bytes)
-        if wire_len > 255 {
-            return Err(NameError::NameTooLong(wire_len));
         }
 
         // `unwrap_or_else` so the fallback expression is only evaluated in
@@ -267,32 +444,33 @@ impl DnsName {
         // would panic with underflow even though the Some branch makes
         // the fallback logically unreachable.
         let consumed = bytes_consumed.unwrap_or_else(|| pos + 1 - offset);
-        Ok((Self { labels }, consumed))
+        Ok((
+            Self {
+                wire: wire.into_boxed_slice(),
+                count: count as u8,
+            },
+            consumed,
+        ))
     }
 
     /// Encode this name in DNS wire format (without compression).
     pub fn encode(&self, buf: &mut Vec<u8>) {
-        for label in &self.labels {
-            buf.push(label.len() as u8);
-            buf.extend_from_slice(label);
-        }
+        buf.extend_from_slice(&self.wire);
         buf.push(0); // Root label
     }
 
     /// Encode this name uncompressed with every label lowercased: the DNSSEC
     /// canonical wire form (RFC 4034 §6.2).
     pub fn encode_canonical(&self, buf: &mut Vec<u8>) {
-        for label in &self.labels {
-            buf.push(label.len() as u8);
-            buf.extend(label.iter().map(u8::to_ascii_lowercase));
-        }
+        buf.extend(self.wire.iter().map(u8::to_ascii_lowercase));
         buf.push(0);
     }
 
     /// Encode this name with RFC 1035 §4.1.4 label compression, consulting
     /// and updating `map`. Suffixes of this name that already appear in
-    /// `map` become 2-byte back-pointers; every new prefix-suffix encoded
-    /// below offset 0x4000 is recorded for later names to reuse.
+    /// the buffer become 2-byte back-pointers; every new suffix encoded
+    /// below offset 0x4000 is recorded for later names to reuse. Suffixes
+    /// match on exact bytes.
     ///
     /// Rules enforced:
     /// - Root label is always emitted as a single 0 byte (never a pointer).
@@ -300,38 +478,32 @@ impl DnsName {
     /// - Suffixes whose starting byte would be ≥ 0x4000 are not recorded,
     ///   so later names never form unreachable pointers.
     pub fn encode_compressed(&self, buf: &mut Vec<u8>, map: &mut CompressionMap) {
-        if self.labels.is_empty() {
+        if self.count == 0 {
             buf.push(0);
             return;
         }
+        let labels = self.labels();
 
-        // Find the longest suffix (starting at some label index) that has
-        // already been written to the buffer — we'll emit a pointer at
-        // that boundary. Scan left-to-right so the first hit is the
-        // longest (most labels = longest match).
-        let mut match_idx = self.labels.len();
+        // The longest suffix already written: scan left to right, so the
+        // first hit is the longest.
+        let mut match_idx = labels.len();
         let mut match_offset: Option<u16> = None;
-        for i in 0..self.labels.len() {
-            // Probe with a borrowed `&[Vec<u8>]` — `Vec<T>: Borrow<[T]>`,
-            // so no throwaway allocation per label (this ran for every label of
-            // every name in every response).
-            if let Some(&off) = map.get(&self.labels[i..]) {
+        for i in 0..labels.len() {
+            if let Some(off) = map.find(buf, labels.suffix(i).wire()) {
                 match_idx = i;
                 match_offset = Some(off);
                 break;
             }
         }
 
-        // Emit labels[0..match_idx] uncompressed. Each time we're about to
-        // write a label at offset `here`, record the suffix rooted there
-        // so a later name can compress against it (unless we're past the
-        // 14-bit ceiling).
+        // Emit labels[0..match_idx] uncompressed, recording the suffix
+        // rooted at each one (unless past the 14-bit ceiling).
         for i in 0..match_idx {
             let here = buf.len();
             if here <= MAX_COMPRESSION_OFFSET as usize {
-                map.insert(self.labels[i..].to_vec(), here as u16);
+                map.record(labels.suffix(i).wire(), here as u16);
             }
-            let label = &self.labels[i];
+            let label = &labels[i];
             buf.push(label.len() as u8);
             buf.extend_from_slice(label);
         }
@@ -347,7 +519,14 @@ impl DnsName {
 
     /// Wire-format length of this name (uncompressed).
     pub fn wire_len(&self) -> usize {
-        self.labels.iter().map(|l| 1 + l.len()).sum::<usize>() + 1
+        self.wire.len() + 1
+    }
+
+    /// The labels in wire form, root byte excluded (`\x03www\x07example...`).
+    /// Lowercase unless this name came from
+    /// [`DnsName::decode_preserving_case`].
+    pub fn wire_labels(&self) -> &[u8] {
+        &self.wire
     }
 
     /// Return the presentation form (e.g., "www.example.com."), lowercased.
@@ -356,11 +535,11 @@ impl DnsName {
     /// not valid UTF-8 are written as `\DDD` (RFC 1035 §5.1), so
     /// `from_str(to_dotted(n)) == n` for every name.
     pub fn to_dotted(&self) -> String {
-        if self.labels.is_empty() {
+        if self.count == 0 {
             return ".".to_string();
         }
         let mut s = String::with_capacity(self.wire_len());
-        for label in &self.labels {
+        for label in self.labels().iter() {
             match std::str::from_utf8(label) {
                 Ok(text) => {
                     for c in text.chars() {
@@ -388,47 +567,77 @@ impl DnsName {
 
     /// Number of labels (not counting root).
     pub fn label_count(&self) -> usize {
-        self.labels.len()
+        self.count as usize
     }
 
     /// Check if this name is the root.
     pub fn is_root(&self) -> bool {
-        self.labels.is_empty()
+        self.count == 0
     }
 
-    /// Get labels slice (raw octets; lowercase unless this name came from
+    /// The labels (raw octets; lowercase unless this name came from
     /// [`DnsName::decode_preserving_case`]).
-    pub fn labels(&self) -> &[Vec<u8>] {
-        &self.labels
+    pub fn labels(&self) -> Labels<'_> {
+        Labels::new(&self.wire, self.count)
+    }
+
+    /// Byte offset in `wire` where label `i` starts (`wire.len()` for
+    /// `i == count`).
+    fn label_start(&self, i: usize) -> usize {
+        let mut pos = 0;
+        for _ in 0..i {
+            pos += 1 + self.wire[pos] as usize;
+        }
+        pos
     }
 
     /// Check if this name is a subdomain of (or equal to) the given parent name.
     /// e.g., "www.example.com" is a subdomain of "example.com".
     pub fn is_subdomain_of(&self, parent: &DnsName) -> bool {
-        if parent.labels.len() > self.labels.len() {
+        if parent.count > self.count {
             return false;
         }
-        // Compare from the right (TLD end)
-        let offset = self.labels.len() - parent.labels.len();
-        self.labels[offset..]
-            .iter()
-            .zip(&parent.labels)
-            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        let start = self.label_start((self.count - parent.count) as usize);
+        self.wire[start..].eq_ignore_ascii_case(&parent.wire)
     }
 
     /// A copy of this name with every label lowercased — the DNSSEC
     /// canonical form of a name (RFC 4034 §6.2).
     pub fn to_lowercase(&self) -> Self {
         Self {
-            labels: self.labels.iter().map(|l| l.to_ascii_lowercase()).collect(),
+            wire: self.wire.to_ascii_lowercase().into_boxed_slice(),
+            count: self.count,
         }
+    }
+
+    /// `<label>.<self>`, e.g. the wildcard `*.example.com` from
+    /// `example.com` (lowercased, like every constructor).
+    pub fn prepend(&self, label: &[u8]) -> Result<Self, NameError> {
+        let labels = self.labels();
+        build(std::iter::once(label).chain(labels.iter()), true)
+    }
+
+    /// The first `keep` labels of this name followed by `suffix` — the
+    /// DNAME substitution of the remaining labels (RFC 6672 §2.2).
+    /// Lowercased, like every constructor.
+    pub fn replace_suffix(&self, keep: usize, suffix: &DnsName) -> Result<Self, NameError> {
+        let labels = self.labels();
+        let suffix_labels = suffix.labels();
+        build(
+            labels
+                .iter()
+                .take(keep.min(labels.len()))
+                .chain(suffix_labels.iter()),
+            true,
+        )
     }
 
     /// The name with the leftmost `n` labels removed, or `None` if it has
     /// fewer than `n` labels.
     pub fn trim_left(&self, n: usize) -> Option<Self> {
-        (n <= self.labels.len()).then(|| Self {
-            labels: self.labels[n..].to_vec(),
+        (n <= self.count as usize).then(|| Self {
+            wire: self.wire[self.label_start(n)..].into(),
+            count: self.count - n as u8,
         })
     }
 }
@@ -459,8 +668,8 @@ mod tests {
     fn test_name_from_str() {
         let name = DnsName::from_str("www.example.com").unwrap();
         assert_eq!(
-            name.labels(),
-            &[b"www".to_vec(), b"example".to_vec(), b"com".to_vec()]
+            name.labels().to_vecs(),
+            [b"www".to_vec(), b"example".to_vec(), b"com".to_vec()]
         );
         assert_eq!(name.to_dotted(), "www.example.com.");
     }
@@ -469,8 +678,8 @@ mod tests {
     fn test_name_from_str_trailing_dot() {
         let name = DnsName::from_str("www.example.com.").unwrap();
         assert_eq!(
-            name.labels(),
-            &[b"www".to_vec(), b"example".to_vec(), b"com".to_vec()]
+            name.labels().to_vecs(),
+            [b"www".to_vec(), b"example".to_vec(), b"com".to_vec()]
         );
     }
 
@@ -524,8 +733,8 @@ mod tests {
     fn test_name_case_insensitive() {
         let name = DnsName::from_str("WWW.Example.COM").unwrap();
         assert_eq!(
-            name.labels(),
-            &[b"www".to_vec(), b"example".to_vec(), b"com".to_vec()]
+            name.labels().to_vecs(),
+            [b"www".to_vec(), b"example".to_vec(), b"com".to_vec()]
         );
     }
 
@@ -543,12 +752,19 @@ mod tests {
         let mut buf = Vec::new();
         name.encode_compressed(&mut buf, &mut map);
         assert_eq!(buf, b"\x07example\x03com\x00");
-        // Suffixes recorded for later reuse.
-        assert_eq!(
-            map.get(&vec![b"example".to_vec(), b"com".to_vec()]),
-            Some(&0)
-        );
-        assert_eq!(map.get(&vec![b"com".to_vec()]), Some(&8));
+        // Both suffixes recorded for later reuse: a name ending in each
+        // compresses to a pointer at its offset.
+        assert_eq!(map.len(), 2);
+        let mut buf2 = buf.clone();
+        DnsName::from_str("com")
+            .unwrap()
+            .encode_compressed(&mut buf2, &mut map);
+        assert_eq!(&buf2[buf.len()..], &[0xC0, 8]);
+        let mut buf3 = buf.clone();
+        DnsName::from_str("example.com")
+            .unwrap()
+            .encode_compressed(&mut buf3, &mut map);
+        assert_eq!(&buf3[buf.len()..], &[0xC0, 0]);
     }
 
     #[test]
@@ -695,12 +911,15 @@ mod tests {
         let mut out = Vec::new();
         kept.encode(&mut out);
         assert_eq!(out, buf);
-        assert_eq!(lower.labels()[0], b"www");
+        assert_eq!(&lower.labels()[0], b"www");
         // ...but equal and hashing alike.
         assert_eq!(kept, lower);
         let h = BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default();
         assert_eq!(h.hash_one(&kept), h.hash_one(&lower));
-        assert_eq!(kept.to_lowercase().labels(), lower.labels());
+        assert_eq!(
+            kept.to_lowercase().labels().to_vecs(),
+            lower.labels().to_vecs()
+        );
         assert_eq!(kept.to_dotted(), "www.example.com.");
         assert!(kept.is_subdomain_of(&DnsName::from_str("example.com").unwrap()));
     }
@@ -711,5 +930,103 @@ mod tests {
         assert_eq!(name.trim_left(2).unwrap().to_dotted(), "example.com.");
         assert!(name.trim_left(4).unwrap().is_root());
         assert!(name.trim_left(5).is_none());
+    }
+
+    #[test]
+    fn flat_name_is_small_and_one_allocation() {
+        // Box<[u8]> + label count: no per-label heap vectors (P23).
+        assert!(std::mem::size_of::<DnsName>() <= 24);
+        let n = DnsName::from_str("a.b.example.com").unwrap();
+        assert_eq!(n.wire_labels(), b"\x01a\x01b\x07example\x03com");
+        assert_eq!(n.wire_len(), n.wire_labels().len() + 1);
+    }
+
+    #[test]
+    fn labels_view_suffix_and_wire() {
+        let n = DnsName::from_str("www.example.com").unwrap();
+        let l = n.labels();
+        assert_eq!(l.len(), 3);
+        assert_eq!(l.first(), Some(&b"www"[..]));
+        assert_eq!(l.last(), Some(&b"com"[..]));
+        assert_eq!(l.iter().next_back(), Some(&b"com"[..]));
+        assert_eq!(l.suffix(1).wire(), b"\x07example\x03com");
+        assert_eq!(l.suffix(1).len(), 2);
+        assert_eq!(&l.suffix(1)[0], b"example");
+        assert!(l.suffix(3).is_empty());
+        assert_eq!(l.suffix(3).wire(), b"");
+        assert!(l.suffix(9).is_empty());
+        assert!(DnsName::root().labels().is_empty());
+        // Every suffix view is a subdomain relation the name agrees with.
+        for i in 0..=3 {
+            let tail = n.trim_left(i).unwrap();
+            assert_eq!(tail.wire_labels(), l.suffix(i).wire());
+            assert!(n.is_subdomain_of(&tail));
+        }
+    }
+
+    #[test]
+    fn subdomain_respects_label_boundaries() {
+        let n = |s: &str| DnsName::from_str(s).unwrap();
+        assert!(n("a.example.com").is_subdomain_of(&n("EXAMPLE.com")));
+        assert!(!n("notexample.com").is_subdomain_of(&n("example.com")));
+        assert!(!n("com").is_subdomain_of(&n("example.com")));
+        assert!(n("anything").is_subdomain_of(&DnsName::root()));
+        // A label whose bytes look like a length+label tail must not match.
+        let tricky = DnsName::from_labels(&[&b"x\x07example"[..], b"com"]).unwrap();
+        assert!(!tricky.is_subdomain_of(&n("example.com")));
+    }
+
+    #[test]
+    fn prepend_and_replace_suffix() {
+        let n = |s: &str| DnsName::from_str(s).unwrap();
+        assert_eq!(n("example.com").prepend(b"*").unwrap(), n("*.example.com"));
+        assert_eq!(
+            n("a.b.old.example")
+                .replace_suffix(2, &n("new.test"))
+                .unwrap(),
+            n("a.b.new.test")
+        );
+        let long = n(&format!("{0}.{0}.{0}.{1}", "x".repeat(63), "y".repeat(61)));
+        assert!(long.prepend(b"z").is_err(), "over 255 octets");
+    }
+
+    #[test]
+    fn compression_never_points_at_mismatching_bytes() {
+        // A recorded offset is only used after the buffer is checked to
+        // hold exactly the suffix: overwrite the bytes behind a recorded
+        // suffix and the next name must be written in full.
+        let mut map = CompressionMap::default();
+        let mut buf = Vec::new();
+        DnsName::from_str("example.com")
+            .unwrap()
+            .encode_compressed(&mut buf, &mut map);
+        buf[1] = b'X'; // "Xxample.com" now sits at offset 0
+        let before = buf.len();
+        DnsName::from_str("www.example.com")
+            .unwrap()
+            .encode_compressed(&mut buf, &mut map);
+        // "com" still matches at offset 8; "example.com" no longer does.
+        assert_eq!(&buf[before..], b"\x03www\x07example\xC0\x08");
+        let (decoded, _) = DnsName::decode(&buf, before).unwrap();
+        assert_eq!(decoded.to_dotted(), "www.example.com.");
+    }
+
+    #[test]
+    fn compressed_message_of_many_names_roundtrips() {
+        let mut map = CompressionMap::default();
+        let mut buf = vec![0u8; 12];
+        let mut starts = Vec::new();
+        for i in 0..50 {
+            starts.push(buf.len());
+            DnsName::from_str(&format!("h{i}.zone{}.example.com", i % 5))
+                .unwrap()
+                .encode_compressed(&mut buf, &mut map);
+        }
+        for (i, &at) in starts.iter().enumerate() {
+            let (name, _) = DnsName::decode(&buf, at).unwrap();
+            assert_eq!(name.to_dotted(), format!("h{i}.zone{}.example.com.", i % 5));
+        }
+        // Shared suffixes were compressed: far below 50 full names.
+        assert!(buf.len() < 50 * 26 / 2, "{}", buf.len());
     }
 }

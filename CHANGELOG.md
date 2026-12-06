@@ -40,10 +40,52 @@ All notable changes to rDNS are documented in this file. The format is based on
 - Upstream EDNS options are no longer relayed to clients.
 - Responses echo the client's DO bit in the OPT record (RFC 3225) and its
   CD bit in the header (RFC 4035 §3.2.2).
+- RPZ: when several wildcard triggers match a name, the most specific one
+  (longest base) wins; previously the first one loaded did. Exact triggers
+  still take precedence over wildcards.
+- Response rate limiting groups IPv6 clients by /56 (was /32, which
+  throttled whole ISPs) and IPv4 by /24, keys on the question
+  case-insensitively, and counts in fixed one-second windows.
+- With a single forwarder, a failed pooled query (after its retransmits)
+  answers SERVFAIL instead of asking the same server again single-shot.
+- Cached TTLs count down from a coarse one-second clock and can tick up to
+  a second earlier than before.
 - The Prometheus endpoint reports
   `rdns_resolver_budget_exhausted_total{budget=...}`: client queries that
   ran out of a per-query budget (upstream queries, the 15 s deadline, or —
   when validating — signature verifications / NSEC3 hashes).
+
+### Performance
+- Authoritative answers no longer copy the whole zone per query: zones are
+  shared lock-free (`ArcSwap`), names are looked up through a per-zone
+  index (NXDOMAIN / NODATA no longer scan the zone), and common answers
+  (exact match, CNAME, NODATA, NXDOMAIN) are served from prebuilt wire
+  bytes. Zone loading is linear instead of quadratic.
+- RPZ wildcard triggers are indexed by base name (one hash probe per label
+  instead of a scan of every wildcard rule), policy answers are built
+  directly in wire format, and recording block events no longer takes
+  global locks.
+- Response rate limiting (RRL) and the per-source rate limiter use
+  fixed-size lock-free tables: no global lock per response, no full-table
+  scans, and no "table full" state that dropped new clients.
+- TCP and DoT: TCP_NODELAY and one write per response (no Nagle stalls),
+  pipelined queries (a slow lookup no longer blocks later answers on the
+  connection), higher connection caps with a per-source cap, and TLS
+  session resumption (tickets and a 64k session cache) for DoT. TCP/DoT
+  cache hits use the same prebuilt wire path as UDP.
+- Answer cache: eviction is batched instead of rescanning a full shard on
+  every insert, keys are hashed once with a per-process random seed (no
+  hash flooding), counters are per shard, timestamps use a coarse clock,
+  and entries are smaller (248 → 160 bytes). Cache hits no longer clone
+  the query name.
+- Resolver: upstream servers are chosen by measured round-trip time with
+  adaptive timeouts and retransmits (a dead or lossy server costs one short
+  timeout, not 5 s); upstream UDP sockets are connected, so a closed port
+  fails immediately; oversized upstream responses (more than 512 records
+  in a section) are rejected; the forwarder pool uses per-socket locks and
+  never re-asks a forwarder that just failed.
+- Domain names are stored as a single buffer (one allocation instead of
+  one per label), and name compression no longer allocates per suffix.
 
 ### Fixed
 - Truncated upstream answers (TC=1, or a UDP answer larger than the payload

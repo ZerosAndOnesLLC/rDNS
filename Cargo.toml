@@ -31,7 +31,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
 thiserror = "2"
 anyhow = "1"
-dashmap = "6"
 # aws-lc-rs is the only rustls provider compiled in (sqlx uses it too), and
 # `prefer-post-quantum` (a rustls default) offers X25519MLKEM768 first.
 # Also used directly for DNSSEC signature verification and digests (same

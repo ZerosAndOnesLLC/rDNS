@@ -293,7 +293,7 @@ impl ControlServer {
         let mut rx = events.subscribe();
         if replay > 0 {
             for ev in events.recent(replay) {
-                let mut line = serde_json::to_string(&ev)?;
+                let mut line = serde_json::to_string(&*ev)?;
                 line.push('\n');
                 if writer.write_all(line.as_bytes()).await.is_err() {
                     return Ok(());
@@ -305,7 +305,7 @@ impl ControlServer {
         loop {
             match rx.recv().await {
                 Ok(ev) => {
-                    let mut line = match serde_json::to_string(&ev) {
+                    let mut line = match serde_json::to_string(&*ev) {
                         Ok(s) => s,
                         Err(_) => continue,
                     };

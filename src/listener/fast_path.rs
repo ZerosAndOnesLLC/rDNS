@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::cache::CacheStore;
-use crate::cache::entry::CacheKey;
 use crate::dnssec::response::ClientDnssec;
 use crate::protocol::edns::EdnsOpt;
 use crate::protocol::header::{HEADER_SIZE, Header};
@@ -108,12 +107,15 @@ fn build_cached_response_fast(
     // keyed by exactly this (qname, qtype, qclass), so build it once and
     // reuse. Only the header and the record TTLs vary per hit.
     let dnssec_ok = client.dnssec.dnssec_ok;
-    let cell = if dnssec_ok {
-        &entry.wire_do
+    let wire: &crate::cache::entry::CachedWire = if dnssec_ok {
+        entry
+            .wire_do
+            .get_or_init(|| Box::new(encode_cached_wire(entry, qname, qtype, qclass, true)))
     } else {
-        &entry.wire
+        entry
+            .wire
+            .get_or_init(|| encode_cached_wire(entry, qname, qtype, qclass, false))
     };
-    let wire = cell.get_or_init(|| encode_cached_wire(entry, qname, qtype, qclass, dnssec_ok));
 
     let rcode = if entry.negative {
         entry.negative_rcode
@@ -177,8 +179,8 @@ pub(crate) fn cached_answer(
     client_edns: Option<&EdnsOpt>,
     have_resolver: bool,
 ) -> Option<Vec<u8>> {
-    let key = CacheKey::new(fq.name.clone(), fq.qtype, fq.qclass);
-    let entry = cache.lookup(&key)?;
+    // Borrowed-parts lookup: no qname clone / CacheKey allocation per hit.
+    let entry = cache.lookup_parts(&fq.name, fq.qtype, fq.qclass)?;
     if fq.cd && entry.is_bogus() && have_resolver {
         return None;
     }
@@ -248,7 +250,7 @@ fn encode_cached_wire(
     let ns_count = authority.len() as u16;
 
     // Strip the placeholder header; rebase TTL offsets to body-relative.
-    let body = buf[HEADER_LEN..].to_vec();
+    let body = buf[HEADER_LEN..].into();
     let ttl_offsets = ttl_offsets
         .into_iter()
         .map(|o| o - HEADER_LEN as u32)
@@ -418,7 +420,7 @@ mod cached_wire_tests {
         let mut entry = CacheEntry::new(answers, vec![], vec![], 300, false, Rcode::NoError);
         // Back-date to a stable, non-boundary elapsed so both builds see the
         // same remaining-TTL second.
-        entry.inserted_at = std::time::Instant::now() - std::time::Duration::from_secs(50);
+        entry.backdate(50);
 
         let first = build_cached_response_fast(
             &entry,
@@ -448,7 +450,7 @@ mod cached_wire_tests {
         let m = Message::decode(&first).unwrap();
         assert!(m.answers[0].ttl <= 250 && m.answers[0].ttl > 245);
 
-        entry.inserted_at = std::time::Instant::now() - std::time::Duration::from_secs(200);
+        entry.backdate(150);
         let aged = build_cached_response_fast(
             &entry,
             1,

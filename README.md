@@ -14,16 +14,18 @@ A high-performance, security-focused DNS server written in Rust. Supports recurs
 
 ## Features
 
-- **Recursive Resolver** — Full iterative resolution from root hints with CNAME chain following, glueless-referral resolution, a delegation cache, coalescing of identical in-flight lookups, per-query work limits, and TCP fallback for truncated answers
-- **Forwarder Mode** — Forward queries to upstream resolvers (Cloudflare, Google, etc.)
+- **Recursive Resolver** — Full iterative resolution from root hints with CNAME chain following, glueless-referral resolution, a delegation cache, coalescing of identical in-flight lookups, per-query work limits, RTT-based nameserver selection with adaptive timeouts and retransmits, and TCP fallback for truncated answers
+- **Forwarder Mode** — Forward queries to upstream resolvers (Cloudflare, Google, etc.), with a pooled primary that is retransmitted to on loss and skipped while down
 - **Authoritative Server** — Serve zones from RFC 1035 zone files or PostgreSQL
-- **DNS-over-TLS** — RFC 7858 encrypted DNS on port 853 via rustls
+- **DNS-over-TLS** — RFC 7858 encrypted DNS on port 853 via rustls, with TLS session resumption (tickets + 64k-entry session cache)
+- **Pipelined TCP / DoT** — Queries on one connection are answered as they complete (RFC 7766 out-of-order responses), so a slow lookup never holds up cached answers; up to 32 in flight per connection, 4096 TCP / 2048 DoT connections, 64 per source (IPv4 address or IPv6 /64)
 - **DNSSEC** — Validation is **not yet implemented**; `resolver.dnssec = true` is rejected at startup. Run a validating resolver upstream if you need it.
-- **RPZ Filtering** — Block/redirect domains via Response Policy Zones
+- **RPZ Filtering** — Block/redirect domains via Response Policy Zones (exact QNAME triggers take precedence over `*.domain` wildcards; among wildcards the most specific match wins; lookups are hash-indexed, so cost does not grow with feed size)
 - **Sharded Cache** — Concurrent cache with TTL eviction, negative caching, configurable bounds
 - **Control Interface** — Unix socket control with `rdns-control` CLI
 - **Prometheus Metrics** — `/metrics` endpoint for monitoring
 - **Security Hardening** — Privilege dropping, FreeBSD Capsicum, PID file management
+- **Rate Limiting** — Per-source query limit (`security.rate_limit`, per IPv4 address / IPv6 /64) and response rate limiting for public sources (100 identical responses/s per IPv4 /24 or IPv6 /56), both in fixed-size lock-free tables that cannot fill up or grow under spoofed floods
 - **Cross-Platform** — FreeBSD, Linux, macOS
 - **Single Binary** — Mode determined by config, not compile flags
 
@@ -163,9 +165,9 @@ Client → UDP/TCP/TLS Listener → Query Router
 ```
 
 - **Tokio async** multi-threaded runtime
-- **DashMap** sharded concurrent cache
+- **256-shard cache** on `parking_lot::RwLock` (read-locked hits, per-instance seeded key hash against hash flooding, batch eviction, coarse seconds clock for TTLs)
 - **rustls** with the **aws-lc-rs** provider for TLS (no OpenSSL, no `ring`); DoT clients that support it negotiate the post-quantum hybrid key exchange X25519MLKEM768
-- Zone data held in memory, loaded from files or PostgreSQL
+- Zone data held in memory, loaded from files or PostgreSQL; zones are published lock-free (copy-on-write snapshot), indexed by owner name, and common authoritative answers (exact match, CNAME, NODATA, NXDOMAIN) are served from memoized wire bytes
 - PostgreSQL LISTEN/NOTIFY for real-time zone reload
 
 ## AiFw HA Integration

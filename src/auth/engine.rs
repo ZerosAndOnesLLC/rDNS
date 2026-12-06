@@ -1,4 +1,7 @@
 use super::catalog::ZoneCatalog;
+use super::wire::{AnswerWire, NegativeWire};
+use super::zone::{RRSet, Zone};
+use crate::protocol::edns::EdnsOpt;
 use crate::protocol::header::Header;
 use crate::protocol::message::Message;
 use crate::protocol::name::DnsName;
@@ -13,7 +16,9 @@ pub struct AuthEngine {
     catalog: ZoneCatalog,
 }
 
-/// Result of an authoritative query.
+/// Result of an authoritative query (the `Message` form of an answer; the
+/// listeners use [`AuthEngine::respond`], which yields wire bytes).
+#[cfg(test)]
 pub enum AuthResult {
     /// Authoritative answer found
     Answer(Message),
@@ -21,67 +26,168 @@ pub enum AuthResult {
     NotAuthoritative,
 }
 
+/// What a query resolves to within its zone. Borrowed from the zone, so
+/// deciding costs no record copies.
+enum Outcome<'z> {
+    /// Below a delegation point: referral with these NS records.
+    Referral(&'z RRSet),
+    /// RFC 8482 minimal answer to an ANY query.
+    Any,
+    /// Answer with this RRset at the query name (exact match, or a CNAME
+    /// owned by the query name).
+    Answer(&'z RRSet),
+    /// Wildcard expansion of this RRset to the query name.
+    Wildcard(&'z RRSet),
+    /// SOA-only negative answer: NXDOMAIN, or NODATA (NoError).
+    Negative(Rcode),
+}
+
 impl AuthEngine {
     pub fn new(catalog: ZoneCatalog) -> Self {
         Self { catalog }
     }
 
-    /// Process an authoritative query.
+    /// Process an authoritative query into a `Message` (the reference path
+    /// that [`AuthEngine::respond`]'s precomputed wire must match).
+    #[cfg(test)]
     pub fn query(&self, name: &DnsName, rtype: RecordType, rclass: RecordClass) -> AuthResult {
-        // Find the authoritative zone for this name
-        let zone = match self.catalog.find_zone(name) {
-            Some(z) => z,
-            None => return AuthResult::NotAuthoritative,
-        };
+        // Find the authoritative zone for this name; answer while borrowing
+        // it from the published snapshot (no copy of the zone).
+        self.catalog
+            .with_zone(name, |zone| {
+                Self::resolve(zone, name, rtype)
+                    .map(|outcome| self.message(zone, name, rtype, rclass, outcome))
+            })
+            .flatten()
+            .map_or(AuthResult::NotAuthoritative, AuthResult::Answer)
+    }
 
+    /// Answer a query authoritatively, as complete response wire bytes, or
+    /// `None` when the name is in none of our zones.
+    ///
+    /// `id` and `rd` are copied from the query into the header; `opt` is
+    /// the server OPT to append (only when the client sent EDNS — RFC 6891
+    /// §6.1.1). Exact-match, CNAME-at-name, NODATA and NXDOMAIN answers come
+    /// from memoized wire; referrals, wildcard expansions and ANY go through
+    /// the `Message` encoder.
+    pub fn respond(
+        &self,
+        name: &DnsName,
+        qtype: RecordType,
+        qclass: RecordClass,
+        id: u16,
+        rd: bool,
+        opt: Option<&EdnsOpt>,
+    ) -> Option<Vec<u8>> {
+        self.catalog
+            .with_zone(name, |zone| {
+                let outcome = Self::resolve(zone, name, qtype)?;
+                match outcome {
+                    Outcome::Answer(rrset) => {
+                        let wire = zone.answer_wire(rrset, || {
+                            let msg = self.build_answer(
+                                &rrset.name,
+                                rrset.rtype,
+                                RecordClass::IN,
+                                rrset.records.clone(),
+                                zone,
+                            );
+                            AnswerWire::from_message(&msg, &rrset.name)
+                        });
+                        return Some(wire.render(id, rd, qtype, qclass, opt));
+                    }
+                    Outcome::Negative(rcode) => {
+                        let wire = zone.negative_wire(|| {
+                            let msg = self.build_nxdomain(
+                                &zone.origin,
+                                RecordType::A,
+                                RecordClass::IN,
+                                zone,
+                            );
+                            NegativeWire::from_message(&msg, &zone.origin)
+                        });
+                        if let Some(resp) =
+                            wire.and_then(|w| w.render(name, id, rd, rcode, qtype, qclass, opt))
+                        {
+                            return Some(resp);
+                        }
+                    }
+                    Outcome::Referral(_) | Outcome::Any | Outcome::Wildcard(_) => {}
+                }
+                let mut msg = self.message(zone, name, qtype, qclass, outcome);
+                msg.header.id = id;
+                msg.header.rd = rd;
+                msg.edns = opt.cloned();
+                Some(msg.encode())
+            })
+            .flatten()
+    }
+
+    /// Decide how `name`/`rtype` is answered from `zone`; `None` if the
+    /// name is outside the zone.
+    fn resolve<'z>(zone: &'z Zone, name: &DnsName, rtype: RecordType) -> Option<Outcome<'z>> {
         // Verify the name is within the zone
         if !zone.contains_name(name) {
-            return AuthResult::NotAuthoritative;
+            return None;
         }
 
         // Check for delegation (NS records at a point between zone apex and query name)
         if let Some(ns_rrset) = zone.find_delegation(name) {
-            return AuthResult::Answer(self.build_referral(name, rtype, rclass, ns_rrset, &zone));
+            return Some(Outcome::Referral(ns_rrset));
         }
 
         // RFC 8482: respond to ANY queries with a minimal synthesized HINFO
         // ("RFC8482"/""). Avoids amplification and resists DNS-walk reconnaissance.
         if rtype == RecordType::ANY {
-            return AuthResult::Answer(self.build_rfc8482(name, rclass, &zone));
+            return Some(Outcome::Any);
         }
 
         // Look up exact match
         if let Some(rrset) = zone.lookup(name, rtype) {
-            return AuthResult::Answer(self.build_answer(
-                name,
-                rtype,
-                rclass,
-                rrset.records.clone(),
-                &zone,
-            ));
+            return Some(Outcome::Answer(rrset));
         }
 
         // Check for CNAME at this name
         if rtype != RecordType::CNAME
             && let Some(cname_rrset) = zone.lookup(name, RecordType::CNAME)
         {
-            return AuthResult::Answer(self.build_answer(
-                name,
-                rtype,
-                rclass,
-                cname_rrset.records.clone(),
-                &zone,
-            ));
+            return Some(Outcome::Answer(cname_rrset));
         }
 
         // Check if name exists but no records of the requested type (NODATA)
         if zone.name_exists(name) {
-            return AuthResult::Answer(self.build_nodata(name, rtype, rclass, &zone));
+            return Some(Outcome::Negative(Rcode::NoError));
         }
 
         // Check for wildcard match
-        if let Some((wildcard_rrset, _wildcard_name)) = zone.find_wildcard(name, rtype) {
+        if let Some(wildcard_rrset) = zone.find_wildcard(name, rtype) {
             if wildcard_rrset.rtype == rtype || rtype == RecordType::CNAME {
+                return Some(Outcome::Wildcard(wildcard_rrset));
+            }
+            // Wildcard exists but not for this type -- NODATA
+            return Some(Outcome::Negative(Rcode::NoError));
+        }
+
+        // NXDOMAIN — name does not exist
+        Some(Outcome::Negative(Rcode::NxDomain))
+    }
+
+    /// Build the `Message` for a resolved query.
+    fn message(
+        &self,
+        zone: &Zone,
+        name: &DnsName,
+        rtype: RecordType,
+        rclass: RecordClass,
+        outcome: Outcome<'_>,
+    ) -> Message {
+        match outcome {
+            Outcome::Referral(ns_rrset) => self.build_referral(name, rtype, rclass, ns_rrset, zone),
+            Outcome::Any => self.build_rfc8482(name, rclass, zone),
+            Outcome::Answer(rrset) => {
+                self.build_answer(name, rtype, rclass, rrset.records.clone(), zone)
+            }
+            Outcome::Wildcard(wildcard_rrset) => {
                 // Synthesize records with the queried name
                 let synthesized: Vec<ResourceRecord> = wildcard_rrset
                     .records
@@ -94,21 +200,11 @@ impl AuthEngine {
                         rdata: rr.rdata.clone(),
                     })
                     .collect();
-                return AuthResult::Answer(self.build_answer(
-                    name,
-                    rtype,
-                    rclass,
-                    synthesized,
-                    &zone,
-                ));
-            } else {
-                // Wildcard exists but not for this type -- NODATA
-                return AuthResult::Answer(self.build_nodata(name, rtype, rclass, &zone));
+                self.build_answer(name, rtype, rclass, synthesized, zone)
             }
+            Outcome::Negative(Rcode::NxDomain) => self.build_nxdomain(name, rtype, rclass, zone),
+            Outcome::Negative(_) => self.build_nodata(name, rtype, rclass, zone),
         }
-
-        // NXDOMAIN — name does not exist
-        AuthResult::Answer(self.build_nxdomain(name, rtype, rclass, &zone))
     }
 
     fn build_answer(
@@ -117,7 +213,7 @@ impl AuthEngine {
         rtype: RecordType,
         rclass: RecordClass,
         answers: Vec<ResourceRecord>,
-        zone: &crate::auth::zone::Zone,
+        zone: &Zone,
     ) -> Message {
         let mut authority = Vec::new();
         // Include NS records in authority section
@@ -159,7 +255,7 @@ impl AuthEngine {
         name: &DnsName,
         rtype: RecordType,
         rclass: RecordClass,
-        zone: &crate::auth::zone::Zone,
+        zone: &Zone,
     ) -> Message {
         Message {
             header: Header {
@@ -195,7 +291,7 @@ impl AuthEngine {
         name: &DnsName,
         rtype: RecordType,
         rclass: RecordClass,
-        zone: &crate::auth::zone::Zone,
+        zone: &Zone,
     ) -> Message {
         Message {
             header: Header {
@@ -226,12 +322,7 @@ impl AuthEngine {
         }
     }
 
-    fn build_rfc8482(
-        &self,
-        name: &DnsName,
-        rclass: RecordClass,
-        zone: &crate::auth::zone::Zone,
-    ) -> Message {
+    fn build_rfc8482(&self, name: &DnsName, rclass: RecordClass, zone: &Zone) -> Message {
         let hinfo = ResourceRecord {
             name: name.clone(),
             rtype: RecordType::HINFO,
@@ -276,8 +367,8 @@ impl AuthEngine {
         name: &DnsName,
         rtype: RecordType,
         rclass: RecordClass,
-        ns_rrset: &crate::auth::zone::RRSet,
-        zone: &crate::auth::zone::Zone,
+        ns_rrset: &RRSet,
+        zone: &Zone,
     ) -> Message {
         let mut additional = Vec::new();
 
@@ -487,8 +578,8 @@ ns2 IN  A   192.0.2.2
     // ---- Phase 4: per-record-type query path coverage ----
 
     fn full_test_engine() -> AuthEngine {
-        use crate::auth::zone::Zone;
         use crate::protocol::rdata::{CaaData, SoaData, SrvData, SvcbData};
+        use Zone;
 
         let origin = DnsName::from_str("example.com").unwrap();
         let soa = SoaData {
@@ -714,6 +805,366 @@ ns2 IN  A   192.0.2.2
             RecordClass::IN,
         );
 
-        matches!(result, AuthResult::NotAuthoritative);
+        assert!(matches!(result, AuthResult::NotAuthoritative));
+    }
+
+    // ---- Precomputed-wire path (`respond`) vs the Message path (`query`) ----
+
+    fn parity_engine() -> AuthEngine {
+        let zone_content = r#"
+$TTL 3600
+@   IN  SOA ns1.example.com. hostmaster.example.net. 2024010101 3600 900 604800 300
+@   IN  NS  ns1.example.com.
+@   IN  NS  ns2.example.net.
+@   IN  A   93.184.216.34
+@   IN  MX  10 mail.example.com.
+www IN  A   93.184.216.34
+www IN  A   93.184.216.35
+www IN  AAAA 2001:db8::1
+mail IN A   93.184.216.36
+alias IN CNAME www.example.com.
+ext IN CNAME target.example.net.
+*.wild IN A 1.2.3.4
+*.wild IN TXT "wild"
+*.cn IN CNAME www.example.com.
+sub IN  NS  ns.sub.example.com.
+sub IN  NS  ns.elsewhere.org.
+ns.sub IN A 192.0.2.53
+ns.sub IN AAAA 2001:db8::53
+ns1 IN  A   192.0.2.1
+"#;
+        let origin = DnsName::from_str("example.com").unwrap();
+        let zone = parse_zone_str(zone_content, &origin).unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        AuthEngine::new(catalog)
+    }
+
+    /// The Message-path response, encoded the way the listeners used to.
+    fn reference_wire(
+        engine: &AuthEngine,
+        name: &DnsName,
+        qtype: RecordType,
+        qclass: RecordClass,
+        id: u16,
+        rd: bool,
+        opt: Option<&EdnsOpt>,
+    ) -> Option<Vec<u8>> {
+        match engine.query(name, qtype, qclass) {
+            AuthResult::Answer(mut msg) => {
+                msg.header.id = id;
+                msg.header.rd = rd;
+                msg.edns = opt.cloned();
+                Some(msg.encode())
+            }
+            AuthResult::NotAuthoritative => None,
+        }
+    }
+
+    fn assert_same_meaning(fast: &[u8], reference: &[u8], what: &str) {
+        let f = Message::decode(fast).unwrap_or_else(|e| panic!("{what}: fast decode: {e}"));
+        let r = Message::decode(reference).expect("reference decodes");
+        assert_eq!(f.header, r.header, "{what}: header");
+        assert_eq!(f.questions, r.questions, "{what}: question");
+        assert_eq!(f.answers, r.answers, "{what}: answer");
+        assert_eq!(f.authority, r.authority, "{what}: authority");
+        assert_eq!(f.additional, r.additional, "{what}: additional");
+        assert_eq!(f.edns, r.edns, "{what}: edns");
+    }
+
+    /// Compare `respond` with the Message path for one question, with and
+    /// without EDNS, RD on and off. Returns the decoded fast response.
+    fn check(engine: &AuthEngine, name: &str, qtype: RecordType, qclass: RecordClass) -> Message {
+        let n = DnsName::from_str(name).unwrap();
+        let opt = EdnsOpt {
+            udp_payload_size: 1232,
+            extended_rcode: 0,
+            version: 0,
+            dnssec_ok: true,
+            z: 0,
+            options: Vec::new(),
+        };
+        let mut last = None;
+        for (id, rd, opt) in [(0x1234, true, Some(&opt)), (7, false, None)] {
+            let fast = engine
+                .respond(&n, qtype, qclass, id, rd, opt)
+                .unwrap_or_else(|| panic!("{name} {qtype:?}: not authoritative"));
+            let reference = reference_wire(engine, &n, qtype, qclass, id, rd, opt).unwrap();
+            assert_same_meaning(&fast, &reference, &format!("{name} {qtype:?}"));
+            // Twice: the memoized second answer must equal the first.
+            let again = engine.respond(&n, qtype, qclass, id, rd, opt).unwrap();
+            assert_eq!(fast, again, "{name} {qtype:?}: memoized answer differs");
+            last = Some(Message::decode(&fast).unwrap());
+        }
+        last.unwrap()
+    }
+
+    #[test]
+    fn respond_exact_match_matches_message_path() {
+        let e = parity_engine();
+        let m = check(&e, "www.example.com", RecordType::A, RecordClass::IN);
+        assert_eq!(m.header.rcode, Rcode::NoError);
+        assert!(m.header.aa);
+        assert_eq!(m.answers.len(), 2);
+        assert_eq!(m.authority.len(), 2, "apex NS in authority");
+        check(&e, "www.example.com", RecordType::AAAA, RecordClass::IN);
+        check(&e, "example.com", RecordType::MX, RecordClass::IN);
+        check(&e, "example.com", RecordType::NS, RecordClass::IN);
+        check(&e, "example.com", RecordType::A, RecordClass::IN);
+
+        // Exact matches are byte-identical to the Message path, not just
+        // equivalent.
+        let n = DnsName::from_str("www.example.com").unwrap();
+        let fast = e
+            .respond(&n, RecordType::A, RecordClass::IN, 9, true, None)
+            .unwrap();
+        let reference =
+            reference_wire(&e, &n, RecordType::A, RecordClass::IN, 9, true, None).unwrap();
+        assert_eq!(fast, reference);
+    }
+
+    #[test]
+    fn respond_query_class_and_case_are_echoed() {
+        let e = parity_engine();
+        let m = check(&e, "www.example.com", RecordType::A, RecordClass::CH);
+        assert_eq!(m.questions[0].qclass, RecordClass::CH);
+        check(&e, "nope.example.com", RecordType::A, RecordClass::CH);
+        let upper = DnsName::from_labels(&[b"WWW".as_slice(), b"Example", b"COM"]).unwrap();
+        let fast = e
+            .respond(&upper, RecordType::A, RecordClass::IN, 1, false, None)
+            .unwrap();
+        let reference =
+            reference_wire(&e, &upper, RecordType::A, RecordClass::IN, 1, false, None).unwrap();
+        assert_same_meaning(&fast, &reference, "mixed-case qname");
+    }
+
+    #[test]
+    fn respond_cname_matches_message_path() {
+        let e = parity_engine();
+        for qtype in [RecordType::A, RecordType::AAAA, RecordType::MX] {
+            let m = check(&e, "alias.example.com", qtype, RecordClass::IN);
+            assert_eq!(m.answers.len(), 1);
+            assert_eq!(m.answers[0].rtype, RecordType::CNAME);
+            assert_eq!(m.questions[0].qtype, qtype, "QTYPE must be the query's");
+        }
+        check(&e, "alias.example.com", RecordType::CNAME, RecordClass::IN);
+        check(&e, "ext.example.com", RecordType::A, RecordClass::IN);
+    }
+
+    #[test]
+    fn respond_nodata_matches_message_path() {
+        let e = parity_engine();
+        let m = check(&e, "www.example.com", RecordType::MX, RecordClass::IN);
+        assert_eq!(m.header.rcode, Rcode::NoError);
+        assert!(m.answers.is_empty());
+        assert_eq!(m.authority.len(), 1);
+        assert_eq!(m.authority[0].rtype, RecordType::SOA);
+        check(&e, "example.com", RecordType::TXT, RecordClass::IN);
+        check(&e, "mail.example.com", RecordType::AAAA, RecordClass::IN);
+    }
+
+    #[test]
+    fn respond_nxdomain_matches_message_path() {
+        let e = parity_engine();
+        for name in [
+            "nope.example.com",
+            "a.b.c.d.e.example.com",
+            // Shares labels with the SOA MNAME: compression differs from
+            // the Message path, the meaning must not.
+            "ns2.example.com",
+            "hostmaster.example.com",
+        ] {
+            let m = check(&e, name, RecordType::A, RecordClass::IN);
+            assert_eq!(m.header.rcode, Rcode::NxDomain, "{name}");
+            assert!(m.header.aa);
+            assert_eq!(m.authority.len(), 1);
+            assert_eq!(m.authority[0].rtype, RecordType::SOA);
+        }
+        // A maximal-length query name still renders.
+        let long = format!("{}.example.com", vec!["a".repeat(63); 3].join("."));
+        check(&e, &long, RecordType::A, RecordClass::IN);
+    }
+
+    #[test]
+    fn respond_wildcard_matches_message_path() {
+        let e = parity_engine();
+        let m = check(
+            &e,
+            "anything.wild.example.com",
+            RecordType::A,
+            RecordClass::IN,
+        );
+        assert_eq!(m.answers.len(), 1);
+        assert_eq!(
+            m.answers[0].name,
+            DnsName::from_str("anything.wild.example.com").unwrap()
+        );
+        check(&e, "x.y.wild.example.com", RecordType::TXT, RecordClass::IN);
+        // Wildcard without the type: NODATA through the negative template.
+        let m = check(
+            &e,
+            "anything.wild.example.com",
+            RecordType::MX,
+            RecordClass::IN,
+        );
+        assert_eq!(m.header.rcode, Rcode::NoError);
+        assert!(m.answers.is_empty());
+        check(&e, "foo.cn.example.com", RecordType::CNAME, RecordClass::IN);
+        check(&e, "foo.cn.example.com", RecordType::A, RecordClass::IN);
+    }
+
+    #[test]
+    fn respond_delegation_matches_message_path() {
+        let e = parity_engine();
+        let m = check(&e, "www.sub.example.com", RecordType::A, RecordClass::IN);
+        assert!(!m.header.aa, "referrals are not authoritative");
+        assert!(m.answers.is_empty());
+        assert_eq!(m.authority.len(), 2);
+        assert_eq!(m.additional.len(), 2, "in-zone glue A + AAAA");
+        check(&e, "sub.example.com", RecordType::NS, RecordClass::IN);
+    }
+
+    #[test]
+    fn respond_any_and_not_authoritative() {
+        let e = parity_engine();
+        let m = check(&e, "example.com", RecordType::ANY, RecordClass::IN);
+        assert_eq!(m.answers[0].rtype, RecordType::HINFO);
+        let other = DnsName::from_str("www.other.com").unwrap();
+        assert!(
+            e.respond(&other, RecordType::A, RecordClass::IN, 1, true, None)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn respond_every_type_matches_message_path() {
+        let e = full_test_engine();
+        for (name, qtype) in [
+            ("example.com", RecordType::NS),
+            ("example.com", RecordType::SOA),
+            ("www.example.com", RecordType::A),
+            ("www.example.com", RecordType::AAAA),
+            ("example.com", RecordType::MX),
+            ("example.com", RecordType::TXT),
+            ("example.com", RecordType::CAA),
+            ("_sip._tcp.example.com", RecordType::SRV),
+            ("alias.example.com", RecordType::A),
+            ("svc.example.com", RecordType::HTTPS),
+            ("svc.example.com", RecordType::SVCB),
+            ("example.com", RecordType::ANY),
+            ("_tcp.example.com", RecordType::A),
+        ] {
+            check(&e, name, qtype, RecordClass::IN);
+        }
+    }
+
+    /// Root zone: the origin is the empty name, so the negative template has
+    /// no compression pointers to shift.
+    #[test]
+    fn respond_root_zone_negative() {
+        use crate::auth::zone::Zone;
+        let ns = |owner: DnsName, target: &str| ResourceRecord {
+            name: owner,
+            rtype: RecordType::NS,
+            rclass: RecordClass::IN,
+            ttl: 3600,
+            rdata: RData::NS(DnsName::from_str(target).unwrap()),
+        };
+        let soa = crate::protocol::rdata::SoaData {
+            mname: DnsName::from_str("a.root-servers.net").unwrap(),
+            rname: DnsName::from_str("nstld.verisign-grs.com").unwrap(),
+            serial: 1,
+            refresh: 1800,
+            retry: 900,
+            expire: 604800,
+            minimum: 86400,
+        };
+        let mut zone = Zone::new(DnsName::root(), soa, 86400);
+        zone.add_record(ns(DnsName::root(), "a.root-servers.net"));
+        zone.add_record(ns(DnsName::from_str("com").unwrap(), "a.gtld-servers.net"));
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        let e = AuthEngine::new(catalog);
+        let m = check(&e, "nosuchtld", RecordType::A, RecordClass::IN);
+        assert_eq!(m.header.rcode, Rcode::NxDomain);
+        check(&e, ".", RecordType::TXT, RecordClass::IN);
+        check(&e, ".", RecordType::NS, RecordClass::IN);
+        check(&e, "www.example.com", RecordType::A, RecordClass::IN);
+    }
+
+    /// Random-subdomain flood against a large zone: every query is an
+    /// NXDOMAIN that used to scan the whole zone (several times, with a
+    /// wildcard present) and deep-copy it.
+    #[test]
+    fn respond_nxdomain_flood_on_large_zone_is_fast() {
+        use crate::auth::zone::Zone;
+        let origin = DnsName::from_str("example.com").unwrap();
+        let soa = crate::protocol::rdata::SoaData {
+            mname: DnsName::from_str("ns1.example.com").unwrap(),
+            rname: DnsName::from_str("admin.example.com").unwrap(),
+            serial: 1,
+            refresh: 3600,
+            retry: 900,
+            expire: 604800,
+            minimum: 300,
+        };
+        let mut zone = Zone::new(origin, soa, 300);
+        for i in 0..100_000u32 {
+            zone.add_record(ResourceRecord {
+                name: DnsName::from_str(&format!("h{i}.example.com")).unwrap(),
+                rtype: RecordType::A,
+                rclass: RecordClass::IN,
+                ttl: 300,
+                rdata: RData::A(i.to_be_bytes().into()),
+            });
+        }
+        zone.add_record(ResourceRecord {
+            name: DnsName::from_str("*.w.example.com").unwrap(),
+            rtype: RecordType::A,
+            rclass: RecordClass::IN,
+            ttl: 300,
+            rdata: RData::A([1, 2, 3, 4].into()),
+        });
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        let e = AuthEngine::new(catalog);
+
+        let names: Vec<_> = (0..10_000)
+            .map(|i| DnsName::from_str(&format!("r{i}.x.example.com")).unwrap())
+            .collect();
+        let start = std::time::Instant::now();
+        for n in &names {
+            let resp = e
+                .respond(n, RecordType::A, RecordClass::IN, 1, false, None)
+                .unwrap();
+            assert_eq!(resp[3] & 0x0F, 3, "NXDOMAIN");
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "10k NXDOMAIN answers took {elapsed:?}"
+        );
+    }
+
+    /// The parity tests must exercise the memoized wire, not a silent
+    /// fallback to the Message path.
+    #[test]
+    fn respond_uses_memoized_wire_for_common_shapes() {
+        let e = parity_engine();
+        let www = DnsName::from_str("www.example.com").unwrap();
+        let nope = DnsName::from_str("nope.example.com").unwrap();
+        e.respond(&www, RecordType::A, RecordClass::IN, 1, true, None)
+            .unwrap();
+        e.respond(&nope, RecordType::A, RecordClass::IN, 1, true, None)
+            .unwrap();
+
+        let zone = e.catalog.find_zone(&www).unwrap();
+        let rrset = zone.lookup(&www, RecordType::A).unwrap();
+        zone.answer_wire(rrset, || panic!("exact-match answer was not memoized"));
+        assert!(
+            zone.negative_wire(|| panic!("negative answer was not memoized"))
+                .is_some(),
+            "negative template must be capturable"
+        );
     }
 }

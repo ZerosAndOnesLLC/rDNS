@@ -3,15 +3,20 @@ use super::transport::{self, QueryFlags};
 use crate::protocol::message::Message;
 use crate::protocol::name::DnsName;
 use crate::protocol::record::RecordType;
+use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::net::UdpSocket;
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::oneshot;
 
 /// Number of sockets in the forwarder pool for source port diversity.
 const POOL_SOCKETS: usize = 4;
+/// Query IDs drawn before giving up on finding a free one on a socket.
+const MAX_ID_ATTEMPTS: usize = 16;
 
 /// A pool of UDP sockets for forwarding queries to upstream resolvers.
 /// Uses multiple sockets for source port diversity and multiplexes queries by ID.
@@ -25,20 +30,57 @@ enum PoolReply {
     Complete(Message),
     /// TC=1 or oversized datagram: retry over TCP.
     Truncated,
+    /// The answer can't be used (undecodable, too many records).
+    Rejected(String),
 }
 
-/// In-flight query awaiting its response: (expected_name, expected_type, sender).
-type PendingQuery = (DnsName, RecordType, oneshot::Sender<PoolReply>);
+/// A query awaiting its response.
+struct Pending {
+    /// Expected question, checked against the response (anti-spoofing).
+    name: DnsName,
+    rtype: RecordType,
+    /// Identifies this registration, so a cancelled query never removes a
+    /// later query that reuses its ID.
+    token: u64,
+    tx: oneshot::Sender<PoolReply>,
+}
+
+/// Pending queries of one socket, by query ID.
+type PendingMap = Mutex<HashMap<u16, Pending>>;
+
+/// One connected socket and the queries in flight on it. Each socket has
+/// its own 16-bit ID space (its own source port), and its own lock, taken
+/// briefly for a map operation, never across an await.
+struct PoolSocket {
+    socket: UdpSocket,
+    pending: PendingMap,
+}
 
 struct ForwarderPoolInner {
     /// The upstream server (also the TCP fallback target).
     server: SocketAddr,
-    sockets: Vec<UdpSocket>,
-    /// Pending queries waiting for responses, keyed by query ID
-    /// Stores (expected_name, expected_type, sender) for QNAME/QTYPE validation
-    pending: Mutex<HashMap<u16, PendingQuery>>,
+    sockets: Vec<PoolSocket>,
     /// Round-robin index for socket selection
-    next_socket: std::sync::atomic::AtomicUsize,
+    next_socket: AtomicUsize,
+    /// Source of [`Pending::token`].
+    next_token: AtomicU64,
+}
+
+/// Removes a query's pending entry when the query ends or is cancelled
+/// (unless the receive loop already took it).
+struct PendingGuard<'a> {
+    pending: &'a PendingMap,
+    id: u16,
+    token: u64,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        let mut map = self.pending.lock();
+        if map.get(&self.id).is_some_and(|p| p.token == self.token) {
+            map.remove(&self.id);
+        }
+    }
 }
 
 impl ForwarderPool {
@@ -54,15 +96,18 @@ impl ForwarderPool {
         for _ in 0..POOL_SOCKETS {
             let s = UdpSocket::bind(bind_addr).await?;
             s.connect(server).await?;
-            sockets.push(s);
+            sockets.push(PoolSocket {
+                socket: s,
+                pending: Mutex::new(HashMap::new()),
+            });
         }
 
         let pool = Self {
             inner: Arc::new(ForwarderPoolInner {
                 server,
                 sockets,
-                pending: Mutex::new(HashMap::new()),
-                next_socket: std::sync::atomic::AtomicUsize::new(0),
+                next_socket: AtomicUsize::new(0),
+                next_token: AtomicU64::new(0),
             }),
         };
 
@@ -77,10 +122,54 @@ impl ForwarderPool {
         Ok(pool)
     }
 
+    /// The upstream server this pool talks to.
+    pub fn server(&self) -> SocketAddr {
+        self.inner.server
+    }
+
+    /// Register a query on socket `idx` under a free ID drawn from
+    /// `next_id`: allocation and insertion under one lock, never
+    /// overwriting a query in flight. Fails if no free ID turns up.
+    fn register(
+        &self,
+        idx: usize,
+        name: &DnsName,
+        rtype: RecordType,
+        mut next_id: impl FnMut() -> u16,
+    ) -> anyhow::Result<(u16, oneshot::Receiver<PoolReply>, PendingGuard<'_>)> {
+        let slot = &self.inner.sockets[idx];
+        let token = self.inner.next_token.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        let mut pending = slot.pending.lock();
+        for _ in 0..MAX_ID_ATTEMPTS {
+            let id = next_id();
+            if let Entry::Vacant(free) = pending.entry(id) {
+                free.insert(Pending {
+                    name: name.clone(),
+                    rtype,
+                    token,
+                    tx,
+                });
+                let guard = PendingGuard {
+                    pending: &slot.pending,
+                    id,
+                    token,
+                };
+                return Ok((id, rx, guard));
+            }
+        }
+        anyhow::bail!(
+            "no free query ID towards forwarder {} ({} queries in flight on the socket)",
+            self.inner.server,
+            pending.len()
+        )
+    }
+
     /// Send a query and wait for the response. A truncated (TC=1 or
     /// oversized) UDP answer is retried over TCP to the same server.
     /// With `flags.dnssec_ok`, a response that drops our DO bit is rejected
     /// (see [`ensure_dnssec_transparent`]).
+    #[cfg(test)]
     pub async fn query(
         &self,
         name: &DnsName,
@@ -88,64 +177,54 @@ impl ForwarderPool {
         flags: QueryFlags,
         timeout: Duration,
     ) -> anyhow::Result<Message> {
-        // Generate a unique query ID, avoiding collisions with in-flight queries
-        let id = {
-            let pending = self.inner.pending.lock().await;
-            let mut id = super::iterator::rand_id();
-            let mut attempts = 0;
-            while pending.contains_key(&id) && attempts < 16 {
-                id = super::iterator::rand_id();
-                attempts += 1;
-            }
-            id
-        };
+        self.query_with(name, rtype, flags, timeout, timeout).await
+    }
 
+    /// [`ForwarderPool::query`] with separate budgets for the UDP wait
+    /// (a timeout is a [`transport::Timeout`] error) and the TCP retry.
+    pub async fn query_with(
+        &self,
+        name: &DnsName,
+        rtype: RecordType,
+        flags: QueryFlags,
+        udp_timeout: Duration,
+        tcp_timeout: Duration,
+    ) -> anyhow::Result<Message> {
+        let idx = self.inner.next_socket.fetch_add(1, Ordering::Relaxed) % self.inner.sockets.len();
+        let (id, rx, guard) = self.register(idx, name, rtype, super::iterator::rand_id)?;
         let wire = transport::build_query(id, name, rtype, flags).encode();
+        self.inner.sockets[idx].socket.send(&wire).await?;
 
-        // Register the pending query
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut pending = self.inner.pending.lock().await;
-            pending.insert(id, (name.clone(), rtype, tx));
-        }
-
-        // Send the query via round-robin socket selection
-        let idx = self
-            .inner
-            .next_socket
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            % self.inner.sockets.len();
-        if let Err(e) = self.inner.sockets[idx].send(&wire).await {
-            let mut pending = self.inner.pending.lock().await;
-            pending.remove(&id);
-            return Err(e.into());
-        }
-
-        // Wait for the response with timeout
-        let response = match tokio::time::timeout(timeout, rx).await {
+        let server = self.inner.server;
+        let reply = tokio::time::timeout(udp_timeout, rx).await;
+        drop(guard);
+        let response = match reply {
             Ok(Ok(PoolReply::Complete(response))) => response,
             Ok(Ok(PoolReply::Truncated)) => {
-                tracing::debug!(server = %self.inner.server, name = %name, rtype = %rtype, "Forwarder UDP answer truncated; retrying over TCP");
-                transport::exchange_tcp(self.inner.server, name, rtype, flags, timeout).await?
+                tracing::debug!(%server, name = %name, rtype = %rtype, "Forwarder UDP answer truncated; retrying over TCP");
+                transport::exchange_tcp(server, name, rtype, flags, tcp_timeout).await?
             }
-            Ok(Err(_)) => {
-                anyhow::bail!("Forwarder response channel closed")
+            Ok(Ok(PoolReply::Rejected(reason))) => {
+                anyhow::bail!("unusable answer from forwarder {server}: {reason}")
             }
+            Ok(Err(_)) => anyhow::bail!("Forwarder response channel closed"),
             Err(_) => {
-                let mut pending = self.inner.pending.lock().await;
-                pending.remove(&id);
-                anyhow::bail!("Forwarder query timed out")
+                return Err(anyhow::Error::new(transport::Timeout {
+                    server,
+                    proto: "UDP",
+                }));
             }
         };
-        ensure_dnssec_transparent(&response, self.inner.server, flags)?;
+        ensure_dnssec_transparent(&response, server, flags)?;
         Ok(response)
     }
 
     /// Background loop that receives responses and dispatches to waiting queries.
     async fn recv_loop(&self, socket_idx: usize) {
+        let slot = &self.inner.sockets[socket_idx];
         let mut buf = vec![0u8; transport::udp_recv_buf_len()];
         loop {
-            let len = match self.inner.sockets[socket_idx].recv(&mut buf).await {
+            let len = match slot.socket.recv(&mut buf).await {
                 Ok(len) => len,
                 Err(e) => {
                     tracing::debug!(error = %e, "Forwarder recv error");
@@ -159,37 +238,41 @@ impl ForwarderPool {
                 continue;
             }
             let id = u16::from_be_bytes([buf[0], buf[1]]);
+            // No pending query for this ID: a late / duplicate response.
+            if !slot.pending.lock().contains_key(&id) {
+                continue;
+            }
 
-            // Look up the pending query
-            let sender = {
-                let mut pending = self.inner.pending.lock().await;
-                pending.remove(&id)
+            let wire = &buf[..len];
+            // Truncated or larger than we advertised: the waiting query
+            // re-asks over TCP (which re-validates the question itself).
+            let reply = if transport::wire_truncated(wire) || transport::udp_oversized(len) {
+                PoolReply::Truncated
+            } else if let Err(e) = transport::check_wire_counts(wire) {
+                PoolReply::Rejected(e.to_string())
+            } else {
+                match Message::decode(wire) {
+                    Ok(response) => PoolReply::Complete(response),
+                    Err(e) => PoolReply::Rejected(format!("undecodable response: {e}")),
+                }
             };
 
-            if let Some((expected_name, expected_type, tx)) = sender {
-                // Truncated or larger than we advertised: the waiting query
-                // re-asks over TCP (which re-validates the question itself).
-                if transport::wire_truncated(&buf[..len]) || transport::udp_oversized(len) {
-                    let _ = tx.send(PoolReply::Truncated);
-                    continue;
-                }
-                match Message::decode(&buf[..len]) {
-                    Ok(response) => {
-                        // Validate QNAME/QTYPE match to prevent cache poisoning
-                        if transport::check_response(&response, id, &expected_name, expected_type)
-                            .is_ok()
-                        {
-                            let _ = tx.send(PoolReply::Complete(response));
-                        } else {
-                            tracing::debug!("Forwarder response QNAME/QTYPE mismatch, dropping");
-                        }
-                    }
-                    Err(e) => {
-                        tracing::debug!(error = %e, "Failed to decode forwarder response");
-                    }
-                }
+            let mut pending = slot.pending.lock();
+            let Some(p) = pending.get(&id) else {
+                continue;
+            };
+            // Validate QNAME/QTYPE match to prevent cache poisoning; a
+            // mismatch leaves the query waiting for the real answer.
+            if let PoolReply::Complete(response) = &reply
+                && transport::check_response(response, id, &p.name, p.rtype).is_err()
+            {
+                tracing::debug!("Forwarder response QNAME/QTYPE mismatch, dropping");
+                continue;
             }
-            // If no pending query for this ID, it's a late/duplicate response — drop it
+            if let Some(p) = pending.remove(&id) {
+                drop(pending);
+                let _ = p.tx.send(reply);
+            }
         }
     }
 }
@@ -473,5 +556,116 @@ mod tests {
         assert_eq!(resp.answers.len(), 4);
         assert_eq!(fwd.udp_count(), 1);
         assert_eq!(fwd.tcp_count(), 1);
+    }
+
+    fn ids(list: &[u16]) -> impl FnMut() -> u16 + '_ {
+        let mut i = 0;
+        move || {
+            let id = list[i.min(list.len() - 1)];
+            i += 1;
+            id
+        }
+    }
+
+    /// P22: an ID collision draws another ID; it never overwrites the
+    /// query in flight, and gives up when no free ID turns up.
+    #[tokio::test]
+    async fn id_collision_never_overwrites_a_pending_query() {
+        let fwd = forwarder(Opt::Echo).await;
+        let pool = ForwarderPool::new(fwd.addr).await.unwrap();
+        let other = DnsName::from_str("other.test").unwrap();
+
+        let (id1, _rx1, g1) = pool
+            .register(0, &qname(), RecordType::A, ids(&[7]))
+            .unwrap();
+        assert_eq!(id1, 7);
+        let (id2, _rx2, g2) = pool
+            .register(0, &other, RecordType::A, ids(&[7, 7, 9]))
+            .unwrap();
+        assert_eq!(id2, 9);
+        {
+            let pending = pool.inner.sockets[0].pending.lock();
+            assert_eq!(pending[&7].name, qname());
+            assert_eq!(pending[&9].name, other);
+        }
+        // Every draw collides: refused, nothing replaced.
+        assert!(pool.register(0, &other, RecordType::A, ids(&[7])).is_err());
+        assert_eq!(pool.inner.sockets[0].pending.lock()[&7].name, qname());
+        // Sockets have separate ID spaces.
+        let (id3, _rx3, _g3) = pool.register(1, &other, RecordType::A, ids(&[7])).unwrap();
+        assert_eq!(id3, 7);
+
+        drop((g1, g2));
+        assert!(pool.inner.sockets[0].pending.lock().is_empty());
+    }
+
+    /// A finished query's guard must not remove a later query that reuses
+    /// its ID.
+    #[tokio::test]
+    async fn stale_guard_leaves_a_reused_id_alone() {
+        let fwd = forwarder(Opt::Echo).await;
+        let pool = ForwarderPool::new(fwd.addr).await.unwrap();
+        let (_, _rx1, g1) = pool
+            .register(0, &qname(), RecordType::A, ids(&[5]))
+            .unwrap();
+        // The receive loop answered the first query and took its entry.
+        pool.inner.sockets[0].pending.lock().remove(&5);
+        let (_, _rx2, _g2) = pool
+            .register(0, &qname(), RecordType::AAAA, ids(&[5]))
+            .unwrap();
+        drop(g1);
+        assert_eq!(
+            pool.inner.sockets[0].pending.lock()[&5].rtype,
+            RecordType::AAAA
+        );
+    }
+
+    /// Cancelled or timed-out queries leave nothing pending behind.
+    #[tokio::test]
+    async fn timed_out_query_is_unregistered() {
+        let silent = test_server::start(Arc::new(|_, _| None)).await;
+        let pool = ForwarderPool::new(silent.addr).await.unwrap();
+        let err = pool
+            .query(
+                &qname(),
+                RecordType::A,
+                QueryFlags::forwarded(false),
+                Duration::from_millis(50),
+            )
+            .await
+            .unwrap_err();
+        assert!(transport::is_timeout(&err), "{err}");
+        assert!(
+            pool.inner
+                .sockets
+                .iter()
+                .all(|s| s.pending.lock().is_empty())
+        );
+    }
+
+    #[tokio::test]
+    async fn pool_handles_concurrent_queries() {
+        let fwd = forwarder(Opt::Echo).await;
+        let pool = ForwarderPool::new(fwd.addr).await.unwrap();
+        let tasks: Vec<_> = (0..64)
+            .map(|i| {
+                let pool = pool.clone();
+                tokio::spawn(async move {
+                    let n = DnsName::from_str(&format!("q{i}.test")).unwrap();
+                    pool.query(&n, RecordType::A, QueryFlags::forwarded(false), T)
+                        .await
+                        .map(|r| r.questions[0].name == n)
+                })
+            })
+            .collect();
+        for t in tasks {
+            assert!(t.await.unwrap().unwrap());
+        }
+        assert!(
+            pool.inner
+                .sockets
+                .iter()
+                .all(|s| s.pending.lock().is_empty())
+        );
     }
 }
