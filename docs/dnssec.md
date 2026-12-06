@@ -26,7 +26,7 @@ dnssec = true</code></pre>
       <li><strong>Secure answers</strong> get the AD bit, but only for clients that sent DO or AD in their query.</li>
       <li><strong>Insecure answers</strong> (provably unsigned zones, names under a negative trust anchor) are served normally, without AD.</li>
       <li><strong>Bogus answers</strong> (bad or missing signatures, expired signatures, broken chains, missing denial proofs) answer <strong>SERVFAIL</strong> with an Extended DNS Error (RFC 8914) saying why. The SERVFAIL is cached for 60 seconds, so a fixed zone recovers quickly, and Bogus data is <strong>never</strong> served from serve-stale.</li>
-      <li><strong>Indeterminate</strong> results (validation couldn't finish: a DS or DNSKEY fetch failed, or the query ran out of its budget) answer SERVFAIL with EDE 5 and are not cached.</li>
+      <li><strong>Indeterminate</strong> results (validation couldn't finish: a DS or DNSKEY fetch failed, or the query ran out of its budget) are not cached. The client gets SERVFAIL with EDE 5 — unless serve-stale is on and the cache still holds an answer within its stale window, in which case that stale answer is served (never with AD, and never past its signatures' expiry).</li>
     </ul>
 
     <h3>What clients see</h3>
@@ -47,7 +47,7 @@ dnssec = true</code></pre>
         <tr><td>9</td><td>DNSKEY Missing — no key matches the signature</td></tr>
         <tr><td>10</td><td>RRSIGs Missing</td></tr>
         <tr><td>12</td><td>NSEC Missing — no valid denial-of-existence proof</td></tr>
-        <tr><td>27</td><td>Unsupported NSEC3 Iterations Value</td></tr>
+        <tr><td>27</td><td>Unsupported NSEC3 Iterations Value — on SERVFAIL above 500 iterations, and also on <em>NOERROR / NXDOMAIN</em> answers that are Insecure because the zone uses 151–500 iterations (RFC 9276 §3.2). EDE 27 on an answer is informational, not a failure.</td></tr>
       </tbody>
     </table></div>
     <p>Check one with <code>dig +dnssec example.com @your-resolver</code>: the EDE shows up in the <code>OPT PSEUDOSECTION</code>. Add <code>+cd</code> to see the data rDNS rejected.</p>
@@ -71,11 +71,11 @@ dnssec = false                       # private zone: don't validate</code></pre>
       <tbody>
         <tr><td><code>dnssec</code></td><td><code>false</code></td><td>Turn validation on.</td></tr>
         <tr><td><code>trust_anchor_file</code></td><td>built-in root anchors</td><td>A file of DS and/or DNSKEY records in zone-file syntax (the format of Unbound's <code>trust-anchor-file</code> or <code>dig . DNSKEY</code> output; <code>;</code> comments allowed). It <em>replaces</em> the built-in anchors, so list every anchor you want. Read at startup.</td></tr>
-        <tr><td><code>insecure_domains</code></td><td><code>[]</code></td><td>Negative trust anchors (RFC 7646): these names and everything below them are never validated and are queried upstream without DO.</td></tr>
+        <tr><td><code>insecure_domains</code></td><td><code>[]</code></td><td>Negative trust anchors (RFC 7646): these names and everything below them are never validated. Queries for them to forwarders and forward zones are sent without DO and CD; during full recursion (no forwarders) with validation on, rDNS still sends DO to authoritative servers, as it does for every iterative query.</td></tr>
         <tr><td><code>dnssec_builtin_insecure_domains</code></td><td><code>true</code></td><td>Also treat the built-in special-use and private names as negative trust anchors (list below).</td></tr>
         <tr><td><code>dnssec_clock_skew_secs</code></td><td><code>300</code></td><td>Tolerance on RRSIG inception and expiration times.</td></tr>
         <tr><td><code>dnssec_allow_sha1</code></td><td><code>true</code></td><td>Validate RSA/SHA-1 signatures (algorithms 5 and 7). When <code>false</code>, zones signed only with them are treated as unsigned (Insecure).</td></tr>
-        <tr><td><code>forward_zones[].dnssec</code></td><td><code>true</code></td><td>Validate answers for this forward zone. <code>false</code> makes the zone a negative trust anchor and queries its servers without DO, so servers that don't speak EDNS or DNSSEC still work.</td></tr>
+        <tr><td><code>forward_zones[].dnssec</code></td><td><code>true</code></td><td>Validate answers for this forward zone. <code>false</code> makes the zone a negative trust anchor and queries its servers without DO and CD, so servers that don't handle DNSSEC (and don't echo DO) still work. Queries still carry an EDNS OPT record: a server that rejects EDNS outright (FORMERR) is not supported.</td></tr>
       </tbody>
     </table></div>
 
@@ -87,11 +87,11 @@ dnssec = false                       # private zone: don't validate</code></pre>
       <li><code>lan</code>, <code>home</code>, <code>corp</code>, <code>mail</code></li>
       <li>Reverse zones for private and special address space: <code>10.in-addr.arpa</code>, <code>16.172.in-addr.arpa</code>–<code>31.172.in-addr.arpa</code>, <code>168.192.in-addr.arpa</code>, <code>254.169.in-addr.arpa</code>, <code>64.100.in-addr.arpa</code>–<code>127.100.in-addr.arpa</code>, and the IPv6 ULA (<code>fc00::/7</code>) and link-local (<code>fe80::/10</code>) reverse zones</li>
     </ul>
-    <p><code>rdns-control dnssec-status</code> lists every negative trust anchor in force.</p>
+    <p><code>rdns-control dnssec-status</code> shows how many negative trust anchors are in force (built-in, configured and opted-out forward zones together); the built-in list is the one above.</p>
 
     <h2>Operations</h2>
     <h3><code>rdns-control</code></h3>
-    <pre><code>rdns-control dnssec-status   # enabled?, trust anchors, negative trust anchors,
+    <pre><code>rdns-control dnssec-status   # enabled?, trust anchors, negative trust anchor count,
                              # key cache, validation counters, budgets
 rdns-control flush-dnssec    # drop the key cache and cached Bogus SERVFAILs</code></pre>
     <p>Run <code>flush-dnssec</code> after fixing a broken zone or a wrong clock, so the next query is validated afresh instead of waiting out the 60-second Bogus cache. Changing <code>insecure_domains</code> or the trust anchors needs a restart.</p>

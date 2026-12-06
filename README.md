@@ -159,7 +159,7 @@ With validation on, rDNS:
 - **Validation needs a correct clock.** A host that boots with a wrong clock gets SERVFAIL for every signed name, including its NTP servers' names. Give NTP a static address or put its domain in `insecure_domains`; rDNS logs an ERROR at startup if the clock reads before 2026-12-01.
 - **Forwarders that strip DNSSEC** (some routers and filtering services) stop working. Use a DNSSEC-capable forwarder or full recursion.
 
-Operations: `rdns-control dnssec-status` shows the trust anchors, negative trust anchors, key cache and counters; `rdns-control flush-dnssec` drops the key cache and cached Bogus answers (after fixing a zone or the clock). Prometheus metrics: `rdns_dnssec_enabled`, `rdns_dnssec_validations_total{status}`, `rdns_dnssec_bogus_total{ede}`, `rdns_dnssec_validation_seconds`, `rdns_dnssec_key_cache_{entries,hits_total,misses_total}`, `rdns_dnssec_forward_zone_bogus_total` and `rdns_resolver_budget_exhausted_total{budget}`. A WARN is logged when a forward zone answers Bogus.
+Operations: `rdns-control dnssec-status` shows the trust anchors, the number of negative trust anchors, the key cache and counters; `rdns-control flush-dnssec` drops the key cache and cached Bogus answers (after fixing a zone or the clock). Prometheus metrics: `rdns_dnssec_enabled`, `rdns_dnssec_validations_total{status}`, `rdns_dnssec_bogus_total{ede}`, `rdns_dnssec_validation_seconds`, `rdns_dnssec_key_cache_{entries,hits_total,misses_total}`, `rdns_dnssec_forward_zone_bogus_total` and `rdns_resolver_budget_exhausted_total{budget}`. A WARN is logged when a forward zone answers Bogus.
 
 Full guide: [docs/dnssec.md](docs/dnssec.md) ([website](https://zerosandonesllc.github.io/rDNS/dnssec/)).
 
