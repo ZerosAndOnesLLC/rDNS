@@ -1,9 +1,9 @@
-use super::events::{BlockEvent, BlockEvents};
+use super::events::BlockEvents;
 use super::policy::{PolicyAction, RpzTrigger, action_from_rdata};
 use crate::fasthash::FxBuildHasher;
 use crate::protocol::name::DnsName;
 use crate::protocol::rdata::RData;
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -49,8 +49,9 @@ pub struct RpzEngine {
     write_lock: Arc<Mutex<()>>,
     /// Persistent zone registry. Counters in here outlive the rule state.
     zones: Arc<RwLock<HashMap<String, ZoneInfo>>>,
-    /// Optional event sink for live block streaming.
-    events: Arc<RwLock<Option<BlockEvents>>>,
+    /// Optional event sink for live block streaming. Read lock-free on
+    /// every hit.
+    events: Arc<ArcSwapOption<BlockEvents>>,
 }
 
 /// Lowercased labels of a wildcard base name. `Vec<Vec<u8>>: Borrow<[Vec<u8>]>`
@@ -137,10 +138,7 @@ impl RpzState {
     fn match_wildcard(&self, labels: &[Vec<u8>]) -> Option<&RuleEntry> {
         let n = labels.len();
         // A `*.base` trigger matches strictly below `base`: k < n labels.
-        let Some(hi) = n.checked_sub(1) else {
-            return None;
-        };
-        let hi = hi.min(self.wild_max_labels);
+        let hi = n.checked_sub(1)?.min(self.wild_max_labels);
         let lo = self.wild_min_labels;
         if lo > hi {
             return None;
@@ -163,13 +161,13 @@ impl RpzEngine {
             inner: Arc::new(ArcSwap::from_pointee(RpzState::default())),
             write_lock: Arc::new(Mutex::new(())),
             zones: Arc::new(RwLock::new(HashMap::new())),
-            events: Arc::new(RwLock::new(None)),
+            events: Arc::new(ArcSwapOption::empty()),
         }
     }
 
     /// Install a [`BlockEvents`] sink. Subsequent matches will be recorded.
     pub fn set_event_sink(&self, sink: BlockEvents) {
-        *self.events.write() = Some(sink);
+        self.events.store(Some(Arc::new(sink)));
     }
 
     /// Look up (or create) the persistent counter for a zone name.
@@ -323,7 +321,7 @@ impl RpzEngine {
     }
 
     fn notify(&self, qname: &DnsName, action: &PolicyAction, zone: &Arc<str>) {
-        let guard = self.events.read();
+        let guard = self.events.load();
         let Some(events) = guard.as_ref() else { return };
         let action_str = match action {
             PolicyAction::NxDomain => "nxdomain",
@@ -338,12 +336,7 @@ impl RpzEngine {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        events.record(BlockEvent {
-            ts,
-            qname: qname.to_dotted(),
-            action: action_str,
-            zone: zone.to_string(),
-        });
+        events.record(ts, qname, action_str, zone);
     }
 
     pub fn rule_count(&self) -> usize {
@@ -829,8 +822,8 @@ safe.tracking.com CNAME rpz-passthru.
         engine.check(&DnsName::from_str("blocked.com").unwrap());
         let recent = sink.recent(10);
         assert_eq!(recent.len(), 1);
-        assert_eq!(recent[0].qname, "blocked.com.");
+        assert_eq!(recent[0].qname(), "blocked.com.");
         assert_eq!(recent[0].action, "nxdomain");
-        assert_eq!(recent[0].zone, "z.local.");
+        assert_eq!(&*recent[0].zone, "z.local.");
     }
 }

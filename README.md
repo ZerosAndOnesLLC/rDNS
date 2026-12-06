@@ -19,7 +19,7 @@ A high-performance, security-focused DNS server written in Rust. Supports recurs
 - **Authoritative Server** — Serve zones from RFC 1035 zone files or PostgreSQL
 - **DNS-over-TLS** — RFC 7858 encrypted DNS on port 853 via rustls
 - **DNSSEC** — Validation is **not yet implemented**; `resolver.dnssec = true` is rejected at startup. Run a validating resolver upstream if you need it.
-- **RPZ Filtering** — Block/redirect domains via Response Policy Zones
+- **RPZ Filtering** — Block/redirect domains via Response Policy Zones (exact QNAME triggers take precedence over `*.domain` wildcards; among wildcards the most specific match wins; lookups are hash-indexed, so cost does not grow with feed size)
 - **Sharded Cache** — Concurrent cache with TTL eviction, negative caching, configurable bounds
 - **Control Interface** — Unix socket control with `rdns-control` CLI
 - **Prometheus Metrics** — `/metrics` endpoint for monitoring
