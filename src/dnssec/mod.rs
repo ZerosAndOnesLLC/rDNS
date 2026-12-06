@@ -30,4 +30,4 @@ pub mod validator;
 pub mod verify;
 
 pub use trust_anchor::ValidationStatus;
-pub use validator::{DnssecValidator, VALIDATION_IMPLEMENTED};
+pub use validator::DnssecValidator;

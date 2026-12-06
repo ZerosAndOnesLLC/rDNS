@@ -142,9 +142,6 @@ insecure_domains = ["corp.example.com"]</code></pre>
     <h3>Forwarders that strip DNSSEC</h3>
     <p>With validation on, forwarded queries carry the DO bit, and a forwarder must pass DNSSEC records through and echo DO. A forwarder that doesn't (some home routers, filtering services, older dnsmasq) is treated as failing, as if it hadn't answered, and rDNS logs an ERROR naming it. Use a forwarder that supports DNSSEC (1.1.1.1, 8.8.8.8, 9.9.9.9 all do), switch to full recursion (<code>forwarders = []</code>), or, for a single forward zone, set <code>dnssec = false</code>.</p>
 
-    <h3>Forward zones pointed at authoritative servers</h3>
-    <p>In forwarding mode rDNS expects the upstream to resolve CNAME chains. If a forward zone's servers are authoritative-only and answer a CNAME whose target lives in another zone, the chain arrives incomplete and is answered Bogus (EDE 12), even though the zones are correctly signed. Point the forward zone at a recursive resolver, or set <code>dnssec = false</code> on it. (Availability only: nothing forged is accepted.)</p>
-
     <h3 id="sha1">SHA-1 and Ed448</h3>
     <p>RSA/SHA-1 (algorithms 5 and 7) is deprecated for signing but still used by some zones. In 1.20.0 <code>dnssec_allow_sha1 = true</code> validates them, so those zones get full protection. Set it to <code>false</code> to treat SHA-1-only zones as unsigned (Insecure — answered, but never AD). Ed448 (16) is validated; it's rare in practice.</p>
 

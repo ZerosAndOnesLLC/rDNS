@@ -6,15 +6,6 @@ use super::verify::Clock;
 use crate::protocol::name::DnsName;
 use std::sync::Arc;
 
-/// Whether rDNS performs cryptographic DNSSEC validation (RRSIG verification
-/// and a chain of trust from the root trust anchors).
-///
-/// While this is `false`, `resolver.dnssec = true` is rejected at config load
-/// and the documentation must not claim validation. Tests enforce both, so
-/// flipping this is the single switch that has to accompany a real
-/// implementation.
-pub const VALIDATION_IMPLEMENTED: bool = false;
-
 /// Default tolerance on RRSIG inception / expiration.
 pub const DEFAULT_CLOCK_SKEW_SECS: u64 = 300;
 
@@ -287,7 +278,7 @@ mod tests {
 
     #[test]
     fn settings_from_config() {
-        let cfg = crate::config::Config::parse_allowing_unreleased_dnssec(
+        let cfg = crate::config::Config::parse(
             "[server]\nmode = \"resolver\"\n[resolver]\ndnssec = true\ninsecure_domains = [\"lan\", \"corp.example\"]\n\
              dnssec_clock_skew_secs = 60\ndnssec_allow_sha1 = false\n",
         )
@@ -323,7 +314,7 @@ mod tests {
         }
 
         // Builtins off; a forward zone opting out of validation.
-        let cfg = crate::config::Config::parse_allowing_unreleased_dnssec(
+        let cfg = crate::config::Config::parse(
             "[server]\nmode = \"resolver\"\n[resolver]\ndnssec = true\n\
              dnssec_builtin_insecure_domains = false\n\
              [[resolver.forward_zones]]\nname = \"corp.example.com\"\nforwarders = [\"10.0.0.1\"]\ndnssec = false\n\
@@ -336,7 +327,7 @@ mod tests {
         assert!(!v.nta_covers(&name("www.signed.example.com")));
         assert!(!v.nta_covers(&name("printer.lan")));
 
-        let cfg = crate::config::Config::parse_allowing_unreleased_dnssec(
+        let cfg = crate::config::Config::parse(
             "[server]\nmode = \"resolver\"\n[resolver]\ntrust_anchor_file = \"/nonexistent/anchors\"\n",
         )
         .unwrap();
@@ -344,7 +335,7 @@ mod tests {
     }
 
     /// User-facing docs and example configs, checked by
-    /// `docs_do_not_claim_validation`.
+    /// `docs_describe_validation_as_opt_in`.
     const USER_DOCS: &[(&str, &str)] = &[
         ("README.md", include_str!("../../README.md")),
         ("SECURITY.md", include_str!("../../SECURITY.md")),
@@ -355,6 +346,7 @@ mod tests {
         ("docs/use-cases.md", include_str!("../../docs/use-cases.md")),
         ("docs/install.md", include_str!("../../docs/install.md")),
         ("docs/docs.md", include_str!("../../docs/docs.md")),
+        ("docs/dnssec.md", include_str!("../../docs/dnssec.md")),
         ("docs/compare.md", include_str!("../../docs/compare.md")),
         ("docs/_config.yml", include_str!("../../docs/_config.yml")),
         (
@@ -367,44 +359,53 @@ mod tests {
         ),
     ];
 
-    /// Regression guard for the false-assurance bug: while validation is
-    /// unimplemented, no user-facing doc may claim it or show a config that
-    /// enables it (such a config would also fail to load).
+    /// Guard against the false-assurance bug (GHSA-wgf7-v5qj-7wmc) coming
+    /// back in another form: validation exists but is opt-in in this
+    /// release, so no user-facing doc may say it is on by default, the
+    /// shipped example config must not turn it on (how-to snippets in the
+    /// docs may), and the main docs must call it opt-in.
     #[test]
-    fn docs_do_not_claim_validation() {
-        if VALIDATION_IMPLEMENTED {
-            return;
-        }
-        const CLAIMS: &[&str] = &[
-            "chain of trust verification",
-            "verifies the chain",
+    fn docs_describe_validation_as_opt_in() {
+        const ON_BY_DEFAULT: &[&str] = &[
             "validated by default",
-            "full dnssec validation",
-            "dnssec validation, and",
-            "dnssec validation, caching",
-            "dnssec, rpz",
-            "dnssec, dot",
-            "with dnssec and dot",
-            "dnssec validation\n    values: [\"yes\"",
+            "validation by default",
+            "on by default",
+            "enabled by default",
+            "defaults to true",
+            "default: true",
         ];
         let mut problems = Vec::new();
         for (file, text) in USER_DOCS {
             let lower = text.to_lowercase();
-            for claim in CLAIMS {
-                if lower.contains(claim) {
-                    problems.push(format!("{file}: claims DNSSEC validation ({claim:?})"));
+            for (n, line) in lower.lines().enumerate() {
+                // Lines about other resolvers (Unbound validates by
+                // default) are not claims about rDNS.
+                if (line.contains("dnssec") || line.contains("validat"))
+                    && !line.contains("unbound")
+                {
+                    for claim in ON_BY_DEFAULT {
+                        if line.contains(claim) && !line.contains("not on by default") {
+                            problems.push(format!("{file}:{}: says {claim:?}", n + 1));
+                        }
+                    }
+                }
+                let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+                if *file == "rdns.toml.example" && compact.starts_with("dnssec=true") {
+                    problems.push(format!("{file}:{}: config turns validation on", n + 1));
                 }
             }
-            for (n, line) in lower.lines().enumerate() {
-                let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-                if compact.starts_with("dnssec=true") {
-                    problems.push(format!("{file}:{}: enables resolver.dnssec", n + 1));
-                }
+        }
+        for (file, text) in USER_DOCS
+            .iter()
+            .filter(|(f, _)| ["README.md", "SECURITY.md", "docs/dnssec.md"].contains(f))
+        {
+            if !text.to_lowercase().contains("opt-in") {
+                problems.push(format!("{file}: doesn't describe validation as opt-in"));
             }
         }
         assert!(
             problems.is_empty(),
-            "docs claim DNSSEC validation, which is not implemented:\n{}",
+            "docs must describe DNSSEC validation as opt-in:\n{}",
             problems.join("\n")
         );
     }
