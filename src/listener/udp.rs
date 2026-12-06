@@ -542,3 +542,90 @@ fn udp_worker_count() -> usize {
     }
     (num_cpus() * 3 / 4).clamp(2, 32)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dnssec::lab::LabBuilder;
+    use crate::protocol::name::DnsName;
+    use crate::protocol::record::RecordType;
+    use crate::resolver::transport::{QueryFlags, build_query};
+
+    /// A sync-path miss goes to the resolution task with the parsed
+    /// question and EDNS, and the reply equals the full query path's.
+    #[tokio::test]
+    async fn miss_task_answers_like_the_full_path() {
+        let mut b = LabBuilder::new();
+        b.zone("test");
+        b.zone("example.test").a("www.example.test", 1);
+        let lab = b.build().await;
+
+        let reference = {
+            let cache = CacheStore::new(1000, 0, 86_400, 300);
+            let r = lab.resolver_with_cache(cache.clone());
+            (cache, r)
+        };
+        let cache = CacheStore::new(1000, 0, 86_400, 300);
+        let ctx = Arc::new(QueryContext {
+            cache: cache.clone(),
+            resolver: Some(lab.resolver_with_cache(cache)),
+            auth: None,
+            rpz: RpzEngine::new(),
+            rate_limiter: RateLimiter::new(0),
+            acl: RecursionAcl::from_cidrs(&[]),
+            inflight: Arc::new(Semaphore::new(8)),
+            rrl: ResponseRateLimiter::new(0),
+        });
+        let server = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let src = client.local_addr().unwrap();
+
+        for (dnssec_ok, cd) in [(false, false), (true, false), (true, true)] {
+            let wire = build_query(
+                0x77,
+                &DnsName::from_str("www.example.test").unwrap(),
+                RecordType::A,
+                QueryFlags {
+                    rd: true,
+                    dnssec_ok,
+                    cd,
+                },
+            )
+            .encode();
+            let (ref_cache, ref_resolver) = &reference;
+            let want = super::super::handle_query(
+                &wire,
+                ref_cache,
+                &Some(ref_resolver.clone()),
+                &None,
+                &RpzEngine::new(),
+                true,
+            )
+            .await;
+            ref_cache.flush();
+            ctx.cache.flush();
+
+            // Cache miss: nothing to send synchronously.
+            assert!(process_datagram(&wire, src, &ctx, &server).is_none());
+            let mut buf = [0u8; 4096];
+            let (n, _) = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                client.recv_from(&mut buf),
+            )
+            .await
+            .expect("resolution task replied")
+            .unwrap();
+            let got = Message::decode(&buf[..n]).unwrap();
+            let want = Message::decode(&want).unwrap();
+            assert_eq!(got.header.id, want.header.id);
+            assert_eq!(got.header.rcode, want.header.rcode);
+            assert_eq!(got.header.ad, want.header.ad);
+            assert_eq!(got.header.cd, want.header.cd);
+            assert_eq!(got.answers.len(), want.answers.len());
+            assert_eq!(got.edns, want.edns);
+
+            // Now cached: answered synchronously.
+            assert!(process_datagram(&wire, src, &ctx, &server).is_some());
+        }
+    }
+}
