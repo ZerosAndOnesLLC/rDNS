@@ -32,6 +32,12 @@ All notable changes to rDNS are documented in this file. The format is based on
     not validate, and the docs now say so.
   - A test keeps the docs honest: no user-facing doc may say validation is
     on by default, and the example config must not turn it on.
+- **Forwarded queries used four fixed source ports.** The forwarder pool
+  multiplexed every query to the primary forwarder over four long-lived UDP
+  sockets, so an off-path attacker trying to spoof an answer only had to
+  match the 16-bit query ID on one of four known ports. Each forwarded
+  query now uses its own connected socket on a random ephemeral port, as
+  iterative queries already did.
 - TLS now uses only the aws-lc-rs provider, so DoT clients that support it
   negotiate the post-quantum hybrid key exchange X25519MLKEM768.
 
