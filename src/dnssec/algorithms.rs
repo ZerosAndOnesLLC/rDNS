@@ -18,7 +18,9 @@ pub enum Algorithm {
     EcdsaP384Sha384,
     /// Ed25519 (algorithm 15) — RECOMMENDED
     Ed25519,
-    /// Any other algorithm (including Ed448, 16, which aws-lc-rs lacks)
+    /// Ed448 (algorithm 16) — MAY implement
+    Ed448,
+    /// Any other algorithm
     Unknown(u8),
 }
 
@@ -32,6 +34,7 @@ impl From<u8> for Algorithm {
             13 => Self::EcdsaP256Sha256,
             14 => Self::EcdsaP384Sha384,
             15 => Self::Ed25519,
+            16 => Self::Ed448,
             v => Self::Unknown(v),
         }
     }
@@ -47,6 +50,7 @@ impl From<Algorithm> for u8 {
             Algorithm::EcdsaP256Sha256 => 13,
             Algorithm::EcdsaP384Sha384 => 14,
             Algorithm::Ed25519 => 15,
+            Algorithm::Ed448 => 16,
             Algorithm::Unknown(v) => v,
         }
     }
@@ -149,7 +153,8 @@ mod tests {
         assert_eq!(Algorithm::from(8), Algorithm::RsaSha256);
         assert_eq!(Algorithm::from(13), Algorithm::EcdsaP256Sha256);
         assert_eq!(Algorithm::from(15), Algorithm::Ed25519);
-        assert_eq!(Algorithm::from(16), Algorithm::Unknown(16));
+        assert_eq!(Algorithm::from(16), Algorithm::Ed448);
+        assert_eq!(Algorithm::from(17), Algorithm::Unknown(17));
     }
 
     #[test]
@@ -159,7 +164,8 @@ mod tests {
             assert!(alg.is_supported(true));
         }
         assert!(Algorithm::RsaSha256.is_supported(false));
-        assert!(!Algorithm::Unknown(16).is_supported(true));
+        assert!(Algorithm::Ed448.is_supported(false));
+        assert!(!Algorithm::Unknown(3).is_supported(true)); // DSA
         assert!(!Algorithm::Unknown(1).is_supported(true)); // RSAMD5
     }
 }

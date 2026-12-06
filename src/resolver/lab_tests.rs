@@ -956,3 +956,147 @@ fn huge_message_processing_is_linear() {
         started.elapsed()
     );
 }
+
+// ------------------------------------------- forwarder chains (PR #110 review)
+
+fn soa(zone: &str) -> ResourceRecord {
+    rr(
+        zone,
+        RecordType::SOA,
+        RData::SOA(crate::protocol::rdata::SoaData {
+            mname: name("ns.invalid"),
+            rname: name("hostmaster.invalid"),
+            serial: 1,
+            refresh: 3600,
+            retry: 600,
+            expire: 86_400,
+            minimum: 300,
+        }),
+    )
+}
+
+fn forwarding_resolver(fwd: &MockServer) -> Resolver {
+    Resolver::new(
+        cache(),
+        vec![fwd.addr],
+        10,
+        DnssecValidator::new(false),
+        false,
+        30,
+    )
+}
+
+async fn query_type(r: &Resolver, n: &str, rtype: RecordType) -> Message {
+    r.resolve(&name(n), rtype, RecordClass::IN, ClientFlags::default())
+        .await
+}
+
+/// Regression (PR #110 review R1): a recursive forwarder that already
+/// chased the chain answers CNAME + NODATA (SOA in authority). That answer
+/// is complete: it must not be re-asked for the chain's end. Validation off
+/// (the default config).
+#[tokio::test]
+async fn complete_forwarder_nodata_chain_is_not_requeried() {
+    let fwd = mock(|q, qn| {
+        let mut resp = test_server::reply_to(q);
+        resp.header.ra = true;
+        if qn == "www.example.test." {
+            resp.answers = vec![rr(
+                "www.example.test",
+                RecordType::CNAME,
+                RData::CNAME(name("edge.cdn.test")),
+            )];
+        }
+        resp.authority = vec![soa("cdn.test")];
+        Some(resp)
+    })
+    .await;
+    let r = forwarding_resolver(&fwd);
+    let m = query_type(&r, "www.example.test", RecordType::AAAA).await;
+    assert_eq!(m.header.rcode, Rcode::NoError);
+    assert_eq!(m.answers.len(), 1, "the CNAME");
+    assert_eq!(
+        fwd.udp_count(),
+        1,
+        "one upstream query, not a second for the chain end"
+    );
+
+    // ANY is never chased either.
+    let m = query_type(&r, "www.example.test", RecordType::ANY).await;
+    assert_eq!(m.header.rcode, Rcode::NoError);
+    assert_eq!(fwd.udp_count(), 2);
+}
+
+/// A forwarder that does NOT chase (only the first link, no SOA) still
+/// gets the chain completed.
+#[tokio::test]
+async fn incomplete_forwarder_chain_is_completed() {
+    let fwd = mock(|q, qn| {
+        let mut resp = test_server::reply_to(q);
+        resp.header.ra = true;
+        match qn {
+            "www.example.test." => {
+                resp.answers = vec![rr(
+                    "www.example.test",
+                    RecordType::CNAME,
+                    RData::CNAME(name("host.other.test")),
+                )]
+            }
+            _ => resp.answers = vec![a(qn.trim_end_matches('.'), 7)],
+        }
+        Some(resp)
+    })
+    .await;
+    let r = forwarding_resolver(&fwd);
+    let m = query_type(&r, "www.example.test", RecordType::A).await;
+    assert_eq!(m.header.rcode, Rcode::NoError);
+    assert!(m.answers.contains(&a("host.other.test", 7)), "{m:?}");
+    assert_eq!(fwd.udp_count(), 2);
+}
+
+/// Regression (PR #110 review R2): a chain hop that fails (SERVFAIL) must
+/// not be cached as a positive CNAME-only NOERROR answer — the next client
+/// must get a fresh attempt, which succeeds once the upstream recovers.
+#[tokio::test]
+async fn failed_chain_hop_is_not_cached() {
+    let failing = Arc::new(AtomicBool::new(true));
+    let f = failing.clone();
+    let fwd = mock(move |q, qn| {
+        let mut resp = test_server::reply_to(q);
+        resp.header.ra = true;
+        match qn {
+            "www.example.test." => {
+                resp.answers = vec![rr(
+                    "www.example.test",
+                    RecordType::CNAME,
+                    RData::CNAME(name("app.provider.test")),
+                )]
+            }
+            _ if f.load(Ordering::SeqCst) => resp.header.rcode = Rcode::ServFail,
+            _ => resp.answers = vec![a(qn.trim_end_matches('.'), 9)],
+        }
+        Some(resp)
+    })
+    .await;
+    let r = forwarding_resolver(&fwd);
+    let m = query_type(&r, "www.example.test", RecordType::A).await;
+    assert_eq!(m.header.rcode, Rcode::ServFail, "{m:?}");
+
+    failing.store(false, Ordering::SeqCst);
+    let m = query_type(&r, "www.example.test", RecordType::A).await;
+    assert_eq!(m.header.rcode, Rcode::NoError, "failure was cached: {m:?}");
+    assert!(m.answers.contains(&a("app.provider.test", 9)));
+
+    // A plain upstream SERVFAIL isn't cached as an empty NOERROR either.
+    let down = mock(|q, _| {
+        let mut resp = test_server::reply_to(q);
+        resp.header.rcode = Rcode::ServFail;
+        Some(resp)
+    })
+    .await;
+    let r = forwarding_resolver(&down);
+    for _ in 0..2 {
+        let m = query_type(&r, "x.example.test", RecordType::A).await;
+        assert_eq!(m.header.rcode, Rcode::ServFail);
+    }
+}

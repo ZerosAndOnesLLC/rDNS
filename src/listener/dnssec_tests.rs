@@ -467,3 +467,37 @@ async fn cd_is_echoed_on_every_path() {
     let m = decode(handle_query(&plain, &new_cache(), &None, &None, &RpzEngine::new(), true).await);
     assert!(!m.header.cd);
 }
+
+/// EDE 27 on an answer that is Insecure because of the NSEC3 iteration
+/// limit (RFC 9276 §3.2) — on every path, including the UDP cached wire.
+#[tokio::test]
+async fn iteration_limited_insecure_answers_carry_ede_27() {
+    let mut b = LabBuilder::new();
+    b.zone("test");
+    b.zone("example.test").a("www.example.test", 1).denial = crate::dnssec::lab::Denial::Nsec3 {
+        iterations: crate::dnssec::denial::NSEC3_INSECURE_ITERATIONS + 50,
+        opt_out: false,
+    };
+    let lab = b.build().await;
+    let cache = new_cache();
+    let r = lab.resolver_with_cache(cache.clone());
+    for a in [EDNS, DO] {
+        let m = ask(&cache, &r, "nope.example.test", RecordType::A, a).await;
+        assert_eq!(m.header.rcode, Rcode::NxDomain);
+        assert!(!m.header.ad);
+        assert_eq!(
+            ede_codes(&m),
+            vec![ede::UNSUPPORTED_NSEC3_ITERATIONS],
+            "{a:?}"
+        );
+        let m = ask_fast(&cache, "nope.example.test", RecordType::A, a).unwrap();
+        assert_eq!(
+            ede_codes(&m),
+            vec![ede::UNSUPPORTED_NSEC3_ITERATIONS],
+            "fast {a:?}"
+        );
+    }
+    // A client without EDNS gets no OPT at all.
+    let m = ask_fast(&cache, "nope.example.test", RecordType::A, PLAIN).unwrap();
+    assert!(m.edns.is_none());
+}

@@ -76,8 +76,8 @@ Key security properties and the settings that matter:
 - **Rate limiting:** `security.rate_limit` (default 1000 queries/second per
   source IP) is a per-IP token bucket. Memory is bounded by capping tracked
   IPs per shard. Set it to `0` only behind another rate limiter.
-- **TCP and DNS-over-TLS** connections are capped (512 TCP, 256 DoT) to bound
-  resource use.
+- **TCP and DNS-over-TLS** connections are capped (4096 TCP, 2048 DoT, 64
+  per source) to bound resource use.
 - **Metrics** (`[metrics]`) are disabled by default and bind to
   `127.0.0.1:9153` when enabled. Keep them on localhost or a management
   network.
@@ -87,11 +87,49 @@ Key security properties and the settings that matter:
 - Query IDs come from the OS CSPRNG (`getrandom`).
 - Recursive queries to authoritative servers use a fresh UDP socket with an
   OS-assigned ephemeral source port per query.
-- rDNS does **not** perform DNSSEC validation yet. It does not verify RRSIGs,
-  request DNSSEC records upstream, or set the AD bit, and it refuses to start
-  with `resolver.dnssec = true`. Answers for signed zones get no more
-  protection than unsigned ones. If you need validation, put a validating
-  resolver (e.g. Unbound or BIND) upstream of rDNS.
+
+### DNSSEC validation
+
+DNSSEC validation is available from 1.20.0 and is **opt-in**: it is **off by
+default in 1.20.0** (`resolver.dnssec = false`) and is planned to become the
+default in a later release. With it off, answers for signed zones get no more
+protection than unsigned ones, rDNS does not request DNSSEC records upstream,
+and it never sets the AD bit.
+
+With `resolver.dnssec = true`, rDNS verifies a chain of trust from the IANA
+root trust anchors (or `trust_anchor_file`) to every answer, which protects
+clients against:
+
+- **Forged or poisoned answers** for signed zones (off-path spoofing, a
+  compromised or malicious upstream, on-path tampering): they fail
+  validation and are answered SERVFAIL with an Extended DNS Error instead of
+  being served or cached as good data.
+- **Forged denials** — a fake NXDOMAIN or NODATA for a signed zone needs a
+  valid NSEC / NSEC3 proof.
+- **Downgrade by stripping** — removing signatures from a signed zone's
+  answer, or a forwarder that drops DNSSEC records, is detected rather than
+  accepted as unsigned data.
+- **Replay of expired data** — signatures outside their validity window
+  (with `dnssec_clock_skew_secs` of slack) are rejected.
+- **Validation-cost denial of service** (KeyTrap, CVE-2023-50387, and
+  NSEC3 hashing, CVE-2023-50868) — each client query is capped in signature
+  verifications and NSEC3 hashes, and NSEC3 iteration counts follow RFC 9276.
+
+What it does not do:
+
+- It protects only **signed** zones. Unsigned (Insecure) zones, names under
+  a negative trust anchor (`insecure_domains`, forward zones with
+  `dnssec = false`, and the built-in private names unless
+  `dnssec_builtin_insecure_domains = false`) are not validated.
+- It does not protect the path between rDNS and its clients. Clients that
+  trust the AD bit must reach rDNS over a trusted network or DNS-over-TLS.
+- Clients that set CD (checking disabled) get unvalidated data by design.
+- It depends on the system clock. An attacker who can move the clock can
+  make signatures look valid or invalid.
+- RFC 5011 automated root key rollover is not implemented; a root KSK
+  rollover needs an rDNS upgrade or a maintained `trust_anchor_file`.
+
+Bypasses of any of the above are in scope; see [Scope](#scope).
 
 ### Privilege reduction and sandboxing
 

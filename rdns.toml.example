@@ -37,7 +37,6 @@ stale_answer_ttl = 30       # TTL sent to clients on stale answers
 # Set to upstream servers for forwarder mode
 forwarders = []
 # forwarders = ["1.1.1.1", "8.8.8.8"]
-# dnssec = false  # validation not yet implemented; true is rejected at startup
 qname_minimization = true
 max_recursion_depth = 30
 # DNS64 (RFC 6147): synthesize AAAA from A records for v6-only clients
@@ -45,6 +44,36 @@ max_recursion_depth = 30
 # prefix; only /96 is supported (default: the well-known 64:ff9b::/96).
 # dns64 = true
 # dns64_prefix = "64:ff9b::/96"
+
+# DNSSEC validation (opt-in; off by default in 1.20.0). When on, answers
+# are checked against a chain of trust from the root trust anchors; forged,
+# corrupted or expired data answers SERVFAIL with an Extended DNS Error,
+# and Secure answers get the AD bit for clients that send DO or AD.
+# Depends on a correct system clock. See docs/dnssec.md before enabling.
+# The values below are the defaults.
+# dnssec = false
+# Built-in IANA root anchors (KSK-2017 and KSK-2024) unless set. A file of
+# DS and/or DNSKEY records in zone-file syntax; replaces the built-ins.
+# trust_anchor_file = "/etc/rdns/root.key"
+# Negative trust anchors (RFC 7646): never validated, e.g. private names
+# under a signed public parent.
+# insecure_domains = []
+# Also treat special-use and private names (local, home.arpa, internal,
+# lan, RFC 1918 / ULA reverse zones, ...) as negative trust anchors.
+# dnssec_builtin_insecure_domains = true
+# Tolerance on signature inception / expiration times, in seconds.
+# dnssec_clock_skew_secs = 300
+# Validate RSA/SHA-1 signatures (algorithms 5 and 7). false: zones signed
+# only with them are treated as unsigned (Insecure).
+# dnssec_allow_sha1 = true
+
+# Per-domain forwarding. With dnssec on, forward-zone answers are validated
+# too; set dnssec = false for a private zone that isn't part of the public
+# chain of trust (it becomes a negative trust anchor, queried without DO).
+# [[resolver.forward_zones]]
+# name = "corp.example.com"
+# forwarders = ["10.0.0.53"]
+# dnssec = true
 
 [authoritative]
 # "zone-files" | "database" | "none"

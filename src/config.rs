@@ -140,10 +140,9 @@ pub struct ResolverConfig {
     #[serde(default)]
     pub forwarders: Vec<String>,
 
-    /// Request DNSSEC validation. Off by default, and rejected at load
-    /// while validation is not implemented (see
-    /// `dnssec::VALIDATION_IMPLEMENTED`): accepting it would promise
-    /// protection rDNS does not provide.
+    /// DNSSEC validation (RFC 4033–4035): chain of trust from the trust
+    /// anchors, Bogus answers SERVFAIL with an Extended DNS Error, AD for
+    /// Secure answers. Opt-in: off by default.
     #[serde(default)]
     pub dnssec: bool,
 
@@ -177,9 +176,11 @@ pub struct ResolverConfig {
     #[serde(default = "default_dnssec_clock_skew_secs")]
     pub dnssec_clock_skew_secs: u64,
 
-    /// Validate RSA/SHA-1 signatures (algorithms 5 and 7). Off: zones
-    /// signed only with them are treated as unsigned (Insecure).
-    #[serde(default)]
+    /// Validate RSA/SHA-1 signatures (algorithms 5 and 7). Default true,
+    /// as in Unbound and BIND (RFC 8624 still requires validators to
+    /// support them; zones such as pir.org still sign with them). False:
+    /// zones signed only with them are treated as unsigned (Insecure).
+    #[serde(default = "default_true")]
     pub dnssec_allow_sha1: bool,
 
     #[serde(default = "default_true")]
@@ -413,7 +414,7 @@ impl Default for ResolverConfig {
             insecure_domains: Vec::new(),
             dnssec_builtin_insecure_domains: true,
             dnssec_clock_skew_secs: default_dnssec_clock_skew_secs(),
-            dnssec_allow_sha1: false,
+            dnssec_allow_sha1: true,
             qname_minimization: true,
             max_recursion_depth: 30,
             forward_zones: Vec::new(),
@@ -495,42 +496,9 @@ impl Config {
         Self::parse(&content)
     }
 
-    /// Parse and validate a config from TOML text.
+    /// Parse a config from TOML text.
     pub fn parse(content: &str) -> anyhow::Result<Self> {
-        Self::parse_inner(content, false)
-    }
-
-    /// Test-only: like [`Config::parse`], but accepts `resolver.dnssec =
-    /// true` before validation ships, so tests (e.g. the signed lab
-    /// harness) can exercise the validating code paths. Not compiled into
-    /// release builds, so users can't bypass the guard.
-    #[cfg(test)]
-    pub fn parse_allowing_unreleased_dnssec(content: &str) -> anyhow::Result<Self> {
-        Self::parse_inner(content, true)
-    }
-
-    fn parse_inner(content: &str, allow_unreleased_dnssec: bool) -> anyhow::Result<Self> {
-        let config: Config = toml::from_str(content)
-            .map_err(|e| anyhow::anyhow!("Failed to parse config: {}", e))?;
-        config.validate(allow_unreleased_dnssec)?;
-        Ok(config)
-    }
-
-    /// Reject settings that would promise behaviour rDNS doesn't provide.
-    fn validate(&self, allow_unreleased_dnssec: bool) -> anyhow::Result<()> {
-        if self.resolver.dnssec
-            && !crate::dnssec::VALIDATION_IMPLEMENTED
-            && !allow_unreleased_dnssec
-        {
-            anyhow::bail!(
-                "resolver.dnssec = true is not supported: rDNS does not yet \
-                 perform DNSSEC validation and would serve unverified answers. \
-                 Remove the setting or set resolver.dnssec = false. If you \
-                 need DNSSEC validation, run a validating resolver \
-                 (e.g. Unbound or BIND) upstream or in front of rDNS."
-            );
-        }
-        Ok(())
+        toml::from_str(content).map_err(|e| anyhow::anyhow!("Failed to parse config: {}", e))
     }
 }
 
@@ -577,35 +545,29 @@ mod tests {
     }
 
     #[test]
+    fn sha1_algorithms_validated_by_default() {
+        assert!(ResolverConfig::default().dnssec_allow_sha1);
+        assert!(Config::parse(MINIMAL).unwrap().resolver.dnssec_allow_sha1);
+        let off =
+            Config::parse(&format!("{MINIMAL}[resolver]\ndnssec_allow_sha1 = false\n")).unwrap();
+        assert!(!off.resolver.dnssec_allow_sha1);
+    }
+
+    #[test]
     fn dnssec_false_is_accepted() {
         let cfg = Config::parse(&format!("{MINIMAL}[resolver]\ndnssec = false\n")).unwrap();
         assert!(!cfg.resolver.dnssec);
     }
 
-    /// Regression guard: until signatures are actually verified, asking for
-    /// DNSSEC validation must fail loudly instead of silently serving
-    /// unverified data.
+    /// Validation is opt-in: `resolver.dnssec = true` loads and turns it
+    /// on (it was rejected at load while validation was unimplemented).
     #[test]
-    fn dnssec_true_rejected_until_validation_implemented() {
-        let res = Config::parse(&format!("{MINIMAL}[resolver]\ndnssec = true\n"));
-        if crate::dnssec::VALIDATION_IMPLEMENTED {
-            assert!(res.is_ok());
-        } else {
-            let err = res.unwrap_err().to_string();
-            assert!(err.contains("resolver.dnssec"), "unexpected error: {err}");
-        }
-    }
-
-    /// Tests can enable validation before it ships; normal parsing can't.
-    #[test]
-    fn test_only_parse_enables_dnssec() {
-        let toml = format!("{MINIMAL}[resolver]\ndnssec = true\n");
-        let cfg = Config::parse_allowing_unreleased_dnssec(&toml).unwrap();
+    fn dnssec_true_enables_validation() {
+        let cfg = Config::parse(&format!("{MINIMAL}[resolver]\ndnssec = true\n")).unwrap();
         assert!(cfg.resolver.dnssec);
-        assert_eq!(
-            Config::parse(&toml).is_ok(),
-            crate::dnssec::VALIDATION_IMPLEMENTED
-        );
+        let settings =
+            crate::dnssec::validator::ValidatorSettings::from_config(&cfg.resolver).unwrap();
+        assert!(settings.enabled);
     }
 
     /// The shipped example config must load as-is.

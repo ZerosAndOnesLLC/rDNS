@@ -101,7 +101,7 @@ async fn dnskey_and_ds_answers_are_secure() {
 
 #[tokio::test]
 async fn every_signing_algorithm_validates() {
-    for alg in [KeyAlg::EcdsaP256, KeyAlg::Ed25519, KeyAlg::RsaSha256] {
+    for alg in KeyAlg::ALL {
         let mut b = LabBuilder::new();
         b.zone("test");
         let z = b.zone("example.test").a("www.example.test", 1);
@@ -195,6 +195,23 @@ async fn stripped_answer_signatures_are_bogus() {
     ));
 }
 
+/// Regression (differential test finding 3): DS in the parent, DNSKEY
+/// served but no signatures anywhere — EDE 10 (RRSIGs Missing), as
+/// Unbound reports, not EDE 9 (DNSKEY Missing).
+#[tokio::test]
+async fn zone_without_any_signatures_is_rrsigs_missing() {
+    let mut b = LabBuilder::new();
+    b.zone("test");
+    b.zone("example.test")
+        .a("www.example.test", 1)
+        .strip_sig_alg = Some(Algorithm::from(13));
+    let lab = b.build().await;
+    assert_bogus(
+        &a(&lab.resolver(), "www.example.test").await,
+        ede::RRSIGS_MISSING,
+    );
+}
+
 #[tokio::test]
 async fn stripped_zone_with_ds_in_parent_is_bogus() {
     // The parent publishes DS, the zone answers unsigned: a downgrade.
@@ -234,7 +251,7 @@ async fn insecure_delegation_with_nsec() {
     assert_insecure(&a(&r, "www.unsigned.test").await);
     assert!(matches!(
         trust(&r, "unsigned.test"),
-        Some(ZoneTrust::Insecure)
+        Some(ZoneTrust::Insecure(_))
     ));
 }
 
@@ -265,11 +282,23 @@ async fn nsec3_iteration_limits() {
         };
         b.unsigned_zone("unsigned.test").a("www.unsigned.test", 9);
         let lab = b.build().await;
-        let m = a(&lab.resolver(), "www.unsigned.test").await;
+        let r = lab.resolver();
+        let m = a(&r, "www.unsigned.test").await;
         if servfail {
             assert_bogus(&m, ede::UNSUPPORTED_NSEC3_ITERATIONS);
         } else {
+            // Insecure because of the iteration limit: EDE 27 says so
+            // (RFC 9276 §3.2), fresh and from the cache.
             assert_insecure(&m);
+            assert_eq!(ede_codes(&m), vec![ede::UNSUPPORTED_NSEC3_ITERATIONS]);
+            let m = a(&r, "www.unsigned.test").await;
+            assert_eq!(ede_codes(&m), vec![ede::UNSUPPORTED_NSEC3_ITERATIONS]);
+            // A plain unsigned zone carries no EDE.
+            let mut b = LabBuilder::new();
+            b.zone("test");
+            b.unsigned_zone("unsigned.test").a("www.unsigned.test", 9);
+            let plain = b.build().await;
+            assert!(ede_codes(&a(&plain.resolver(), "www.unsigned.test").await).is_empty());
         }
     }
 }
@@ -408,7 +437,7 @@ async fn trimmed_dnskey_set_cannot_downgrade_to_insecure() {
 }
 
 /// Regression (review C11): a SHA-256 DS for an algorithm we can't
-/// validate (Ed448) must not knock out a SHA-1 DS for one we can.
+/// validate (DSA, algorithm 3) must not knock out a SHA-1 DS for one we can.
 #[tokio::test]
 async fn sha1_ds_kept_when_the_sha256_ds_is_unsupported() {
     let mut b = LabBuilder::new();
@@ -419,7 +448,7 @@ async fn sha1_ds_kept_when_the_sha256_ds_is_unsupported() {
         ksk.ds(&n("example.test"), DigestType::Sha1),
         Ds {
             key_tag: 4242,
-            algorithm: Algorithm::from(16),
+            algorithm: Algorithm::from(3),
             digest_type: DigestType::Sha256,
             digest: vec![0xAB; 32],
         },
@@ -543,4 +572,24 @@ async fn cd_client_gets_bogus_data() {
     assert_eq!(m.header.rcode, Rcode::NoError);
     assert!(!m.answers.is_empty());
     assert!(!m.header.ad);
+}
+
+/// Regression (PR #110 review R5): a zone publishing a huge DNSKEY set
+/// still validates, but at most MAX_ZONE_KEYS keys are parsed and kept —
+/// the one that verified the set among them.
+#[tokio::test]
+async fn huge_dnskey_set_is_bounded() {
+    let mut b = LabBuilder::new();
+    b.zone("test");
+    let z = b.zone("example.test").a("www.example.test", 1);
+    z.extra_dnskeys = (0..100)
+        .map(|_| LabKey::generate(KeyAlg::EcdsaP256, false).dnskey())
+        .collect();
+    let lab = b.build().await;
+    let r = lab.resolver();
+    assert_secure(&a(&r, "www.example.test").await);
+    let Some(ZoneTrust::Secure(keys)) = trust(&r, "example.test") else {
+        panic!("example.test not Secure");
+    };
+    assert!(keys.keys.len() <= 32, "{} keys kept", keys.keys.len());
 }

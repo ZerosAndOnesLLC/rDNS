@@ -206,10 +206,15 @@ async fn nsec3_iterations_are_checked_after_the_signature() {
         iterations: NSEC3_INSECURE_ITERATIONS + 50,
         opt_out: false,
     };
-    // Genuine: Insecure (RFC 9276 §3.2), the answer passes without AD.
+    // Genuine: Insecure (RFC 9276 §3.2), the answer passes without AD and
+    // with EDE 27 saying why — fresh and from the cache.
     let lab = lab(high).await;
-    let m = a(&lab.resolver(), "nope.example.test").await;
-    assert_rcode_ad(&m, Rcode::NxDomain, false);
+    let r = lab.resolver();
+    for _ in 0..2 {
+        let m = a(&r, "nope.example.test").await;
+        assert_rcode_ad(&m, Rcode::NxDomain, false);
+        assert_eq!(ede_codes(&m), vec![ede::UNSUPPORTED_NSEC3_ITERATIONS]);
+    }
 
     // Forged high-iteration NSEC3: the signature fails first — Bogus, not
     // a downgrade to Insecure.
@@ -357,14 +362,26 @@ async fn dname_redirects_validate() {
     }
 }
 
+/// A forged synthesized CNAME under a validated DNAME is rebuilt from the
+/// DNAME (as Unbound does, differential test finding 2): the client gets
+/// the real target, Secure — never the forged one.
 #[tokio::test]
-async fn forged_dname_synthesis_is_bogus() {
+async fn forged_dname_synthesis_is_rebuilt() {
     let lab = lab(NSEC).await;
     lab.update("example.test", |z| z.forge_dname_cname = true);
-    assert_bogus(
-        &a(&lab.resolver(), "www.old.example.test").await,
-        ede::DNSSEC_BOGUS,
-    );
+    let m = a(&lab.resolver(), "www.old.example.test").await;
+    assert_rcode_ad(&m, Rcode::NoError, true);
+    let cnames: Vec<_> = m
+        .answers
+        .iter()
+        .filter_map(|x| match &x.rdata {
+            RData::CNAME(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cnames, vec![n("www.other.test")]);
+    assert_eq!(addresses(&m, "www.other.test").len(), 1);
+    assert!(!m.answers.iter().any(|x| x.name == n("forged.invalid")));
 }
 
 // ------------------------------------------- tampered complete responses
@@ -390,7 +407,7 @@ async fn revalidate(r: &Resolver, name: &str, m: &mut Message) -> Verdict {
 }
 
 #[tokio::test]
-async fn synthesized_cname_must_match_the_dname() {
+async fn synthesized_cname_is_rebuilt_from_the_dname() {
     let lab = lab(NSEC).await;
     let (r, mut m) = upstream_response(&lab, "www.old.example.test").await;
     // Everything signed stays intact; only the unsigned synthesized CNAME
@@ -401,7 +418,32 @@ async fn synthesized_cname_must_match_the_dname() {
         }
     }
     let v = revalidate(&r, "www.old.example.test", &mut m).await;
-    assert_eq!(v.status, ValidationStatus::Bogus);
+    // Rebuilt from the validated DNAME, not trusted and not fatal.
+    assert_eq!(v.status, ValidationStatus::Secure);
+    let cname = m
+        .answers
+        .iter()
+        .find(|x| x.rtype == RecordType::CNAME)
+        .expect("synthesized CNAME");
+    assert_eq!(cname.rdata, RData::CNAME(n("www.other.test")));
+    assert_eq!(
+        m.answers
+            .iter()
+            .filter(|x| x.rtype == RecordType::CNAME)
+            .count(),
+        1
+    );
+
+    // And a missing synthesized CNAME is supplied.
+    let (r, mut m) = upstream_response(&lab, "www.old.example.test").await;
+    m.answers.retain(|x| x.rtype != RecordType::CNAME);
+    let v = revalidate(&r, "www.old.example.test", &mut m).await;
+    assert_eq!(v.status, ValidationStatus::Secure);
+    assert!(
+        m.answers
+            .iter()
+            .any(|x| x.rdata == RData::CNAME(n("www.other.test")))
+    );
 }
 
 #[tokio::test]
@@ -574,5 +616,22 @@ async fn cname_query_is_not_chased() {
         assert_rcode_ad(&m, Rcode::NoError, validator);
         assert!(m.answers.iter().any(|x| x.rtype == RecordType::CNAME));
         assert!(!m.answers.iter().any(|x| x.name == n("nothing.other.test")));
+    }
+}
+
+/// Regression (PR #110 review R4): a CNAME query for a name below a signed
+/// DNAME is answered with the DNAME and its synthesized CNAME, Secure —
+/// the unsigned synthesized CNAME is not judged as signed answer data.
+#[tokio::test]
+async fn cname_query_below_a_dname_is_secure() {
+    for denial in [NSEC, NSEC3] {
+        let lab = lab(denial).await;
+        let m = query(&lab.resolver(), "www.old.example.test", RecordType::CNAME).await;
+        assert_rcode_ad(&m, Rcode::NoError, true);
+        assert!(m.answers.iter().any(|x| x.rtype == RecordType::DNAME));
+        assert!(
+            m.answers.iter().any(|x| x.name == n("www.old.example.test")
+                && x.rdata == RData::CNAME(n("www.other.test")))
+        );
     }
 }
