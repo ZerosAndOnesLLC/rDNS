@@ -1,15 +1,17 @@
 use super::context::{Fetch, QueryCtx};
 use super::delegation::{DelegationCache, ZoneServers};
+use super::infra::InfraCache;
 use super::transport::{self, QueryFlags};
 use crate::protocol::message::Message;
 use crate::protocol::name::DnsName;
 use crate::protocol::rcode::Rcode;
 use crate::protocol::rdata::RData;
 use crate::protocol::record::{RecordClass, RecordType};
+use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Root DNS server hints (IANA root servers). Built from const IPv4 literals
 /// so there is no runtime parsing that could ever panic.
@@ -43,9 +45,13 @@ pub struct IterParams<'a> {
     pub delegations: &'a DelegationCache,
     /// Maximum referrals followed per lookup.
     pub max_depth: u8,
-    /// Per-exchange timeout (further capped by the query deadline).
+    /// Longest an exchange may take (further capped by the query
+    /// deadline). A UDP attempt gets the server's RTO from `infra`, at most
+    /// this; a TCP retry of a truncated answer gets all of it.
     pub timeout: Duration,
     pub flags: QueryFlags,
+    /// Per-server RTT / failure memory: server order and attempt timeouts.
+    pub infra: &'a InfraCache,
     /// Test lab: nameserver IPs learnt from glue / NS lookups are mapped to
     /// mock servers on 127.0.0.1 (one port each), since loopback aliases
     /// like 127.0.0.2 don't exist on macOS / FreeBSD CI runners.
@@ -77,17 +83,45 @@ pub trait NsAddressLookup: Sync {
 
 /// NS names tried per glueless referral before giving up.
 const MAX_GLUELESS_NS_TRIED: usize = 3;
+/// Distinct NS targets of one referral that are used (the root and most
+/// TLDs have 13; anything far beyond is not a real delegation).
+const MAX_REFERRAL_NS: usize = 20;
+/// Glue addresses used per NS target.
+const MAX_GLUE_PER_NS: usize = 4;
+/// Server addresses kept from one referral.
+const MAX_REFERRAL_SERVERS: usize = 20;
+/// Servers of a zone re-asked after every server timed out (with a
+/// backed-off timeout): one lost packet must not fail the lookup.
+const MAX_RETRANSMITS: usize = 3;
 
-/// Send a DNS query to a specific server and wait for a response
-/// (UDP, then TCP if truncated).
-pub async fn query_server(
+/// One attempt to `server`, accounted against the query's upstream
+/// budget: UDP gets the server's RTO (at most `params.timeout`, and what
+/// is left of the deadline), a TCP retry the whole per-exchange timeout.
+/// The outcome feeds the infrastructure cache.
+async fn attempt(
     question_name: &DnsName,
     question_type: RecordType,
     server: SocketAddr,
-    flags: QueryFlags,
-    timeout: Duration,
-) -> anyhow::Result<Message> {
-    transport::exchange(server, question_name, question_type, flags, timeout).await
+    params: &IterParams<'_>,
+    ctx: &QueryCtx,
+) -> Result<anyhow::Result<Message>, IterError> {
+    let full = ctx.start_upstream_query(params.timeout)?;
+    let udp = full.min(params.infra.timeout(server));
+    let started = Instant::now();
+    let result = transport::exchange_with(
+        server,
+        question_name,
+        question_type,
+        params.flags,
+        udp,
+        full,
+    )
+    .await;
+    match &result {
+        Ok(_) => params.infra.record_rtt(server, started.elapsed()),
+        Err(_) => params.infra.record_failure(server),
+    }
+    Ok(result)
 }
 
 /// Perform iterative resolution, starting at the closest cached delegation
@@ -169,27 +203,43 @@ async fn follow_referrals(
     };
 
     for depth in 1..=params.max_depth {
-        // Try each server until one gives a usable answer. REFUSED,
-        // SERVFAIL and NOTIMP mean "not this server" (lame, or a provider
-        // that dropped the zone), so the next one is tried.
+        // Try each server, best first (infrastructure cache), until one
+        // gives a usable answer. REFUSED, SERVFAIL and NOTIMP mean "not
+        // this server" (lame, or a provider that dropped the zone), so the
+        // next one is tried. Attempts time out after the server's RTO; if
+        // every server failed and some only timed out, the best of those
+        // are asked once more with a backed-off timeout.
         let mut last_error = None;
         let mut response = None;
         let mut lame_response = None;
+        let mut timed_out: Vec<SocketAddr> = Vec::new();
+        let mut round = params.infra.order(&servers);
 
-        for server in &servers {
-            let timeout = ctx.start_upstream_query(params.timeout)?;
-            match query_server(question_name, question_type, *server, params.flags, timeout).await {
-                Ok(resp) if is_lame_rcode(resp.header.rcode) => {
-                    tracing::debug!(%server, rcode = ?resp.header.rcode, "Server refused or failed; trying the next");
-                    lame_response = Some(resp);
-                }
-                Ok(resp) => {
-                    response = Some(resp);
+        for retransmit in [false, true] {
+            if retransmit {
+                if response.is_some() || lame_response.is_some() {
                     break;
                 }
-                Err(e) => {
-                    tracing::debug!(%server, error = %e, "Query to server failed");
-                    last_error = Some(e);
+                round = std::mem::take(&mut timed_out);
+                round.truncate(MAX_RETRANSMITS);
+            }
+            for server in &round {
+                match attempt(question_name, question_type, *server, params, ctx).await? {
+                    Ok(resp) if is_lame_rcode(resp.header.rcode) => {
+                        tracing::debug!(%server, rcode = ?resp.header.rcode, "Server refused or failed; trying the next");
+                        lame_response = Some(resp);
+                    }
+                    Ok(resp) => {
+                        response = Some(resp);
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::debug!(%server, retransmit, error = %e, "Query to server failed");
+                        if transport::is_timeout(&e) {
+                            timed_out.push(*server);
+                        }
+                        last_error = Some(e);
+                    }
                 }
             }
         }
@@ -356,26 +406,43 @@ fn extract_referral_addresses(
         return Vec::new();
     }
 
-    let ns_names: Vec<&DnsName> = ns_records.iter().map(|(_, target)| *target).collect();
+    // NS target → glue addresses taken for it. A map, not a scan of the
+    // NS list per additional record; and bounded, since both sections are
+    // whatever the (possibly hostile) server sent.
+    let mut glue_taken: HashMap<&DnsName, usize> = HashMap::new();
+    for (_, target) in &ns_records {
+        if glue_taken.len() >= MAX_REFERRAL_NS {
+            break;
+        }
+        glue_taken.entry(*target).or_insert(0);
+    }
 
     let mut addrs = Vec::new();
 
     for rr in &response.additional {
-        let matches_ns = ns_names.iter().any(|ns| **ns == rr.name);
-        if !matches_ns {
+        let Some(taken) = glue_taken.get_mut(&rr.name) else {
+            continue;
+        };
+        let ip: IpAddr = match &rr.rdata {
+            RData::A(ip) => (*ip).into(),
+            RData::AAAA(ip) => (*ip).into(),
+            _ => continue,
+        };
+        if *taken >= MAX_GLUE_PER_NS {
             continue;
         }
-        match &rr.rdata {
-            RData::A(ip) => addrs.push(params.ns_addr((*ip).into())),
-            RData::AAAA(ip) => addrs.push(params.ns_addr((*ip).into())),
-            _ => {}
+        *taken += 1;
+        addrs.push(params.ns_addr(ip));
+        if addrs.len() >= MAX_REFERRAL_SERVERS {
+            break;
         }
     }
 
     addrs
 }
 
-/// NS target names of the delegation to `cut` in the authority section.
+/// NS target names of the delegation to `cut` in the authority section
+/// (at most [`MAX_REFERRAL_NS`]).
 fn extract_ns_names(response: &Message, cut: &DnsName) -> Vec<DnsName> {
     response
         .authority
@@ -385,6 +452,7 @@ fn extract_ns_names(response: &Message, cut: &DnsName) -> Vec<DnsName> {
             RData::NS(name) => Some(name.clone()),
             _ => None,
         })
+        .take(MAX_REFERRAL_NS)
         .collect()
 }
 
@@ -468,12 +536,14 @@ mod tests {
     fn test_params() -> IterParams<'static> {
         static DELEGATIONS: std::sync::LazyLock<DelegationCache> =
             std::sync::LazyLock::new(DelegationCache::new);
+        static INFRA: std::sync::LazyLock<InfraCache> = std::sync::LazyLock::new(InfraCache::new);
         IterParams {
             roots: &[],
             delegations: &DELEGATIONS,
             max_depth: 10,
             timeout: Duration::from_secs(1),
             flags: QueryFlags::default(),
+            infra: &INFRA,
             lab_addrs: None,
         }
     }

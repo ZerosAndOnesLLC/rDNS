@@ -10,6 +10,7 @@ use crate::protocol::record::{RecordClass, RecordType};
 use crate::resolver::context::{ClientFlags, Fetch, LookupKey, QueryCtx, WaitCell};
 use crate::resolver::delegation::DelegationCache;
 use crate::resolver::forwarder::ForwarderPool;
+use crate::resolver::infra::InfraCache;
 use crate::resolver::iterator::{IterParams, NsAddressLookup};
 use crate::resolver::metrics::ResolverMetrics;
 use crate::resolver::transport::QueryFlags;
@@ -179,6 +180,8 @@ struct ResolverInner {
     dns64_prefix: Option<std::net::Ipv6Addr>,
     /// Zone cuts learnt from referrals (iterative mode).
     delegations: DelegationCache,
+    /// Per-server RTT and failures: server order and attempt timeouts.
+    infra: InfraCache,
     /// Fetches in progress, for coalescing identical lookups.
     inflight: InFlightMap,
     /// Counters for Prometheus / rdns-control.
@@ -213,6 +216,7 @@ impl Resolver {
                 forward_zones: Vec::new(),
                 dns64_prefix: None,
                 delegations: DelegationCache::new(),
+                infra: InfraCache::new(),
                 inflight: InFlightMap::default(),
                 metrics: ResolverMetrics::default(),
                 bogus_zone_logged: parking_lot::Mutex::new(HashMap::new()),
@@ -292,6 +296,9 @@ impl Resolver {
         inner.root_hints = roots;
         inner.lab_addrs = Some(lab_addrs);
         inner.query_timeout = Duration::from_millis(500);
+        // Attempt timeouts near the old fixed 500 ms: a loaded CI machine
+        // must not retransmit spuriously (tests count upstream queries).
+        inner.infra = InfraCache::with_min_rto(Duration::from_millis(400));
         r
     }
 
@@ -837,21 +844,13 @@ impl Resolver {
             tracing::debug!(original = %name, cname = %target, "Following CNAME");
             let next = super::iterator::iterate(&target, rtype, &params, self, ctx).await?;
             followed.push(target);
-            for answer in next.answers {
-                if !merged.answers.contains(&answer) {
-                    merged.answers.push(answer);
-                }
-            }
+            extend_unique(&mut merged.answers, next.answers);
             let earlier: Vec<_> = std::mem::take(&mut merged.authority)
                 .into_iter()
                 .filter(response::is_denial_record)
                 .collect();
             merged.authority = next.authority;
-            for rr in earlier {
-                if !merged.authority.contains(&rr) {
-                    merged.authority.push(rr);
-                }
-            }
+            extend_unique(&mut merged.authority, earlier);
             merged.header.rcode = next.header.rcode;
         }
         merged.header.an_count = merged.answers.len() as u16;
@@ -866,6 +865,7 @@ impl Resolver {
             max_depth: self.inner.max_depth,
             timeout: self.inner.query_timeout,
             flags: QueryFlags::iterative(self.inner.dnssec_validator.is_enabled()),
+            infra: &self.inner.infra,
             #[cfg(test)]
             lab_addrs: self.inner.lab_addrs.as_ref(),
         }
@@ -969,19 +969,20 @@ impl Resolver {
             })
             .cloned()
             .collect();
+        // Additional records should be glue for NS names in the authority
+        // section. A set, not a scan of the authority per record: both
+        // sections are upstream-controlled.
+        let ns_targets: std::collections::HashSet<&DnsName> = authority
+            .iter()
+            .filter_map(|auth| match &auth.rdata {
+                crate::protocol::rdata::RData::NS(ns_name) => Some(ns_name),
+                _ => None,
+            })
+            .collect();
         let additional: Vec<_> = response
             .additional
             .iter()
-            .filter(|rr| {
-                // Additional records should be glue for NS names in the authority section
-                authority.iter().any(|auth| {
-                    if let crate::protocol::rdata::RData::NS(ns_name) = &auth.rdata {
-                        rr.name == *ns_name
-                    } else {
-                        false
-                    }
-                }) || is_in_bailiwick(&rr.name, query_name)
-            })
+            .filter(|rr| ns_targets.contains(&rr.name) || is_in_bailiwick(&rr.name, query_name))
             .cloned()
             .collect();
 
@@ -1225,6 +1226,34 @@ fn signature_ttl_ceiling<'a>(
             left.min(sig.original_ttl)
         })
         .min()
+}
+
+/// Append the records of `extra` that `records` does not hold yet (nor an
+/// earlier record of `extra`), in order. Candidates are compared only
+/// with the records of the same (owner, type), found through an index,
+/// instead of a scan of `records` per record.
+fn extend_unique(
+    records: &mut Vec<crate::protocol::record::ResourceRecord>,
+    extra: Vec<crate::protocol::record::ResourceRecord>,
+) {
+    if extra.is_empty() {
+        return;
+    }
+    let mut index: HashMap<(DnsName, RecordType), Vec<usize>> = HashMap::new();
+    for (i, rr) in records.iter().enumerate() {
+        index
+            .entry((rr.name.clone(), rr.rtype))
+            .or_default()
+            .push(i);
+    }
+    for rr in extra {
+        let same = index.entry((rr.name.clone(), rr.rtype)).or_default();
+        if same.iter().any(|&i| records[i] == rr) {
+            continue;
+        }
+        same.push(records.len());
+        records.push(rr);
+    }
 }
 
 /// Check if a record name is in-bailiwick for the query.

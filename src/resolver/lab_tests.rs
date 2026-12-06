@@ -706,3 +706,189 @@ async fn cached_ttl_is_capped_at_signature_expiry() {
     // Unsigned data: min_ttl applies as before.
     assert_eq!(cached_ttl(&r, vec![rec]).unwrap(), 3600);
 }
+
+// ------------------------------------- server selection and retransmits
+
+/// The resolver with production timeouts (5 s per exchange, default RTO
+/// floor) instead of the lab's short ones.
+fn with_production_timeouts(mut r: Resolver) -> Resolver {
+    let inner = Arc::get_mut(&mut r.inner).expect("fresh resolver");
+    inner.query_timeout = Duration::from_secs(5);
+    inner.infra = InfraCache::new();
+    r
+}
+
+/// Root referral for example.test to one NS per glue address.
+async fn two_server_root(first: u8, second: u8) -> MockServer {
+    mock(move |q, _| {
+        Some(referral(
+            q,
+            "example.test",
+            &["ns1.example.test", "ns2.example.test"],
+            vec![a("ns1.example.test", first), a("ns2.example.test", second)],
+        ))
+    })
+    .await
+}
+
+/// P8/P12: a dead nameserver costs one RTO-sized attempt, not the whole
+/// 5 s exchange timeout, and once it has failed it goes last.
+#[tokio::test]
+async fn dead_server_costs_an_rto_not_the_full_timeout() {
+    let dead = mock(|_, _| None).await;
+    let live = mock(|q, _| Some(answer_any(q, 80))).await;
+    let root = two_server_root(3, 4).await;
+    let r = with_production_timeouts(lab(&root, lab_map(&[(3, &dead), (4, &live)])));
+
+    // Unmeasured servers are probed first, so within two lookups the
+    // dead one is tried (and times out) at least once.
+    for n in ["a.example.test", "b.example.test"] {
+        let started = std::time::Instant::now();
+        let resp = resolve(&r, n).await;
+        assert_eq!(resp.answers, vec![a(n, 80)]);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{n}: {:?}",
+            started.elapsed()
+        );
+    }
+    assert!(dead.udp_count() >= 1);
+
+    // Now known dead: asked last, so not at all while the live one answers.
+    let before = dead.udp_count();
+    for n in ["c.example.test", "d.example.test", "e.example.test"] {
+        let started = std::time::Instant::now();
+        assert_eq!(resolve(&r, n).await.answers, vec![a(n, 80)]);
+        assert!(started.elapsed() < Duration::from_millis(300));
+    }
+    assert_eq!(dead.udp_count(), before);
+}
+
+/// P8: one lost packet to a zone's only server is retransmitted after
+/// the RTO instead of failing the lookup (or waiting 5 s).
+#[tokio::test]
+async fn lost_packet_is_retransmitted() {
+    let seen = Arc::new(AtomicUsize::new(0));
+    let s = seen.clone();
+    let zone =
+        mock(move |q, _| (s.fetch_add(1, Ordering::SeqCst) > 0).then(|| answer_any(q, 80))).await;
+    let root = mock(|q, _| {
+        Some(referral(
+            q,
+            "example.test",
+            &["ns.example.test"],
+            vec![a("ns.example.test", 3)],
+        ))
+    })
+    .await;
+    let r = with_production_timeouts(lab(&root, lab_map(&[(3, &zone)])));
+    let started = std::time::Instant::now();
+    let resp = resolve(&r, "www.example.test").await;
+    assert_eq!(resp.answers, vec![a("www.example.test", 80)]);
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(zone.udp_count(), 2);
+}
+
+/// P12: after learning RTTs, the fast server of a zone gets the queries.
+#[tokio::test]
+async fn rtt_ordering_prefers_the_fast_server() {
+    let fast = mock(|q, _| Some(answer_any(q, 80))).await;
+    let slow = mock_delayed(Duration::from_millis(150), |q, _| Some(answer_any(q, 80))).await;
+    let root = two_server_root(3, 4).await;
+    let r = lab(&root, lab_map(&[(3, &fast), (4, &slow)]));
+
+    // Learning: unmeasured servers are probed first, so two lookups
+    // measure both.
+    for n in ["w1.example.test", "w2.example.test"] {
+        assert_eq!(resolve(&r, n).await.answers, vec![a(n, 80)]);
+    }
+    assert_eq!(fast.udp_count(), 1);
+    assert_eq!(slow.udp_count(), 1);
+
+    for i in 0..10 {
+        let n = format!("q{i}.example.test");
+        assert_eq!(resolve(&r, &n).await.answers, vec![a(&n, 80)]);
+    }
+    assert_eq!(
+        slow.udp_count(),
+        1,
+        "the slow server must not be asked again"
+    );
+    assert_eq!(fast.udp_count(), 11);
+}
+
+/// P11: an answer with more records than we process is a failure of
+/// that server: the next one is asked.
+#[tokio::test]
+async fn oversized_answer_moves_on_to_the_next_server() {
+    let bloated = test_server::start(Arc::new(|q, via| {
+        let owner = qname(q);
+        let mut resp = answer(q, vec![]);
+        match via {
+            Via::Udp => resp.header.tc = true,
+            Via::Tcp => {
+                resp.answers = (0..600).map(|i| a(&owner, (i % 250) as u8)).collect();
+            }
+        }
+        Some(resp)
+    }))
+    .await;
+    let good = mock(|q, _| Some(answer_any(q, 81))).await;
+    let root = two_server_root(3, 4).await;
+    let r = lab(&root, lab_map(&[(3, &bloated), (4, &good)]));
+    // Make the bloated server the preferred one.
+    r.inner
+        .infra
+        .record_rtt(bloated.addr, Duration::from_millis(1));
+    r.inner
+        .infra
+        .record_rtt(good.addr, Duration::from_millis(50));
+
+    let resp = resolve(&r, "www.example.test").await;
+    assert_eq!(resp.answers, vec![a("www.example.test", 81)]);
+    assert_eq!(bloated.tcp_count(), 1);
+    assert_eq!(good.udp_count(), 1);
+}
+
+/// P11: the per-response passes stay linear: a 50k-record message (which
+/// can't come off the wire, but nothing past the caps should rely on
+/// that) is processed in well under a second.
+#[test]
+fn huge_message_processing_is_linear() {
+    let r = Resolver::lab(cache(), vec![], HashMap::new(), DnssecValidator::new(false));
+    let q = crate::resolver::transport::build_query(
+        1,
+        &name("www.example.test"),
+        RecordType::A,
+        QueryFlags::default(),
+    );
+    let mut msg = test_server::reply_to(&q);
+    let n = 50_000;
+    msg.answers = (0..n)
+        .map(|i| a(&format!("h{i}.www.example.test"), (i % 250) as u8))
+        .collect();
+    msg.authority = (0..n)
+        .map(|i| ns("example.test", &format!("ns{i}.example.test")))
+        .collect();
+    msg.additional = (0..n)
+        .map(|i| a(&format!("ns{i}.example.test"), (i % 250) as u8))
+        .collect();
+
+    let started = std::time::Instant::now();
+    let key = CacheKey::new(name("www.example.test"), RecordType::A, RecordClass::IN);
+    r.cache_response(&key, &msg, ValidationStatus::Insecure);
+    let sets = crate::dnssec::verify::rrsets_with_sigs(&msg.answers);
+    assert_eq!(sets.len(), n);
+    let mut merged = msg.answers.clone();
+    extend_unique(&mut merged, msg.answers.clone());
+    assert_eq!(merged.len(), n);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+}
