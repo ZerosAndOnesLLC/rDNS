@@ -1,13 +1,9 @@
-use super::events::{BlockEvent, BlockEvents};
+use super::events::BlockEvents;
 use super::policy::{PolicyAction, RpzTrigger, action_from_rdata};
-use crate::protocol::header::Header;
-use crate::protocol::message::Message;
+use crate::fasthash::FxBuildHasher;
 use crate::protocol::name::DnsName;
-use crate::protocol::opcode::Opcode;
-use crate::protocol::rcode::Rcode;
 use crate::protocol::rdata::RData;
-use crate::protocol::record::{RecordClass, RecordType, ResourceRecord};
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -53,16 +49,104 @@ pub struct RpzEngine {
     write_lock: Arc<Mutex<()>>,
     /// Persistent zone registry. Counters in here outlive the rule state.
     zones: Arc<RwLock<HashMap<String, ZoneInfo>>>,
-    /// Optional event sink for live block streaming.
-    events: Arc<RwLock<Option<BlockEvents>>>,
+    /// Optional event sink for live block streaming. Read lock-free on
+    /// every hit.
+    events: Arc<ArcSwapOption<BlockEvents>>,
 }
 
-#[derive(Clone, Default)]
+/// Lowercased labels of a wildcard base name. `Vec<Vec<u8>>: Borrow<[Vec<u8>]>`
+/// and both hash identically, so a query's suffix `&labels[i..]` probes the
+/// index without allocating.
+type WildcardKey = Vec<Vec<u8>>;
+
+/// Rule state swapped atomically on load / reload.
+///
+/// Matching precedence (see [`RpzEngine::check`]):
+///   1. An exact QNAME trigger.
+///   2. The most specific `*.base` trigger — the one with the longest base.
+///   3. For the same trigger name loaded more than once, exact rules keep
+///      the last one loaded and wildcard rules the first.
+#[derive(Clone)]
 struct RpzState {
     /// Exact QName matches for O(1) lookup.
-    exact_rules: HashMap<DnsName, RuleEntry>,
-    /// Wildcard rules stored as (base domain -> entry) for suffix matching.
-    wildcard_rules: Vec<(DnsName, RuleEntry)>,
+    exact_rules: HashMap<DnsName, RuleEntry, FxBuildHasher>,
+    /// Wildcard rules keyed by base domain (`*.example.com` → `example.com`).
+    /// A query probes at most one key per proper suffix of its name.
+    wildcard_rules: HashMap<WildcardKey, RuleEntry, FxBuildHasher>,
+    /// Wildcard rules as loaded, duplicates included (reported rule count).
+    wildcard_total: usize,
+    /// Label-count range of the wildcard bases; bounds the suffix probes.
+    wild_min_labels: usize,
+    wild_max_labels: usize,
+}
+
+impl Default for RpzState {
+    fn default() -> Self {
+        Self {
+            exact_rules: HashMap::default(),
+            wildcard_rules: HashMap::default(),
+            wildcard_total: 0,
+            wild_min_labels: usize::MAX,
+            wild_max_labels: 0,
+        }
+    }
+}
+
+impl RpzState {
+    fn insert_exact(&mut self, name: DnsName, entry: RuleEntry) {
+        self.exact_rules.insert(name, entry);
+    }
+
+    /// Add a `*.base` rule. The first rule for a base wins, as it did when
+    /// wildcards were scanned in load order.
+    fn insert_wildcard(&mut self, base: &DnsName, entry: RuleEntry) {
+        let key: WildcardKey = base
+            .labels()
+            .iter()
+            .map(|l| l.to_ascii_lowercase())
+            .collect();
+        let n = key.len();
+        self.wildcard_total += 1;
+        self.wildcard_rules.entry(key).or_insert(entry);
+        self.wild_min_labels = self.wild_min_labels.min(n);
+        self.wild_max_labels = self.wild_max_labels.max(n);
+    }
+
+    fn rule_count(&self) -> usize {
+        self.exact_rules.len() + self.wildcard_total
+    }
+
+    /// Exact match first, then the most specific wildcard.
+    fn lookup(&self, qname: &DnsName) -> Option<&RuleEntry> {
+        if let Some(entry) = self.exact_rules.get(qname) {
+            return Some(entry);
+        }
+        if self.wildcard_rules.is_empty() {
+            return None;
+        }
+        let labels = qname.labels();
+        // Names off the wire are already lowercase; only a mixed-case name
+        // (not produced by the listeners) pays for a lowercased copy.
+        if labels.iter().any(|l| l.iter().any(u8::is_ascii_uppercase)) {
+            return self.match_wildcard(qname.to_lowercase().labels());
+        }
+        self.match_wildcard(labels)
+    }
+
+    /// Probe the proper suffixes of `labels` (lowercase), longest first,
+    /// limited to the label counts some wildcard base actually has.
+    fn match_wildcard(&self, labels: &[Vec<u8>]) -> Option<&RuleEntry> {
+        let n = labels.len();
+        // A `*.base` trigger matches strictly below `base`: k < n labels.
+        let hi = n.checked_sub(1)?.min(self.wild_max_labels);
+        let lo = self.wild_min_labels;
+        if lo > hi {
+            return None;
+        }
+        (lo..=hi)
+            .rev()
+            .find_map(|k| self.wildcard_rules.get(&labels[n - k..]))
+    }
 }
 
 impl Default for RpzEngine {
@@ -77,13 +161,13 @@ impl RpzEngine {
             inner: Arc::new(ArcSwap::from_pointee(RpzState::default())),
             write_lock: Arc::new(Mutex::new(())),
             zones: Arc::new(RwLock::new(HashMap::new())),
-            events: Arc::new(RwLock::new(None)),
+            events: Arc::new(ArcSwapOption::empty()),
         }
     }
 
     /// Install a [`BlockEvents`] sink. Subsequent matches will be recorded.
     pub fn set_event_sink(&self, sink: BlockEvents) {
-        *self.events.write() = Some(sink);
+        self.events.store(Some(Arc::new(sink)));
     }
 
     /// Look up (or create) the persistent counter for a zone name.
@@ -146,9 +230,11 @@ impl RpzEngine {
         let _g = self.write_lock.lock();
         let mut next: RpzState = (**self.inner.load()).clone();
         for (name, entry) in new_exact {
-            next.exact_rules.insert(name, entry);
+            next.insert_exact(name, entry);
         }
-        next.wildcard_rules.extend(new_wildcards);
+        for (base, entry) in new_wildcards {
+            next.insert_wildcard(&base, entry);
+        }
         self.inner.store(Arc::new(next));
 
         self.set_zone_meta(&zone_name_str, count as u64, source_path);
@@ -188,13 +274,15 @@ impl RpzEngine {
             let (exact, wild) = parse_rpz(&content, &zone_name, &counter, &zone_arc);
             let z_total = (exact.len() + wild.len()) as u64;
             for (k, v) in exact {
-                next.exact_rules.insert(k, v);
+                next.insert_exact(k, v);
             }
-            next.wildcard_rules.extend(wild);
+            for (base, entry) in wild {
+                next.insert_wildcard(&base, entry);
+            }
             totals.push((zone_name_str, z_total));
         }
 
-        let total: usize = next.exact_rules.len() + next.wildcard_rules.len();
+        let total: usize = next.rule_count();
 
         let _g = self.write_lock.lock();
         self.inner.store(Arc::new(next));
@@ -218,28 +306,22 @@ impl RpzEngine {
 
     /// Check a query name against all RPZ rules.
     /// On match: bump zone counter, record event, return cloned action.
+    ///
+    /// Precedence: an exact trigger beats any wildcard; among wildcards the
+    /// most specific base wins (`*.sub.example.com` over `*.example.com`
+    /// for `a.sub.example.com`), regardless of load order. Cost is one hash
+    /// probe for the exact map plus at most one per proper suffix of the
+    /// name, independent of the number of rules.
     pub fn check(&self, qname: &DnsName) -> Option<PolicyAction> {
         let state = self.inner.load();
-
-        if let Some(entry) = state.exact_rules.get(qname) {
-            entry.counter.fetch_add(1, Ordering::Relaxed);
-            self.notify(qname, &entry.action, &entry.zone_name);
-            return Some(entry.action.clone());
-        }
-
-        for (base, entry) in &state.wildcard_rules {
-            if qname.is_subdomain_of(base) && qname != base {
-                entry.counter.fetch_add(1, Ordering::Relaxed);
-                self.notify(qname, &entry.action, &entry.zone_name);
-                return Some(entry.action.clone());
-            }
-        }
-
-        None
+        let entry = state.lookup(qname)?;
+        entry.counter.fetch_add(1, Ordering::Relaxed);
+        self.notify(qname, &entry.action, &entry.zone_name);
+        Some(entry.action.clone())
     }
 
     fn notify(&self, qname: &DnsName, action: &PolicyAction, zone: &Arc<str>) {
-        let guard = self.events.read();
+        let guard = self.events.load();
         let Some(events) = guard.as_ref() else { return };
         let action_str = match action {
             PolicyAction::NxDomain => "nxdomain",
@@ -254,58 +336,11 @@ impl RpzEngine {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        events.record(BlockEvent {
-            ts,
-            qname: qname.to_dotted(),
-            action: action_str,
-            zone: zone.to_string(),
-        });
-    }
-
-    /// Build a DNS response based on the RPZ policy action.
-    pub fn apply_action(&self, action: &PolicyAction, query: &Message) -> Option<Message> {
-        let q = query.questions.first()?;
-        match action {
-            PolicyAction::NxDomain => Some(empty_response(query, Rcode::NxDomain)),
-            PolicyAction::NoData => Some(empty_response(query, Rcode::NoError)),
-            PolicyAction::Passthru => None,
-            PolicyAction::Drop => None,
-            PolicyAction::RedirectA(ip) => Some(redirect_response(
-                query,
-                ResourceRecord {
-                    name: q.name.clone(),
-                    rtype: RecordType::A,
-                    rclass: RecordClass::IN,
-                    ttl: 60,
-                    rdata: RData::A(*ip),
-                },
-            )),
-            PolicyAction::RedirectAAAA(ip) => Some(redirect_response(
-                query,
-                ResourceRecord {
-                    name: q.name.clone(),
-                    rtype: RecordType::AAAA,
-                    rclass: RecordClass::IN,
-                    ttl: 60,
-                    rdata: RData::AAAA(*ip),
-                },
-            )),
-            PolicyAction::RedirectCname(target) => Some(redirect_response(
-                query,
-                ResourceRecord {
-                    name: q.name.clone(),
-                    rtype: RecordType::CNAME,
-                    rclass: RecordClass::IN,
-                    ttl: 60,
-                    rdata: RData::CNAME(target.clone()),
-                },
-            )),
-        }
+        events.record(ts, qname, action_str, zone);
     }
 
     pub fn rule_count(&self) -> usize {
-        let state = self.inner.load();
-        state.exact_rules.len() + state.wildcard_rules.len()
+        self.inner.load().rule_count()
     }
 
     pub fn zone_count(&self) -> usize {
@@ -347,58 +382,6 @@ impl RpzEngine {
         for z in self.zones.read().values() {
             z.counter.store(0, Ordering::Relaxed);
         }
-    }
-}
-
-fn empty_response(query: &Message, rcode: Rcode) -> Message {
-    Message {
-        header: Header {
-            id: query.header.id,
-            qr: true,
-            opcode: Opcode::Query,
-            aa: false,
-            tc: false,
-            rd: query.header.rd,
-            ra: true,
-            ad: false,
-            cd: false,
-            rcode,
-            qd_count: 1,
-            an_count: 0,
-            ns_count: 0,
-            ar_count: 0,
-        },
-        questions: query.questions.clone(),
-        answers: vec![],
-        authority: vec![],
-        additional: vec![],
-        edns: None,
-    }
-}
-
-fn redirect_response(query: &Message, answer: ResourceRecord) -> Message {
-    Message {
-        header: Header {
-            id: query.header.id,
-            qr: true,
-            opcode: Opcode::Query,
-            aa: false,
-            tc: false,
-            rd: query.header.rd,
-            ra: true,
-            ad: false,
-            cd: false,
-            rcode: Rcode::NoError,
-            qd_count: 1,
-            an_count: 1,
-            ns_count: 0,
-            ar_count: 0,
-        },
-        questions: query.questions.clone(),
-        answers: vec![answer],
-        authority: vec![],
-        additional: vec![],
-        edns: None,
     }
 }
 
@@ -502,7 +485,6 @@ fn parse_rpz(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::record::Question;
 
     #[test]
     fn test_rpz_load_and_check() {
@@ -546,43 +528,192 @@ safe.tracking.com CNAME rpz-passthru.
         );
     }
 
-    #[test]
-    fn test_rpz_apply_nxdomain() {
-        let engine = RpzEngine::new();
-        let query = Message {
-            header: Header {
-                id: 0x1234,
-                qr: false,
-                opcode: Opcode::Query,
-                aa: false,
-                tc: false,
-                rd: true,
-                ra: false,
-                ad: false,
-                cd: false,
-                rcode: Rcode::NoError,
-                qd_count: 1,
-                an_count: 0,
-                ns_count: 0,
-                ar_count: 0,
-            },
-            questions: vec![Question {
-                name: DnsName::from_str("blocked.com").unwrap(),
-                qtype: RecordType::A,
-                qclass: RecordClass::IN,
-            }],
-            answers: vec![],
-            authority: vec![],
-            additional: vec![],
-            edns: None,
-        };
+    fn n(s: &str) -> DnsName {
+        DnsName::from_str(s).unwrap()
+    }
 
-        let response = engine
-            .apply_action(&PolicyAction::NxDomain, &query)
+    #[test]
+    fn test_wildcard_matches_strictly_below_base() {
+        let engine = RpzEngine::new();
+        engine
+            .load_zone_str("*.example.com CNAME .\n", &n("rpz.local"))
             .unwrap();
-        assert_eq!(response.header.rcode, Rcode::NxDomain);
-        assert_eq!(response.header.id, 0x1234);
-        assert!(response.header.rd);
+        assert_eq!(
+            engine.check(&n("a.example.com")),
+            Some(PolicyAction::NxDomain)
+        );
+        assert_eq!(
+            engine.check(&n("deep.a.b.example.com")),
+            Some(PolicyAction::NxDomain)
+        );
+        assert_eq!(engine.check(&n("example.com")), None);
+        assert_eq!(engine.check(&n("com")), None);
+        assert_eq!(engine.check(&n(".")), None);
+        assert_eq!(engine.check(&n("notexample.com")), None);
+        assert_eq!(engine.check(&n("example.com.evil")), None);
+    }
+
+    #[test]
+    fn test_exact_beats_wildcard_and_passthru() {
+        let engine = RpzEngine::new();
+        engine
+            .load_zone_str(
+                "*.tracking.com CNAME .\n\
+                 safe.tracking.com CNAME rpz-passthru.\n\
+                 *.safe.tracking.com CNAME *.\n",
+                &n("rpz.local"),
+            )
+            .unwrap();
+        assert_eq!(
+            engine.check(&n("safe.tracking.com")),
+            Some(PolicyAction::Passthru)
+        );
+        assert_eq!(
+            engine.check(&n("x.tracking.com")),
+            Some(PolicyAction::NxDomain)
+        );
+        assert_eq!(
+            engine.check(&n("x.safe.tracking.com")),
+            Some(PolicyAction::NoData)
+        );
+    }
+
+    /// Most specific wildcard wins, whatever the load order (the old linear
+    /// scan returned whichever matching rule was loaded first).
+    #[test]
+    fn test_most_specific_wildcard_wins() {
+        let a = PolicyAction::RedirectA(std::net::Ipv4Addr::new(10, 0, 0, 1));
+        for content in [
+            "*.example.com CNAME .\n*.sub.example.com A 10.0.0.1\n",
+            "*.sub.example.com A 10.0.0.1\n*.example.com CNAME .\n",
+        ] {
+            let engine = RpzEngine::new();
+            engine.load_zone_str(content, &n("rpz.local")).unwrap();
+            assert_eq!(engine.check(&n("a.sub.example.com")), Some(a.clone()));
+            assert_eq!(engine.check(&n("x.y.sub.example.com")), Some(a.clone()));
+            assert_eq!(
+                engine.check(&n("sub.example.com")),
+                Some(PolicyAction::NxDomain)
+            );
+            assert_eq!(
+                engine.check(&n("other.example.com")),
+                Some(PolicyAction::NxDomain)
+            );
+        }
+    }
+
+    #[test]
+    fn test_duplicate_triggers_and_zone_order() {
+        let engine = RpzEngine::new();
+        let first = n("first.local");
+        let second = n("second.local");
+        engine
+            .load_zone_str("*.dup.com CNAME .\nexact.com CNAME .\n", &first)
+            .unwrap();
+        engine
+            .load_zone_str("*.dup.com CNAME *.\nexact.com CNAME *.\n", &second)
+            .unwrap();
+        // Same wildcard base: the first loaded wins (as with the old scan).
+        assert_eq!(engine.check(&n("x.dup.com")), Some(PolicyAction::NxDomain));
+        // Same exact name: the last loaded wins (HashMap insert, unchanged).
+        assert_eq!(engine.check(&n("exact.com")), Some(PolicyAction::NoData));
+        // The hit is attributed to the zone owning the winning rule.
+        let stats = engine.zone_stats();
+        let hits = |z: &str| stats.iter().find(|s| s.name == z).unwrap().hits;
+        assert_eq!(hits("first.local."), 1);
+        assert_eq!(hits("second.local."), 1);
+        // Duplicates still count as loaded rules.
+        assert_eq!(engine.rule_count(), 3);
+    }
+
+    #[test]
+    fn test_wildcard_match_is_case_insensitive() {
+        let engine = RpzEngine::new();
+        engine
+            .load_zone_str("*.Example.COM CNAME .\nExact.Com CNAME .\n", &n("z.local"))
+            .unwrap();
+        // Every constructor but this one lowercases; build "WWW.eXample.com".
+        let wire = b"\x03WWW\x07eXample\x03com\x00";
+        let (mixed, _) = DnsName::decode_preserving_case(wire, 0).unwrap();
+        assert_eq!(mixed.labels()[0], b"WWW");
+        assert_eq!(engine.check(&mixed), Some(PolicyAction::NxDomain));
+        assert_eq!(engine.check(&n("exact.com")), Some(PolicyAction::NxDomain));
+        let (mixed_exact, _) = DnsName::decode_preserving_case(b"\x05EXACT\x03cOm\x00", 0).unwrap();
+        assert_eq!(engine.check(&mixed_exact), Some(PolicyAction::NxDomain));
+    }
+
+    #[test]
+    fn test_root_wildcard_matches_everything_below_root() {
+        let engine = RpzEngine::new();
+        engine.load_zone_str("*. CNAME .\n", &n("z.local")).unwrap();
+        assert_eq!(engine.rule_count(), 1);
+        assert_eq!(engine.check(&n("com")), Some(PolicyAction::NxDomain));
+        assert_eq!(engine.check(&n("a.b.com")), Some(PolicyAction::NxDomain));
+        assert_eq!(engine.check(&n(".")), None);
+    }
+
+    /// Without nested wildcard bases, the index agrees with the old linear
+    /// scan (exact first, then any wildcard whose base is a proper suffix).
+    #[test]
+    fn test_index_agrees_with_linear_scan() {
+        let mut content = String::new();
+        let mut bases = Vec::new();
+        let mut exact = Vec::new();
+        for i in 0..200 {
+            content.push_str(&format!("*.w{i}.example{} CNAME .\n", i % 7));
+            bases.push(n(&format!("w{i}.example{}", i % 7)));
+            content.push_str(&format!("e{i}.example{} CNAME *.\n", i % 5));
+            exact.push(n(&format!("e{i}.example{}", i % 5)));
+        }
+        let engine = RpzEngine::new();
+        engine.load_zone_str(&content, &n("z.local")).unwrap();
+        let linear = |q: &DnsName| -> Option<PolicyAction> {
+            if exact.contains(q) {
+                return Some(PolicyAction::NoData);
+            }
+            bases
+                .iter()
+                .any(|b| q.is_subdomain_of(b) && q != b)
+                .then_some(PolicyAction::NxDomain)
+        };
+        for i in 0..250 {
+            for q in [
+                format!("w{i}.example{}", i % 7),
+                format!("x.w{i}.example{}", i % 7),
+                format!("x.y.w{i}.example{}", i % 3),
+                format!("e{i}.example{}", i % 5),
+                format!("sub.e{i}.example{}", i % 5),
+                format!("e{i}.example{}", i % 2),
+            ] {
+                let q = n(&q);
+                assert_eq!(engine.check(&q), linear(&q), "{q}");
+            }
+        }
+    }
+
+    /// 100k wildcard rules must not make the no-match path linear.
+    #[test]
+    fn test_many_wildcards_non_matching_query_is_fast() {
+        let mut content = String::with_capacity(100_000 * 32);
+        for i in 0..100_000 {
+            content.push_str(&format!("*.blocked{i}.example.net CNAME .\n"));
+        }
+        let engine = RpzEngine::new();
+        engine.load_zone_str(&content, &n("big.local")).unwrap();
+        assert_eq!(engine.rule_count(), 100_000);
+
+        let miss = n("www.some.clean-domain.example.org");
+        let hit = n("ads.blocked99999.example.net");
+        let start = std::time::Instant::now();
+        for _ in 0..10_000 {
+            assert!(engine.check(&miss).is_none());
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "10k non-matching checks took {elapsed:?}"
+        );
+        assert_eq!(engine.check(&hit), Some(PolicyAction::NxDomain));
     }
 
     #[test]
@@ -691,8 +822,8 @@ safe.tracking.com CNAME rpz-passthru.
         engine.check(&DnsName::from_str("blocked.com").unwrap());
         let recent = sink.recent(10);
         assert_eq!(recent.len(), 1);
-        assert_eq!(recent[0].qname, "blocked.com.");
+        assert_eq!(recent[0].qname(), "blocked.com.");
         assert_eq!(recent[0].action, "nxdomain");
-        assert_eq!(recent[0].zone, "z.local.");
+        assert_eq!(&*recent[0].zone, "z.local.");
     }
 }
