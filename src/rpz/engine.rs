@@ -1,12 +1,7 @@
 use super::events::{BlockEvent, BlockEvents};
 use super::policy::{PolicyAction, RpzTrigger, action_from_rdata};
-use crate::protocol::header::Header;
-use crate::protocol::message::Message;
 use crate::protocol::name::DnsName;
-use crate::protocol::opcode::Opcode;
-use crate::protocol::rcode::Rcode;
 use crate::protocol::rdata::RData;
-use crate::protocol::record::{RecordClass, RecordType, ResourceRecord};
 use arc_swap::ArcSwap;
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
@@ -262,47 +257,6 @@ impl RpzEngine {
         });
     }
 
-    /// Build a DNS response based on the RPZ policy action.
-    pub fn apply_action(&self, action: &PolicyAction, query: &Message) -> Option<Message> {
-        let q = query.questions.first()?;
-        match action {
-            PolicyAction::NxDomain => Some(empty_response(query, Rcode::NxDomain)),
-            PolicyAction::NoData => Some(empty_response(query, Rcode::NoError)),
-            PolicyAction::Passthru => None,
-            PolicyAction::Drop => None,
-            PolicyAction::RedirectA(ip) => Some(redirect_response(
-                query,
-                ResourceRecord {
-                    name: q.name.clone(),
-                    rtype: RecordType::A,
-                    rclass: RecordClass::IN,
-                    ttl: 60,
-                    rdata: RData::A(*ip),
-                },
-            )),
-            PolicyAction::RedirectAAAA(ip) => Some(redirect_response(
-                query,
-                ResourceRecord {
-                    name: q.name.clone(),
-                    rtype: RecordType::AAAA,
-                    rclass: RecordClass::IN,
-                    ttl: 60,
-                    rdata: RData::AAAA(*ip),
-                },
-            )),
-            PolicyAction::RedirectCname(target) => Some(redirect_response(
-                query,
-                ResourceRecord {
-                    name: q.name.clone(),
-                    rtype: RecordType::CNAME,
-                    rclass: RecordClass::IN,
-                    ttl: 60,
-                    rdata: RData::CNAME(target.clone()),
-                },
-            )),
-        }
-    }
-
     pub fn rule_count(&self) -> usize {
         let state = self.inner.load();
         state.exact_rules.len() + state.wildcard_rules.len()
@@ -347,58 +301,6 @@ impl RpzEngine {
         for z in self.zones.read().values() {
             z.counter.store(0, Ordering::Relaxed);
         }
-    }
-}
-
-fn empty_response(query: &Message, rcode: Rcode) -> Message {
-    Message {
-        header: Header {
-            id: query.header.id,
-            qr: true,
-            opcode: Opcode::Query,
-            aa: false,
-            tc: false,
-            rd: query.header.rd,
-            ra: true,
-            ad: false,
-            cd: false,
-            rcode,
-            qd_count: 1,
-            an_count: 0,
-            ns_count: 0,
-            ar_count: 0,
-        },
-        questions: query.questions.clone(),
-        answers: vec![],
-        authority: vec![],
-        additional: vec![],
-        edns: None,
-    }
-}
-
-fn redirect_response(query: &Message, answer: ResourceRecord) -> Message {
-    Message {
-        header: Header {
-            id: query.header.id,
-            qr: true,
-            opcode: Opcode::Query,
-            aa: false,
-            tc: false,
-            rd: query.header.rd,
-            ra: true,
-            ad: false,
-            cd: false,
-            rcode: Rcode::NoError,
-            qd_count: 1,
-            an_count: 1,
-            ns_count: 0,
-            ar_count: 0,
-        },
-        questions: query.questions.clone(),
-        answers: vec![answer],
-        authority: vec![],
-        additional: vec![],
-        edns: None,
     }
 }
 
@@ -502,7 +404,6 @@ fn parse_rpz(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::record::Question;
 
     #[test]
     fn test_rpz_load_and_check() {
@@ -544,45 +445,6 @@ safe.tracking.com CNAME rpz-passthru.
             engine.check(&DnsName::from_str("clean.example.com").unwrap()),
             None
         );
-    }
-
-    #[test]
-    fn test_rpz_apply_nxdomain() {
-        let engine = RpzEngine::new();
-        let query = Message {
-            header: Header {
-                id: 0x1234,
-                qr: false,
-                opcode: Opcode::Query,
-                aa: false,
-                tc: false,
-                rd: true,
-                ra: false,
-                ad: false,
-                cd: false,
-                rcode: Rcode::NoError,
-                qd_count: 1,
-                an_count: 0,
-                ns_count: 0,
-                ar_count: 0,
-            },
-            questions: vec![Question {
-                name: DnsName::from_str("blocked.com").unwrap(),
-                qtype: RecordType::A,
-                qclass: RecordClass::IN,
-            }],
-            answers: vec![],
-            authority: vec![],
-            additional: vec![],
-            edns: None,
-        };
-
-        let response = engine
-            .apply_action(&PolicyAction::NxDomain, &query)
-            .unwrap();
-        assert_eq!(response.header.rcode, Rcode::NxDomain);
-        assert_eq!(response.header.id, 0x1234);
-        assert!(response.header.rd);
     }
 
     #[test]

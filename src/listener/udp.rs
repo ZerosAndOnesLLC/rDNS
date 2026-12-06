@@ -1,6 +1,5 @@
 use crate::auth::engine::{AuthEngine, AuthResult};
 use crate::cache::CacheStore;
-use crate::protocol::message::Message;
 use crate::resolver::Resolver;
 use crate::rpz::RpzEngine;
 use crate::security::acl::RecursionAcl;
@@ -525,13 +524,19 @@ fn try_handle_sync_inner(
         if action == crate::rpz::policy::PolicyAction::Drop {
             return Some(Vec::new());
         }
-        if let Ok(query) = Message::decode(buf)
-            && let Some(mut response) = ctx.rpz.apply_action(&action, &query)
-        {
-            if client_edns.is_some() {
-                response.edns = Some(super::server_edns_opt(dnssec_ok));
-            }
-            return Some(response.encode());
+        let server_opt = client_edns
+            .is_some()
+            .then(|| super::server_edns_opt(dnssec_ok));
+        if let Some(response) = crate::rpz::build_response_wire(
+            &action,
+            id,
+            rd,
+            name,
+            qtype,
+            qclass,
+            server_opt.as_ref(),
+        ) {
+            return Some(response);
         }
     }
 

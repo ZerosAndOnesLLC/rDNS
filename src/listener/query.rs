@@ -357,16 +357,19 @@ async fn handle_query_inner(
             if action == crate::rpz::policy::PolicyAction::Drop {
                 return Vec::new();
             }
-            // Need full decode for RPZ response building
-            // Rewritten answers are never AD (they are rpz.apply_action's
-            // own records, built with AD clear).
-            if let Ok(query) = Message::decode(buf)
-                && let Some(mut response) = rpz.apply_action(&action, &query)
-            {
-                if client_edns.is_some() {
-                    response.edns = Some(server_edns_opt(dnssec_ok));
-                }
-                return response.encode();
+            // Rewritten answers are never AD (the builder's own records,
+            // built with AD clear).
+            let server_opt = client_edns.is_some().then(|| server_edns_opt(dnssec_ok));
+            if let Some(response) = crate::rpz::build_response_wire(
+                &action,
+                id,
+                rd,
+                name,
+                qtype,
+                qclass,
+                server_opt.as_ref(),
+            ) {
+                return response;
             }
         }
 
