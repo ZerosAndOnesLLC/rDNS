@@ -1,4 +1,5 @@
 use crate::cache::CacheStore;
+use crate::resolver::Resolver;
 use crate::rpz::{BlockEvents, RpzEngine};
 use std::path::Path;
 use std::sync::Arc;
@@ -12,6 +13,7 @@ pub struct ControlServer {
     cache: CacheStore,
     rpz: Option<Arc<RpzEngine>>,
     events: Option<BlockEvents>,
+    resolver: Option<Resolver>,
 }
 
 impl ControlServer {
@@ -20,7 +22,15 @@ impl ControlServer {
             cache,
             rpz: None,
             events: None,
+            resolver: None,
         }
+    }
+
+    /// Builder: attach the resolver so `dnssec-status` and `flush-dnssec`
+    /// work.
+    pub fn with_resolver(mut self, resolver: Resolver) -> Self {
+        self.resolver = Some(resolver);
+        self
     }
 
     /// Builder: attach the RPZ engine so `stats-json`, `top-blocked`, and
@@ -136,6 +146,8 @@ impl ControlServer {
                     self.cmd_flush_name(parts[1])
                 }
             }
+            "dnssec-status" => self.cmd_dnssec_status(),
+            "flush-dnssec" => self.cmd_flush_dnssec(),
             "ping" => "PONG".to_string(),
             "version" => format!("rDNS {}", env!("CARGO_PKG_VERSION")),
             "help" => self.cmd_help(),
@@ -319,6 +331,53 @@ impl ControlServer {
         "OK: cache flushed".to_string()
     }
 
+    fn cmd_dnssec_status(&self) -> String {
+        let Some(r) = &self.resolver else {
+            return "ERROR: no resolver configured".to_string();
+        };
+        let st = r.dnssec_status();
+        let mut out = format!("dnssec.enabled={}\n", st.enabled);
+        for a in &st.trust_anchors {
+            out.push_str(&format!("dnssec.trust_anchor={a}\n"));
+        }
+        out.push_str(&format!(
+            "dnssec.insecure_domains={}\n\
+             dnssec.key_cache.entries={}\n\
+             dnssec.key_cache.hits={}\n\
+             dnssec.key_cache.misses={}\n",
+            st.insecure_domains.len(),
+            st.key_cache.entries,
+            st.key_cache.hits,
+            st.key_cache.misses
+        ));
+        for (status, n) in &st.metrics.validations {
+            out.push_str(&format!("dnssec.validations.{status}={n}\n"));
+        }
+        for (ede, n) in st.metrics.bogus_by_ede.iter().filter(|(_, n)| *n > 0) {
+            out.push_str(&format!("dnssec.bogus.ede_{ede}={n}\n"));
+        }
+        out.push_str(&format!(
+            "dnssec.validation.avg_ms={:.3}\n\
+             dnssec.forward_zone_bogus={}\n",
+            st.metrics.validation_avg_ms, st.metrics.forward_zone_bogus
+        ));
+        for (budget, n) in &st.metrics.budget_exhausted {
+            out.push_str(&format!("resolver.budget_exhausted.{budget}={n}\n"));
+        }
+        out.push_str("OK");
+        out
+    }
+
+    fn cmd_flush_dnssec(&self) -> String {
+        match &self.resolver {
+            Some(r) => {
+                let (keys, bogus) = r.flush_dnssec();
+                format!("OK: flushed {keys} key cache entries and {bogus} bogus answers")
+            }
+            None => "ERROR: no resolver configured".to_string(),
+        }
+    }
+
     fn cmd_flush_name(&self, name: &str) -> String {
         match crate::protocol::name::DnsName::from_str(name) {
             Ok(dns_name) => {
@@ -339,6 +398,8 @@ impl ControlServer {
          reload-rpz        - Rebuild RPZ state from disk\n\
          flush-cache       - Flush all cache entries\n\
          flush-name <n>    - Flush cache entries for a domain\n\
+         dnssec-status     - DNSSEC validation state and counters\n\
+         flush-dnssec      - Flush the DNSSEC key cache and bogus answers\n\
          ping              - Liveness check\n\
          version           - Server version\n\
          help              - Show this help\n\
@@ -420,6 +481,45 @@ mod tests {
                 .handle_command("flush-name example.com")
                 .contains("OK")
         );
+    }
+
+    #[tokio::test]
+    async fn dnssec_commands() {
+        let cache = CacheStore::new(1000, 60, 86400, 300);
+        let without = ControlServer::new(cache.clone());
+        assert!(without.handle_command("dnssec-status").starts_with("ERROR"));
+        assert!(without.handle_command("flush-dnssec").starts_with("ERROR"));
+
+        let mut b = crate::dnssec::lab::LabBuilder::new();
+        b.zone("test");
+        b.zone("example.test").a("www.example.test", 1);
+        let lab = b.build().await;
+        let resolver = lab.resolver();
+        let server = ControlServer::new(cache).with_resolver(resolver.clone());
+        let name = crate::protocol::name::DnsName::from_str("www.example.test").unwrap();
+        resolver
+            .resolve(
+                &name,
+                crate::protocol::record::RecordType::A,
+                crate::protocol::record::RecordClass::IN,
+                crate::resolver::context::ClientFlags::default(),
+            )
+            .await;
+
+        let out = server.handle_command("dnssec-status");
+        for line in [
+            "dnssec.enabled=true",
+            "dnssec.validations.secure=1",
+            "resolver.budget_exhausted.deadline=0",
+        ] {
+            assert!(out.lines().any(|l| l == line), "{line:?} in\n{out}");
+        }
+        assert!(out.contains("dnssec.trust_anchor=. DS "));
+        assert!(out.ends_with("OK"), "rdns-control reads until OK");
+
+        let out = server.handle_command("flush-dnssec");
+        assert!(out.starts_with("OK: flushed 3 key cache entries"), "{out}");
+        assert!(server.handle_command("help").contains("dnssec-status"));
     }
 
     #[test]

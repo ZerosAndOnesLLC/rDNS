@@ -1087,6 +1087,7 @@ version = "1.19.0"
 dependencies = [
  "anyhow",
  "arc-swap",
+ "aws-lc-rs",
  "clap",
  "dashmap",
  "getrandom 0.4.3",

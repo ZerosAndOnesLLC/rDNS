@@ -11,6 +11,8 @@ pub enum RData {
     AAAA(Ipv6Addr),
     NS(DnsName),
     CNAME(DnsName),
+    /// RFC 6672 DNAME: redirects the whole subtree below the owner.
+    DNAME(DnsName),
     PTR(DnsName),
     MX {
         preference: u16,
@@ -76,11 +78,33 @@ pub enum RDataError {
     #[error("rdata too short for {0}")]
     TooShort(&'static str),
 
+    #[error("rdata length does not match its contents for {0}")]
+    Length(&'static str),
+
     #[error("name decode error in rdata: {0}")]
     Name(#[from] super::name::NameError),
 
     #[error("invalid rdata: {0}")]
     Invalid(String),
+}
+
+/// Decode rdata that is exactly one domain name (NS, CNAME, DNAME, PTR).
+/// The name must fill the rdata exactly; trailing bytes would be dropped on
+/// re-encode and break DNSSEC verification of the record.
+fn decode_sole_name(
+    buf: &[u8],
+    offset: usize,
+    rdlength: usize,
+    what: &'static str,
+) -> Result<DnsName, RDataError> {
+    let (name, consumed) = DnsName::decode(buf, offset)?;
+    if consumed > rdlength {
+        return Err(RDataError::TooShort(what));
+    }
+    if consumed != rdlength {
+        return Err(RDataError::Length(what));
+    }
+    Ok(name)
 }
 
 impl RData {
@@ -121,29 +145,17 @@ impl RData {
                 Ok(Self::AAAA(Ipv6Addr::from(octets)))
             }
 
-            RecordType::NS => {
-                let (name, consumed) = DnsName::decode(buf, offset)?;
-                if consumed > rdlength {
-                    return Err(RDataError::TooShort("NS"));
-                }
-                Ok(Self::NS(name))
-            }
+            RecordType::NS => Ok(Self::NS(decode_sole_name(buf, offset, rdlength, "NS")?)),
 
-            RecordType::CNAME => {
-                let (name, consumed) = DnsName::decode(buf, offset)?;
-                if consumed > rdlength {
-                    return Err(RDataError::TooShort("CNAME"));
-                }
-                Ok(Self::CNAME(name))
-            }
+            RecordType::CNAME => Ok(Self::CNAME(decode_sole_name(
+                buf, offset, rdlength, "CNAME",
+            )?)),
 
-            RecordType::PTR => {
-                let (name, consumed) = DnsName::decode(buf, offset)?;
-                if consumed > rdlength {
-                    return Err(RDataError::TooShort("PTR"));
-                }
-                Ok(Self::PTR(name))
-            }
+            RecordType::PTR => Ok(Self::PTR(decode_sole_name(buf, offset, rdlength, "PTR")?)),
+
+            RecordType::DNAME => Ok(Self::DNAME(decode_sole_name(
+                buf, offset, rdlength, "DNAME",
+            )?)),
 
             RecordType::MX => {
                 if rdlength < 3 {
@@ -151,8 +163,8 @@ impl RData {
                 }
                 let preference = u16::from_be_bytes([buf[offset], buf[offset + 1]]);
                 let (exchange, consumed) = DnsName::decode(buf, offset + 2)?;
-                if 2 + consumed > rdlength {
-                    return Err(RDataError::TooShort("MX"));
+                if 2 + consumed != rdlength {
+                    return Err(RDataError::Length("MX"));
                 }
                 Ok(Self::MX {
                     preference,
@@ -170,8 +182,8 @@ impl RData {
                     return Err(RDataError::TooShort("SOA rname"));
                 }
                 let pos = offset + mname_len + rname_len;
-                if pos + 20 > rdata_end {
-                    return Err(RDataError::TooShort("SOA"));
+                if pos + 20 != rdata_end {
+                    return Err(RDataError::Length("SOA"));
                 }
                 let serial =
                     u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
@@ -228,8 +240,8 @@ impl RData {
                 let weight = u16::from_be_bytes([buf[offset + 2], buf[offset + 3]]);
                 let port = u16::from_be_bytes([buf[offset + 4], buf[offset + 5]]);
                 let (target, consumed) = DnsName::decode(buf, offset + 6)?;
-                if 6 + consumed > rdlength {
-                    return Err(RDataError::TooShort("SRV"));
+                if 6 + consumed != rdlength {
+                    return Err(RDataError::Length("SRV"));
                 }
                 Ok(Self::SRV(SrvData {
                     priority,
@@ -274,6 +286,9 @@ impl RData {
                 if os_end > rdata_end {
                     return Err(RDataError::TooShort("HINFO os"));
                 }
+                if os_end != rdata_end {
+                    return Err(RDataError::Length("HINFO"));
+                }
                 let os = buf[cpu_end + 1..os_end].to_vec();
                 Ok(Self::HINFO { cpu, os })
             }
@@ -283,7 +298,14 @@ impl RData {
                     return Err(RDataError::TooShort("SVCB/HTTPS"));
                 }
                 let priority = u16::from_be_bytes([buf[offset], buf[offset + 1]]);
-                let (target, consumed) = DnsName::decode(buf, offset + 2)?;
+                // TargetName keeps its case (not lowercased in DNSSEC
+                // canonical form) and must not be compressed (RFC 9460 §2.2).
+                let (target, consumed) = DnsName::decode_preserving_case(buf, offset + 2)?;
+                if consumed != target.wire_len() {
+                    return Err(RDataError::Invalid(
+                        "SVCB/HTTPS target name is compressed".into(),
+                    ));
+                }
                 if 2 + consumed > rdlength {
                     return Err(RDataError::TooShort("SVCB/HTTPS target"));
                 }
@@ -320,7 +342,7 @@ impl RData {
             Self::AAAA(addr) => {
                 buf.extend_from_slice(&addr.octets());
             }
-            Self::NS(name) | Self::CNAME(name) | Self::PTR(name) => {
+            Self::NS(name) | Self::CNAME(name) | Self::DNAME(name) | Self::PTR(name) => {
                 name.encode(buf);
             }
             Self::MX {
@@ -672,5 +694,80 @@ mod tests {
         // label says 10 bytes but only 3 follow.
         let buf = [0x0A, b'a', b'b', b'c'];
         assert!(RData::decode(RecordType::CNAME, &buf, 0, buf.len()).is_err());
+    }
+
+    // ---- Lossless decode (DNSSEC needs the signed bytes back) ----
+
+    #[test]
+    fn svcb_target_keeps_case() {
+        let mut buf = vec![0x00, 0x01];
+        buf.extend_from_slice(b"\x03WwW\x07Example\x03COM\x00");
+        buf.extend_from_slice(&[0x00, 0x01, 0x00, 0x03, 0x02, b'h', b'2']);
+        for rtype in [RecordType::SVCB, RecordType::HTTPS] {
+            let rdata = RData::decode(rtype, &buf, 0, buf.len()).unwrap();
+            let mut out = Vec::new();
+            rdata.encode(&mut out);
+            assert_eq!(out, buf, "{rtype}");
+        }
+    }
+
+    #[test]
+    fn svcb_compressed_target_rejected() {
+        // "example.com" at offset 0, then SVCB rdata whose target points to it.
+        let mut buf = b"\x07example\x03com\x00".to_vec();
+        let start = buf.len();
+        buf.extend_from_slice(&[0x00, 0x01, 0xC0, 0x00]);
+        let err = RData::decode(RecordType::HTTPS, &buf, start, buf.len() - start);
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn trailing_bytes_after_name_rejected() {
+        let mut name = b"\x03www\x07example\x03com\x00".to_vec();
+        name.push(0xAA); // junk that re-encoding would silently drop
+        for rtype in [
+            RecordType::NS,
+            RecordType::CNAME,
+            RecordType::DNAME,
+            RecordType::PTR,
+        ] {
+            assert!(
+                RData::decode(rtype, &name, 0, name.len()).is_err(),
+                "{rtype}"
+            );
+        }
+        let mut mx = vec![0x00, 0x0A];
+        mx.extend_from_slice(&name);
+        assert!(RData::decode(RecordType::MX, &mx, 0, mx.len()).is_err());
+        let mut srv = vec![0, 1, 0, 2, 0, 3];
+        srv.extend_from_slice(&name);
+        assert!(RData::decode(RecordType::SRV, &srv, 0, srv.len()).is_err());
+        let hinfo = [1, b'a', 1, b'b', 0xAA];
+        assert!(RData::decode(RecordType::HINFO, &hinfo, 0, hinfo.len()).is_err());
+    }
+
+    #[test]
+    fn soa_trailing_bytes_rejected() {
+        let soa = RData::SOA(SoaData {
+            mname: DnsName::from_str("ns.example.com").unwrap(),
+            rname: DnsName::from_str("admin.example.com").unwrap(),
+            serial: 1,
+            refresh: 2,
+            retry: 3,
+            expire: 4,
+            minimum: 5,
+        });
+        let mut buf = Vec::new();
+        soa.encode(&mut buf);
+        buf.push(0xAA);
+        assert!(RData::decode(RecordType::SOA, &buf, 0, buf.len()).is_err());
+    }
+
+    #[test]
+    fn dname_roundtrip() {
+        let rdata = RData::DNAME(DnsName::from_str("example.net").unwrap());
+        assert_eq!(roundtrip(RecordType::DNAME, &rdata), rdata);
+        assert_eq!(u16::from(RecordType::DNAME), 39);
+        assert_eq!(RecordType::from(39), RecordType::DNAME);
     }
 }

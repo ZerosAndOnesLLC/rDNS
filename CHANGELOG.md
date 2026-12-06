@@ -27,7 +27,48 @@ All notable changes to rDNS are documented in this file. The format is based on
 - TLS now uses only the aws-lc-rs provider, so DoT clients that support it
   negotiate the post-quantum hybrid key exchange X25519MLKEM768.
 
+### Changed
+- Recursive resolution caches zone cuts learnt from referrals, so lookups
+  start at the closest known zone instead of the root servers each time.
+  A cached delegation whose servers all stop answering is dropped and
+  resolution restarts from the root.
+- Concurrent identical lookups (same name, type, class) share one upstream
+  fetch.
+- Each client query is bounded: at most 64 upstream queries, 8 nested
+  lookups and 15 seconds across everything it triggers (CNAME targets,
+  nameserver address lookups, DNS64). Exceeding a bound answers SERVFAIL.
+- Upstream EDNS options are no longer relayed to clients.
+- Responses echo the client's DO bit in the OPT record (RFC 3225) and its
+  CD bit in the header (RFC 4035 §3.2.2).
+- The Prometheus endpoint reports
+  `rdns_resolver_budget_exhausted_total{budget=...}`: client queries that
+  ran out of a per-query budget (upstream queries, the 15 s deadline, or —
+  when validating — signature verifications / NSEC3 hashes).
+
 ### Fixed
+- Truncated upstream answers (TC=1, or a UDP answer larger than the payload
+  size rDNS advertises) are now retried over TCP — in iterative resolution,
+  the forwarder pool and single-shot forwarding. Previously they were used
+  as-is (or dropped), so large answers came back incomplete.
+- Iterative resolution now follows glueless referrals by resolving the
+  nameserver addresses itself (bounded nesting and lookup budget, with
+  dependency-cycle detection). Previously the bare referral was returned to
+  the client as if it were the answer.
+- Iterative resolution rejects referrals that don't move closer to the query
+  name (lame / upward referrals) instead of bouncing until the depth limit.
+- Answers from authoritative servers are now checked against the question
+  that was asked (name, type, class), not only the query ID.
+- Forward zones match whole labels: a `corp.example.com` forward zone no
+  longer captures `notcorp.example.com`.
+- Iterative resolution follows CNAME chains across several zones (up to 8
+  hops) instead of one, and a chain that ends in a missing name now answers
+  NXDOMAIN with the chain (RFC 6604) instead of NOERROR. A query for type
+  CNAME is answered with the CNAME itself, never chased.
+- An authoritative server answering REFUSED, SERVFAIL or NOTIMP no longer
+  ends iterative resolution: the zone's next server is tried. A cached
+  delegation whose servers all refuse (e.g. after the zone moved DNS
+  providers) is dropped and resolution restarts from the root. Cached answers keep
+  DNAME redirects and the names they synthesize.
 - Building with `--features postgres` no longer makes the DNS-over-TLS listener
   panic at startup. sqlx pulled in rustls' `ring` provider next to the default
   `aws-lc-rs` one, and with two providers compiled rustls cannot choose one.

@@ -1,6 +1,10 @@
+use super::key_cache::KeyCache;
+use super::trust_anchor::TrustAnchors;
+#[cfg(test)]
 use super::trust_anchor::ValidationStatus;
-use crate::protocol::message::Message;
-use crate::protocol::record::RecordType;
+use super::verify::Clock;
+use crate::protocol::name::DnsName;
+use std::sync::Arc;
 
 /// Whether rDNS performs cryptographic DNSSEC validation (RRSIG verification
 /// and a chain of trust from the root trust anchors).
@@ -11,181 +15,332 @@ use crate::protocol::record::RecordType;
 /// implementation.
 pub const VALIDATION_IMPLEMENTED: bool = false;
 
-/// DNSSEC response validator.
-///
-/// Not yet a validator: signatures are never verified, so it never returns
-/// `Secure` or `Bogus`. See [`VALIDATION_IMPLEMENTED`].
+/// Default tolerance on RRSIG inception / expiration.
+pub const DEFAULT_CLOCK_SKEW_SECS: u64 = 300;
+
+/// Names that are negative trust anchors by default
+/// (`dnssec_builtin_insecure_domains`, plan M3): special-use and private
+/// names the public DNS proves nonexistent (or never delegates), which
+/// local servers commonly answer. Validating them would turn every such
+/// private answer into SERVFAIL. See [`builtin_insecure_domains`] for the
+/// full list, which adds the private reverse ranges.
+const BUILTIN_INSECURE_NAMES: &[&str] = &[
+    // RFC 6761 / 6762 special-use names.
+    "local",
+    "localhost",
+    "invalid",
+    "test",
+    // RFC 8375 home networks; ICANN's private-use TLD (2024).
+    "home.arpa",
+    "internal",
+    // Never delegated in practice (ICANN name-collision deferral for
+    // home / corp / mail; `lan` is the common router default).
+    "lan",
+    "home",
+    "corp",
+    "mail",
+    // Reverse zones of private and special address space: RFC 1918
+    // 10/8 and 192.168/16, RFC 3927 link-local, RFC 4193 ULA (fc00::/7),
+    // RFC 4291 link-local (fe80::/10). 172.16/12 and RFC 6598 100.64/10
+    // are generated below.
+    "10.in-addr.arpa",
+    "168.192.in-addr.arpa",
+    "254.169.in-addr.arpa",
+    "c.f.ip6.arpa",
+    "d.f.ip6.arpa",
+    "8.e.f.ip6.arpa",
+    "9.e.f.ip6.arpa",
+    "a.e.f.ip6.arpa",
+    "b.e.f.ip6.arpa",
+];
+
+/// The built-in negative trust anchors.
+pub fn builtin_insecure_domains() -> Vec<String> {
+    let mut names: Vec<String> = BUILTIN_INSECURE_NAMES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    names.extend((16..=31).map(|o| format!("{o}.172.in-addr.arpa")));
+    names.extend((64..=127).map(|o| format!("{o}.100.in-addr.arpa")));
+    names
+}
+
+/// No correct clock reads earlier than this (2026-12-01T00:00:00Z, before
+/// this code was written). A clock behind it — typically a board without
+/// an RTC before NTP sync — would make every signature look not yet valid.
+const EARLIEST_PLAUSIBLE_TIME: u64 = 1_796_083_200;
+
+/// Whether a system clock reading of `now` (Unix seconds) is certainly
+/// wrong.
+pub fn clock_is_implausible(now: u64) -> bool {
+    now < EARLIEST_PLAUSIBLE_TIME
+}
+
+/// Validator configuration.
+#[derive(Debug, Clone)]
+pub struct ValidatorSettings {
+    pub enabled: bool,
+    /// Validate RSA/SHA-1 (algorithms 5 and 7); otherwise they count as
+    /// unsupported (`dnssec_allow_sha1`).
+    pub allow_sha1: bool,
+    pub clock_skew_secs: u64,
+    pub anchors: TrustAnchors,
+    /// Negative trust anchors (RFC 7646): names at or below these are
+    /// never validated (answered as Insecure).
+    pub insecure_domains: Vec<DnsName>,
+}
+
+impl ValidatorSettings {
+    #[cfg(test)]
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            allow_sha1: false,
+            clock_skew_secs: DEFAULT_CLOCK_SKEW_SECS,
+            anchors: TrustAnchors::builtin(),
+            insecure_domains: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn enabled() -> Self {
+        Self {
+            enabled: true,
+            ..Self::disabled()
+        }
+    }
+
+    /// Settings from the `[resolver]` section.
+    pub fn from_config(cfg: &crate::config::ResolverConfig) -> anyhow::Result<Self> {
+        let anchors = match &cfg.trust_anchor_file {
+            Some(path) => TrustAnchors::from_file(path)?,
+            None => TrustAnchors::builtin(),
+        };
+        // Configured NTAs, forward zones that opted out of validation,
+        // and (unless switched off) the built-in private names.
+        let builtin = if cfg.dnssec_builtin_insecure_domains {
+            builtin_insecure_domains()
+        } else {
+            Vec::new()
+        };
+        let opted_out = cfg
+            .forward_zones
+            .iter()
+            .filter(|z| !z.dnssec)
+            .map(|z| z.name.as_str());
+        let mut insecure_domains: Vec<DnsName> = Vec::new();
+        for d in cfg
+            .insecure_domains
+            .iter()
+            .map(String::as_str)
+            .chain(opted_out)
+            .chain(builtin.iter().map(String::as_str))
+        {
+            let name = DnsName::from_str(d)
+                .map_err(|e| anyhow::anyhow!("insecure_domains: bad name {d:?}: {e}"))?;
+            if !insecure_domains.contains(&name) {
+                insecure_domains.push(name);
+            }
+        }
+        Ok(Self {
+            enabled: cfg.dnssec,
+            allow_sha1: cfg.dnssec_allow_sha1,
+            clock_skew_secs: cfg.dnssec_clock_skew_secs,
+            anchors,
+            insecure_domains,
+        })
+    }
+}
+
+/// DNSSEC validation state shared by the resolver: settings and the key
+/// cache. The chain-of-trust walk and answer validation live in
+/// `resolver::chain`, because they fetch DS / DNSKEY records.
 #[derive(Clone)]
 pub struct DnssecValidator {
-    enabled: bool,
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    settings: ValidatorSettings,
+    keys: KeyCache,
+    /// Test-only: every response gets this status, so resolver paths for
+    /// Secure / Bogus results can be exercised without a signed lab.
+    #[cfg(test)]
+    forced: Option<ValidationStatus>,
 }
 
 impl DnssecValidator {
+    /// Built-in root anchors and default settings.
+    #[cfg(test)]
     pub fn new(enabled: bool) -> Self {
-        Self { enabled }
+        let settings = if enabled {
+            ValidatorSettings::enabled()
+        } else {
+            ValidatorSettings::disabled()
+        };
+        Self::with_settings(settings)
     }
 
-    /// Validate a DNS response.
-    /// Returns the validation status and whether the AD (Authenticated Data) bit should be set.
-    pub fn validate(&self, response: &Message) -> ValidationStatus {
-        if !self.enabled {
-            return ValidationStatus::Insecure;
+    pub fn with_settings(settings: ValidatorSettings) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                settings,
+                keys: KeyCache::new(),
+                #[cfg(test)]
+                forced: None,
+            }),
         }
+    }
 
-        // Check if response contains any DNSSEC records
-        let has_rrsig = response
-            .answers
+    /// Test-only: a validator that reports `status` for everything.
+    #[cfg(test)]
+    pub fn forced(status: ValidationStatus) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                settings: ValidatorSettings::enabled(),
+                keys: KeyCache::new(),
+                forced: Some(status),
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn forced_status(&self) -> Option<ValidationStatus> {
+        self.inner.forced
+    }
+
+    /// Whether validation is switched on (drives DO/CD on upstream queries).
+    pub fn is_enabled(&self) -> bool {
+        self.inner.settings.enabled
+    }
+
+    pub fn allow_sha1(&self) -> bool {
+        self.inner.settings.allow_sha1
+    }
+
+    pub fn clock(&self) -> Clock {
+        Clock::system(self.inner.settings.clock_skew_secs)
+    }
+
+    pub fn anchors(&self) -> &TrustAnchors {
+        &self.inner.settings.anchors
+    }
+
+    pub fn keys(&self) -> &KeyCache {
+        &self.inner.keys
+    }
+
+    /// Log loudly at startup when the system clock can't be right: every
+    /// signed answer would be Bogus (SERVFAIL), including the NTP server's
+    /// name (plan M3).
+    pub fn warn_if_clock_wrong(&self) {
+        let now = self.clock().now;
+        if clock_is_implausible(now) {
+            tracing::error!(
+                unix_time = now,
+                "System clock is set before 2026-12-01: DNSSEC signatures will not validate \
+                 and signed names will answer SERVFAIL until the clock is fixed. Give NTP a \
+                 static server address or add its domain to insecure_domains."
+            );
+        }
+    }
+
+    /// The negative trust anchors in force.
+    pub fn insecure_domains(&self) -> &[DnsName] {
+        &self.inner.settings.insecure_domains
+    }
+
+    /// Whether `name` is under a negative trust anchor.
+    pub fn nta_covers(&self, name: &DnsName) -> bool {
+        self.inner
+            .settings
+            .insecure_domains
             .iter()
-            .any(|rr| rr.rtype == RecordType::RRSIG);
-
-        if !has_rrsig {
-            // No signatures — zone is unsigned or stripped
-            return ValidationStatus::Insecure;
-        }
-
-        // DNSSEC cryptographic signature verification is not yet implemented.
-        // Return Indeterminate for all signed responses to avoid false security.
-        tracing::debug!(
-            "DNSSEC validation not implemented — treating signed response as Indeterminate"
-        );
-        ValidationStatus::Indeterminate
-    }
-
-    /// Set the AD bit on a response based on validation status.
-    pub fn set_ad_bit(response: &mut Message, status: ValidationStatus) {
-        response.header.ad = status == ValidationStatus::Secure;
+            .any(|d| name.is_subdomain_of(d))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::header::Header;
-    use crate::protocol::name::DnsName;
-    use crate::protocol::opcode::Opcode;
-    use crate::protocol::rcode::Rcode;
-    use crate::protocol::rdata::RData;
-    use crate::protocol::record::{RecordClass, ResourceRecord};
+    #[test]
+    fn implausible_clock() {
+        assert!(clock_is_implausible(0));
+        assert!(clock_is_implausible(1_700_000_000));
+        assert!(!clock_is_implausible(EARLIEST_PLAUSIBLE_TIME));
+        let now = Clock::system(0).now;
+        assert!(!clock_is_implausible(now), "this machine's clock: {now}");
+    }
 
-    fn empty_response() -> Message {
-        Message {
-            header: Header {
-                id: 1,
-                qr: true,
-                opcode: Opcode::Query,
-                aa: false,
-                tc: false,
-                rd: true,
-                ra: true,
-                ad: false,
-                cd: false,
-                rcode: Rcode::NoError,
-                qd_count: 0,
-                an_count: 0,
-                ns_count: 0,
-                ar_count: 0,
-            },
-            questions: vec![],
-            answers: vec![],
-            authority: vec![],
-            additional: vec![],
-            edns: None,
+    #[test]
+    fn negative_trust_anchors_cover_subdomains() {
+        let v = DnssecValidator::with_settings(ValidatorSettings {
+            insecure_domains: vec![DnsName::from_str("corp.example").unwrap()],
+            ..ValidatorSettings::enabled()
+        });
+        let n = |s: &str| DnsName::from_str(s).unwrap();
+        assert!(v.nta_covers(&n("corp.example")));
+        assert!(v.nta_covers(&n("www.CORP.example")));
+        assert!(!v.nta_covers(&n("example")));
+        assert!(!v.nta_covers(&n("notcorp.example")));
+    }
+
+    #[test]
+    fn settings_from_config() {
+        let cfg = crate::config::Config::parse_allowing_unreleased_dnssec(
+            "[server]\nmode = \"resolver\"\n[resolver]\ndnssec = true\ninsecure_domains = [\"lan\", \"corp.example\"]\n\
+             dnssec_clock_skew_secs = 60\ndnssec_allow_sha1 = true\n",
+        )
+        .unwrap();
+        let s = ValidatorSettings::from_config(&cfg.resolver).unwrap();
+        assert!(s.enabled && s.allow_sha1);
+        assert_eq!(s.clock_skew_secs, 60);
+        // "lan" is also built in: listed once.
+        assert_eq!(
+            s.insecure_domains.len(),
+            1 + builtin_insecure_domains().len()
+        );
+        assert_eq!(s.anchors.closest(&DnsName::root()).unwrap().1.len(), 2);
+        let v = DnssecValidator::with_settings(s);
+        let name = |x: &str| DnsName::from_str(x).unwrap();
+        for private in [
+            "printer.lan",
+            "nas.home.arpa",
+            "5.0.168.192.in-addr.arpa",
+            "1.0.20.172.in-addr.arpa",
+            "9.9.100.100.in-addr.arpa",
+            "x.corp.example",
+        ] {
+            assert!(v.nta_covers(&name(private)), "{private}");
         }
-    }
-
-    #[test]
-    fn test_disabled_validator() {
-        let validator = DnssecValidator::new(false);
-        let response = empty_response();
-        assert_eq!(validator.validate(&response), ValidationStatus::Insecure);
-    }
-
-    #[test]
-    fn test_no_rrsig_insecure() {
-        let validator = DnssecValidator::new(true);
-        let mut response = empty_response();
-        response.answers.push(ResourceRecord {
-            name: DnsName::from_str("example.com").unwrap(),
-            rtype: RecordType::A,
-            rclass: RecordClass::IN,
-            ttl: 300,
-            rdata: RData::A(std::net::Ipv4Addr::new(1, 2, 3, 4)),
-        });
-        assert_eq!(validator.validate(&response), ValidationStatus::Insecure);
-    }
-
-    #[test]
-    fn test_ad_bit_setting() {
-        let mut response = empty_response();
-        DnssecValidator::set_ad_bit(&mut response, ValidationStatus::Secure);
-        assert!(response.header.ad);
-
-        DnssecValidator::set_ad_bit(&mut response, ValidationStatus::Insecure);
-        assert!(!response.header.ad);
-    }
-
-    /// An A record plus an RRSIG that expired in 2001 and carries random
-    /// bytes as its signature — the shape of a forged/bogus answer.
-    fn forged_signed_response() -> Message {
-        let mut response = empty_response();
-        let name = DnsName::from_str("www.signed.test").unwrap();
-        response.answers.push(ResourceRecord {
-            name: name.clone(),
-            rtype: RecordType::A,
-            rclass: RecordClass::IN,
-            ttl: 300,
-            rdata: RData::A(std::net::Ipv4Addr::new(192, 0, 2, 66)),
-        });
-        let mut sig = Vec::new();
-        sig.extend_from_slice(&1u16.to_be_bytes()); // type covered: A
-        sig.push(13); // algorithm: ECDSAP256SHA256
-        sig.push(2); // labels
-        sig.extend_from_slice(&300u32.to_be_bytes()); // original TTL
-        sig.extend_from_slice(&1_000_000_000u32.to_be_bytes()); // expiration (2001)
-        sig.extend_from_slice(&990_000_000u32.to_be_bytes()); // inception
-        sig.extend_from_slice(&12345u16.to_be_bytes()); // key tag
-        sig.extend_from_slice(b"\x06signed\x04test\x00"); // signer
-        sig.extend_from_slice(&[0xAB; 64]); // garbage signature
-        response.answers.push(ResourceRecord {
-            name,
-            rtype: RecordType::RRSIG,
-            rclass: RecordClass::IN,
-            ttl: 300,
-            rdata: RData::Raw {
-                type_code: RecordType::RRSIG.into(),
-                data: sig,
-            },
-        });
-        response
-    }
-
-    /// Regression guard: without real signature verification the validator
-    /// must never report `Secure`, and so must never set the AD bit — for an
-    /// unsigned answer, a stripped answer, or a forged signed answer.
-    #[test]
-    fn unverified_responses_never_secure_or_ad() {
-        let validator = DnssecValidator::new(true);
-        for mut response in [empty_response(), forged_signed_response()] {
-            let status = validator.validate(&response);
-            assert_ne!(status, ValidationStatus::Secure);
-            DnssecValidator::set_ad_bit(&mut response, status);
-            assert!(!response.header.ad, "AD set on an unverified response");
+        for public in [
+            "example.com",
+            "1.0.32.172.in-addr.arpa",
+            "1.1.128.100.in-addr.arpa",
+            "corp.example.com",
+        ] {
+            assert!(!v.nta_covers(&name(public)), "{public}");
         }
-    }
 
-    /// When real validation lands, this test must be replaced by one that
-    /// asserts the forged response is `Bogus` (and is answered SERVFAIL).
-    #[test]
-    fn forged_signature_is_not_validated_yet() {
-        const {
-            assert!(
-                !VALIDATION_IMPLEMENTED,
-                "DNSSEC validation is marked implemented: replace this test with \
-             Bogus/SERVFAIL tests for expired, corrupted and stripped signatures"
-            )
-        };
-        let status = DnssecValidator::new(true).validate(&forged_signed_response());
-        assert_eq!(status, ValidationStatus::Indeterminate);
+        // Builtins off; a forward zone opting out of validation.
+        let cfg = crate::config::Config::parse_allowing_unreleased_dnssec(
+            "[server]\nmode = \"resolver\"\n[resolver]\ndnssec = true\n\
+             dnssec_builtin_insecure_domains = false\n\
+             [[resolver.forward_zones]]\nname = \"corp.example.com\"\nforwarders = [\"10.0.0.1\"]\ndnssec = false\n\
+             [[resolver.forward_zones]]\nname = \"signed.example.com\"\nforwarders = [\"10.0.0.2\"]\n",
+        )
+        .unwrap();
+        let v =
+            DnssecValidator::with_settings(ValidatorSettings::from_config(&cfg.resolver).unwrap());
+        assert!(v.nta_covers(&name("db.corp.example.com")));
+        assert!(!v.nta_covers(&name("www.signed.example.com")));
+        assert!(!v.nta_covers(&name("printer.lan")));
+
+        let cfg = crate::config::Config::parse_allowing_unreleased_dnssec(
+            "[server]\nmode = \"resolver\"\n[resolver]\ntrust_anchor_file = \"/nonexistent/anchors\"\n",
+        )
+        .unwrap();
+        assert!(ValidatorSettings::from_config(&cfg.resolver).is_err());
     }
 
     /// User-facing docs and example configs, checked by

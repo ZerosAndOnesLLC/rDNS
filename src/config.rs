@@ -147,6 +147,41 @@ pub struct ResolverConfig {
     #[serde(default)]
     pub dnssec: bool,
 
+    /// DNSSEC trust anchors (DS and/or DNSKEY records, zone-file syntax).
+    /// Replaces the built-in IANA root anchors when set.
+    #[serde(default)]
+    pub trust_anchor_file: Option<PathBuf>,
+
+    /// Negative trust anchors (RFC 7646): domains (and everything below
+    /// them) that are never DNSSEC-validated. Use for private names that
+    /// sit under a signed public parent (e.g. `corp.example.com` served
+    /// only inside the network): the public parent proves they don't
+    /// exist, so validated answers for them would be Bogus (SERVFAIL).
+    #[serde(default)]
+    pub insecure_domains: Vec<String>,
+
+    /// Also treat the built-in special-use and private names as negative
+    /// trust anchors (`dnssec::validator::BUILTIN_INSECURE_DOMAINS`:
+    /// `local`, `home.arpa`, `internal`, `lan`, RFC 1918 / ULA reverse
+    /// zones, …). The public DNS proves these don't exist, so a private
+    /// server answering them would otherwise be Bogus.
+    #[serde(default = "default_true")]
+    pub dnssec_builtin_insecure_domains: bool,
+
+    /// Tolerance, in seconds, on RRSIG inception / expiration times.
+    /// Validation depends on the system clock: a clock that is far off
+    /// (e.g. a board without an RTC before NTP sync) makes every signed
+    /// answer Bogus — including the NTP server's name, so the clock can't
+    /// fix itself through this resolver. Give such hosts a static NTP
+    /// address or an insecure_domains entry for the NTP pool's domain.
+    #[serde(default = "default_dnssec_clock_skew_secs")]
+    pub dnssec_clock_skew_secs: u64,
+
+    /// Validate RSA/SHA-1 signatures (algorithms 5 and 7). Off: zones
+    /// signed only with them are treated as unsigned (Insecure).
+    #[serde(default)]
+    pub dnssec_allow_sha1: bool,
+
     #[serde(default = "default_true")]
     pub qname_minimization: bool,
 
@@ -187,6 +222,13 @@ pub struct ForwardZoneConfig {
     pub name: String,
     /// Upstream DNS servers for this domain (IP or IP:port).
     pub forwarders: Vec<String>,
+    /// DNSSEC-validate answers for this zone (when `resolver.dnssec` is
+    /// on). Default true. Set false for a private zone whose servers
+    /// aren't part of the public chain of trust: the zone then becomes a
+    /// negative trust anchor and is queried without DO, so servers that
+    /// don't speak EDNS / DNSSEC still work.
+    #[serde(default = "default_true")]
+    pub dnssec: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -301,6 +343,10 @@ fn default_stale_max_ttl() -> u32 {
 fn default_stale_answer_ttl() -> u32 {
     30 // RFC 8767 §5
 }
+fn default_dnssec_clock_skew_secs() -> u64 {
+    crate::dnssec::validator::DEFAULT_CLOCK_SKEW_SECS
+}
+
 fn default_true() -> bool {
     true
 }
@@ -363,6 +409,11 @@ impl Default for ResolverConfig {
         Self {
             forwarders: Vec::new(),
             dnssec: false,
+            trust_anchor_file: None,
+            insecure_domains: Vec::new(),
+            dnssec_builtin_insecure_domains: true,
+            dnssec_clock_skew_secs: default_dnssec_clock_skew_secs(),
+            dnssec_allow_sha1: false,
             qname_minimization: true,
             max_recursion_depth: 30,
             forward_zones: Vec::new(),
@@ -446,15 +497,31 @@ impl Config {
 
     /// Parse and validate a config from TOML text.
     pub fn parse(content: &str) -> anyhow::Result<Self> {
+        Self::parse_inner(content, false)
+    }
+
+    /// Test-only: like [`Config::parse`], but accepts `resolver.dnssec =
+    /// true` before validation ships, so tests (e.g. the signed lab
+    /// harness) can exercise the validating code paths. Not compiled into
+    /// release builds, so users can't bypass the guard.
+    #[cfg(test)]
+    pub fn parse_allowing_unreleased_dnssec(content: &str) -> anyhow::Result<Self> {
+        Self::parse_inner(content, true)
+    }
+
+    fn parse_inner(content: &str, allow_unreleased_dnssec: bool) -> anyhow::Result<Self> {
         let config: Config = toml::from_str(content)
             .map_err(|e| anyhow::anyhow!("Failed to parse config: {}", e))?;
-        config.validate()?;
+        config.validate(allow_unreleased_dnssec)?;
         Ok(config)
     }
 
     /// Reject settings that would promise behaviour rDNS doesn't provide.
-    fn validate(&self) -> anyhow::Result<()> {
-        if self.resolver.dnssec && !crate::dnssec::VALIDATION_IMPLEMENTED {
+    fn validate(&self, allow_unreleased_dnssec: bool) -> anyhow::Result<()> {
+        if self.resolver.dnssec
+            && !crate::dnssec::VALIDATION_IMPLEMENTED
+            && !allow_unreleased_dnssec
+        {
             anyhow::bail!(
                 "resolver.dnssec = true is not supported: rDNS does not yet \
                  perform DNSSEC validation and would serve unverified answers. \
@@ -527,6 +594,18 @@ mod tests {
             let err = res.unwrap_err().to_string();
             assert!(err.contains("resolver.dnssec"), "unexpected error: {err}");
         }
+    }
+
+    /// Tests can enable validation before it ships; normal parsing can't.
+    #[test]
+    fn test_only_parse_enables_dnssec() {
+        let toml = format!("{MINIMAL}[resolver]\ndnssec = true\n");
+        let cfg = Config::parse_allowing_unreleased_dnssec(&toml).unwrap();
+        assert!(cfg.resolver.dnssec);
+        assert_eq!(
+            Config::parse(&toml).is_ok(),
+            crate::dnssec::VALIDATION_IMPLEMENTED
+        );
     }
 
     /// The shipped example config must load as-is.

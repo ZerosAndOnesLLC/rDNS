@@ -1,4 +1,5 @@
 use crate::cache::CacheStore;
+use crate::resolver::Resolver;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
@@ -9,7 +10,12 @@ const MAX_METRICS_CONNECTIONS: usize = 16;
 const METRICS_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Serve Prometheus metrics over HTTP.
-pub async fn serve(addr: SocketAddr, cache: CacheStore) -> anyhow::Result<()> {
+/// `resolver` adds the resolver / DNSSEC counters.
+pub async fn serve(
+    addr: SocketAddr,
+    cache: CacheStore,
+    resolver: Option<Resolver>,
+) -> anyhow::Result<()> {
     let listener = TcpListener::bind(addr).await?;
     let semaphore = Arc::new(Semaphore::new(MAX_METRICS_CONNECTIONS));
     tracing::info!(%addr, "Prometheus metrics endpoint started");
@@ -17,6 +23,7 @@ pub async fn serve(addr: SocketAddr, cache: CacheStore) -> anyhow::Result<()> {
     loop {
         let (mut stream, _) = listener.accept().await?;
         let cache = cache.clone();
+        let resolver = resolver.clone();
 
         let permit = match semaphore.clone().try_acquire_owned() {
             Ok(p) => p,
@@ -63,7 +70,11 @@ pub async fn serve(addr: SocketAddr, cache: CacheStore) -> anyhow::Result<()> {
                 return;
             }
 
-            let metrics = build_metrics(&cache);
+            let mut metrics = build_metrics(&cache);
+            if let Some(r) = &resolver {
+                metrics.push('\n');
+                metrics.push_str(&r.metrics_text());
+            }
             let response = format!(
                 "HTTP/1.1 200 OK\r\n\
                  Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n\

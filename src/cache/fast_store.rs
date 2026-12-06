@@ -124,6 +124,16 @@ impl FastCacheStore {
         None
     }
 
+    /// A fresh entry, without counting a miss when there is none: for a
+    /// first look whose miss is followed (and counted) by a full
+    /// [`lookup`](Self::lookup). A hit counts as a hit.
+    pub fn lookup_hit(&self, key: &CacheKey) -> Option<Arc<CacheEntry>> {
+        let shard = self.inner.shards[Self::shard_idx(key)].read();
+        let entry = shard.get(key).filter(|e| !e.is_expired())?.clone();
+        self.inner.hits.fetch_add(1, Ordering::Relaxed);
+        Some(entry)
+    }
+
     /// Serve-stale lookup (RFC 8767). Returns an entry that is expired but
     /// still within the configured `stale_window_secs`. The resolver calls
     /// this only after fresh resolution fails, so a successful return here
@@ -158,7 +168,11 @@ impl FastCacheStore {
                 .max(self.inner.min_ttl)
                 .min(self.inner.max_ttl)
         };
-        entry.original_ttl = ttl;
+        // The signature-expiry ceiling wins over the min_ttl floor.
+        entry.original_ttl = entry.ttl_ceiling.map_or(ttl, |c| ttl.min(c));
+        if entry.ttl_ceiling == Some(0) {
+            return; // signatures already expired: nothing worth caching
+        }
 
         let idx = Self::shard_idx(&key);
         let max_per_shard = self.inner.max_entries / NUM_SHARDS + 1;
@@ -215,6 +229,21 @@ impl FastCacheStore {
         self.inner
             .evictions
             .fetch_add(total as u64, Ordering::Relaxed);
+    }
+
+    /// Drop every DNSSEC-Bogus (SERVFAIL) entry; returns how many.
+    pub fn flush_bogus(&self) -> usize {
+        let mut total = 0usize;
+        for shard in &self.inner.shards {
+            let mut s = shard.write();
+            let before = s.len();
+            s.retain(|_, e| !e.is_bogus());
+            total += before - s.len();
+        }
+        self.inner
+            .evictions
+            .fetch_add(total as u64, Ordering::Relaxed);
+        total
     }
 
     pub fn flush_name(&self, name: &crate::protocol::name::DnsName) {
@@ -310,6 +339,45 @@ mod tests {
         let result = store.lookup(&key);
         assert!(result.is_some());
         assert_eq!(result.unwrap().answers.len(), 1);
+    }
+
+    #[test]
+    fn signature_ceiling_beats_min_ttl() {
+        // min_ttl 60 would lift a 10 s TTL, but the signatures expire in 5 s.
+        let store = FastCacheStore::new(1000, 60, 86400, 300);
+        let key = make_key("signed.example");
+        let entry =
+            make_entry("signed.example", Ipv4Addr::new(1, 2, 3, 4), 10).with_ttl_ceiling(Some(5));
+        store.insert(key.clone(), entry);
+        assert!(store.lookup(&key).unwrap().original_ttl <= 5);
+
+        // Without a ceiling min_ttl applies as before.
+        let key2 = make_key("unsigned.example");
+        store.insert(
+            key2.clone(),
+            make_entry("unsigned.example", Ipv4Addr::new(1, 2, 3, 4), 10),
+        );
+        assert_eq!(store.lookup(&key2).unwrap().original_ttl, 60);
+
+        // Already-expired signatures: not cached at all.
+        let key3 = make_key("expired.example");
+        store.insert(
+            key3.clone(),
+            make_entry("expired.example", Ipv4Addr::new(1, 2, 3, 4), 10).with_ttl_ceiling(Some(0)),
+        );
+        assert!(store.lookup(&key3).is_none());
+    }
+
+    #[test]
+    fn bogus_entry_never_served_stale() {
+        let store = FastCacheStore::new(1000, 0, 86400, 300);
+        store.set_stale_window(86400);
+        let key = make_key("bogus.example");
+        let mut entry = CacheEntry::bogus(60, 6);
+        entry.inserted_at = std::time::Instant::now() - std::time::Duration::from_secs(120);
+        store.insert(key.clone(), entry);
+        assert!(store.lookup(&key).is_none());
+        assert!(store.lookup_stale(&key).is_none());
     }
 
     #[test]

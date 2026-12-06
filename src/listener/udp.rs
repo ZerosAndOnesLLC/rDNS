@@ -1,6 +1,5 @@
 use crate::auth::engine::{AuthEngine, AuthResult};
 use crate::cache::CacheStore;
-use crate::cache::entry::CacheKey;
 use crate::protocol::message::Message;
 use crate::resolver::Resolver;
 use crate::rpz::RpzEngine;
@@ -255,7 +254,9 @@ async fn recv_loop(socket: Arc<UdpSocket>, ctx: Arc<QueryContext>) {
         let client_edns = super::parse_edns_from_query(&buf[..len]);
         let effective_size = super::effective_udp_response_size(client_edns.as_ref());
         let server_opt = if client_edns.is_some() {
-            Some(super::server_edns_opt())
+            Some(super::server_edns_opt(super::client_do(
+                client_edns.as_ref(),
+            )))
         } else {
             None
         };
@@ -380,7 +381,9 @@ async fn recv_loop_batched(socket: Arc<UdpSocket>, ctx: Arc<QueryContext>, batch
             let client_edns = super::parse_edns_from_query(buf);
             let effective_size = super::effective_udp_response_size(client_edns.as_ref());
             let server_opt = if client_edns.is_some() {
-                Some(super::server_edns_opt())
+                Some(super::server_edns_opt(super::client_do(
+                    client_edns.as_ref(),
+                )))
             } else {
                 None
             };
@@ -486,17 +489,38 @@ fn try_handle_sync(
     recursion_allowed: bool,
     client_edns: Option<&crate::protocol::edns::EdnsOpt>,
 ) -> Option<Vec<u8>> {
-    let (name, qtype, qclass, id, rd) = super::parse_query_fast(buf)?;
+    let mut response = try_handle_sync_inner(buf, ctx, recursion_allowed, client_edns)?;
+    super::echo_cd(buf, &mut response);
+    Some(response)
+}
+
+#[inline(always)]
+fn try_handle_sync_inner(
+    buf: &[u8],
+    ctx: &QueryContext,
+    recursion_allowed: bool,
+    client_edns: Option<&crate::protocol::edns::EdnsOpt>,
+) -> Option<Vec<u8>> {
+    let fq = super::parse_query_fast(buf)?;
+    let dnssec_ok = super::client_do(client_edns);
+    let super::FastQuery {
+        ref name,
+        qtype,
+        qclass,
+        id,
+        rd,
+        ..
+    } = fq;
 
     // BADVERS short-circuit — no point consulting auth / cache / resolver.
     if let Some(opt) = client_edns
         && opt.is_unsupported_version()
     {
-        return Some(super::build_badvers_fast(id, &name, qtype, qclass));
+        return Some(super::build_badvers_fast(id, name, qtype, qclass));
     }
 
     // RPZ
-    if let Some(action) = ctx.rpz.check(&name) {
+    if let Some(action) = ctx.rpz.check(name) {
         // Drop action: return empty vec (caller must not send anything)
         if action == crate::rpz::policy::PolicyAction::Drop {
             return Some(Vec::new());
@@ -505,7 +529,7 @@ fn try_handle_sync(
             && let Some(mut response) = ctx.rpz.apply_action(&action, &query)
         {
             if client_edns.is_some() {
-                response.edns = Some(super::server_edns_opt());
+                response.edns = Some(super::server_edns_opt(dnssec_ok));
             }
             return Some(response.encode());
         }
@@ -513,12 +537,12 @@ fn try_handle_sync(
 
     // Authoritative (always allowed)
     if let Some(ref auth_engine) = ctx.auth {
-        match auth_engine.query(&name, qtype, qclass) {
+        match auth_engine.query(name, qtype, qclass) {
             AuthResult::Answer(mut response) => {
                 response.header.id = id;
                 response.header.rd = rd;
                 if client_edns.is_some() {
-                    response.edns = Some(super::server_edns_opt());
+                    response.edns = Some(super::server_edns_opt(dnssec_ok));
                 }
                 return Some(response.encode());
             }
@@ -531,7 +555,7 @@ fn try_handle_sync(
         return Some(super::build_refused_fast(
             id,
             rd,
-            &name,
+            name,
             qtype,
             qclass,
             client_edns,
@@ -539,24 +563,17 @@ fn try_handle_sync(
     }
 
     // Cache
-    let key = CacheKey::new(name.clone(), qtype, qclass);
-    if let Some(entry) = ctx.cache.lookup(&key) {
-        return Some(super::build_cached_response_fast(
-            &entry,
-            id,
-            rd,
-            &name,
-            qtype,
-            qclass,
-            client_edns,
-        ));
+    if let Some(response) =
+        super::cached_answer(&ctx.cache, &fq, client_edns, ctx.resolver.is_some())
+    {
+        return Some(response);
     }
 
     if ctx.resolver.is_none() {
         return Some(super::build_servfail_fast(
             id,
             rd,
-            &name,
+            name,
             qtype,
             qclass,
             client_edns,

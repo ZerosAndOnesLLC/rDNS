@@ -88,17 +88,7 @@ impl Zone {
 
     /// Check if a name is within this zone (is a subdomain of the origin or equal).
     pub fn contains_name(&self, name: &DnsName) -> bool {
-        if name == &self.origin {
-            return true;
-        }
-        let origin_labels = self.origin.labels();
-        let name_labels = name.labels();
-        if name_labels.len() < origin_labels.len() {
-            return false;
-        }
-        // Check if the name ends with the origin labels
-        let offset = name_labels.len() - origin_labels.len();
-        &name_labels[offset..] == origin_labels
+        name.is_subdomain_of(&self.origin)
     }
 
     /// Find NS records for a delegation point (if any) between the query name and the zone origin.
@@ -137,7 +127,7 @@ impl Zone {
         // Try wildcard at the closest enclosing name
         // e.g., for "foo.bar.example.com", try "*.bar.example.com", then "*.example.com"
         for i in 1..=(name_labels.len() - origin_len) {
-            let mut wildcard_labels = vec!["*".to_string()];
+            let mut wildcard_labels = vec![b"*".to_vec()];
             wildcard_labels.extend_from_slice(&name_labels[i..]);
             let wildcard_name = match DnsName::from_labels(&wildcard_labels) {
                 Ok(name) => name,

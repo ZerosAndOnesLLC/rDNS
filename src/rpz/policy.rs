@@ -45,13 +45,7 @@ impl RpzRule {
         match &self.trigger {
             RpzTrigger::QName(name) => qname == name,
             RpzTrigger::QNameWildcard(base) => {
-                let base_labels = base.labels();
-                let qname_labels = qname.labels();
-                if qname_labels.len() <= base_labels.len() {
-                    return false;
-                }
-                let offset = qname_labels.len() - base_labels.len();
-                &qname_labels[offset..] == base_labels
+                qname.label_count() > base.label_count() && qname.is_subdomain_of(base)
             }
         }
     }
