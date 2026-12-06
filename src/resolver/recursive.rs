@@ -437,9 +437,8 @@ impl Resolver {
         // `resolve_in` path gives for an entry. Not for AAAA under DNS64,
         // whose cached NODATA may still need synthesis, and not for a CD
         // client at a Bogus entry, which wants the data.
-        let key = CacheKey::new(name.clone(), rtype, rclass);
         if !(self.inner.dns64_prefix.is_some() && rtype == RecordType::AAAA)
-            && let Some(entry) = self.inner.cache.lookup_hit(&key)
+            && let Some(entry) = self.inner.cache.lookup_hit_parts(name, rtype, rclass)
             && !(entry.is_bogus() && client.cd)
         {
             if entry.is_bogus() {

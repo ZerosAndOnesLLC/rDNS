@@ -388,15 +388,10 @@ impl FastCacheStore {
         None
     }
 
-    /// A fresh entry, without counting a miss when there is none: for a
-    /// first look whose miss is followed (and counted) by a full
-    /// [`lookup`](Self::lookup). A hit counts as a hit.
-    pub fn lookup_hit(&self, key: &CacheKey) -> Option<Arc<CacheEntry>> {
-        self.lookup_hit_parts(&key.name, key.rtype, key.rclass)
-    }
-
-    /// [`lookup_hit`](Self::lookup_hit) by borrowed key parts: no
-    /// allocation.
+    /// A fresh entry by borrowed key parts, without counting a miss when
+    /// there is none: for a first look whose miss is followed (and
+    /// counted) by a full [`lookup`](Self::lookup). A hit counts as a hit.
+    /// No allocation.
     pub fn lookup_hit_parts(
         &self,
         name: &DnsName,
