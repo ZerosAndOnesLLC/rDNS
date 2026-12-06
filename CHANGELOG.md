@@ -7,28 +7,52 @@ All notable changes to rDNS are documented in this file. The format is based on
 ## [Unreleased]
 
 ### Security
-- **DNSSEC validation was advertised but never performed.** `resolver.dnssec`
-  defaulted to `true` and the README, SECURITY.md and website said rDNS
-  verified the chain of trust from the root trust anchors. In fact no RRSIG
-  was ever verified, so forged, expired, corrupted or stripped answers for
-  signed zones were served as NOERROR and cached. (rDNS never set the AD bit,
-  so clients that check AD were not misled.) Fixed by being honest about it:
-  - `resolver.dnssec` now defaults to `false`, and `resolver.dnssec = true`
-    is rejected at startup with an error, so configs that ask for validation
-    no longer run without it. **Remove the setting or set it to `false` when
-    upgrading.** If you need validation, run a validating resolver (Unbound,
-    BIND) upstream of rDNS.
-  - All docs, the example config and the website now say validation is not
-    implemented.
-  - Tests guard against regressions: the config must reject
-    `dnssec = true`, the validator must never report `Secure` or set AD for
-    an unverified response, and no user-facing doc may claim validation,
-    until validation is actually implemented.
+- **DNSSEC validation was advertised but never performed**
+  ([GHSA-wgf7-v5qj-7wmc](https://github.com/ZerosAndOnesLLC/rDNS/security/advisories/GHSA-wgf7-v5qj-7wmc)).
+  In 1.19.0 and earlier `resolver.dnssec` defaulted to `true` and the
+  README, SECURITY.md and website said rDNS verified the chain of trust
+  from the root trust anchors. In fact no RRSIG was ever verified, so
+  forged, expired, corrupted or stripped answers for signed zones were
+  served as NOERROR and cached. (rDNS never set the AD bit, so clients that
+  check AD were not misled.) Fixed:
+  - **Real DNSSEC validation, opt-in.** `resolver.dnssec = true` now
+    validates: chain of trust from the root anchors (RFC 4033–4035),
+    NSEC/NSEC3 denial of existence (RFC 5155, RFC 6840), wildcards,
+    CNAME/DNAME chains, RFC 9276 NSEC3 iteration limits, KeyTrap-style work
+    caps. Bogus answers get SERVFAIL with an Extended DNS Error (RFC 8914),
+    are never cached as data and never served stale; AD is set only for
+    Secure answers. See [the DNSSEC guide](docs/dnssec.md).
+  - **`resolver.dnssec` now defaults to `false`.** Validation becomes the
+    default in a later release.
+  - **Upgrade note:** a 1.19.0 config with `resolver.dnssec = true` (or the
+    old default) asked for validation and silently got none. On 1.20.0, an
+    explicit `dnssec = true` turns real validation on — review the DNSSEC
+    guide first (private zones under signed public parents, the system
+    clock, forwarders that strip DNSSEC). Without the setting, rDNS does
+    not validate, and the docs now say so.
+  - A test keeps the docs honest: no user-facing doc may say validation is
+    on by default, and the example config must not turn it on.
 - TLS now uses only the aws-lc-rs provider, so DoT clients that support it
   negotiate the post-quantum hybrid key exchange X25519MLKEM768.
 
 ### Added
-- DNSSEC: Ed448 (algorithm 16) signatures are validated.
+- DNSSEC validation (opt-in, see Security above). Algorithms 5, 7, 8, 10,
+  13, 14, 15 and 16 (Ed448); SHA-1 algorithms 5 and 7 are validated by
+  default, as in Unbound and BIND (`dnssec_allow_sha1 = false` treats them
+  as unsigned).
+- DNSSEC configuration: `trust_anchor_file`, `insecure_domains` (negative
+  trust anchors, RFC 7646), built-in negative trust anchors for private and
+  special-use names (`dnssec_builtin_insecure_domains`),
+  `dnssec_clock_skew_secs`, `dnssec_allow_sha1`, and `dnssec = false` per
+  forward zone for private zones.
+- DNSSEC operations: `rdns-control dnssec-status` and `flush-dnssec`;
+  Prometheus metrics for validation results, Bogus answers by EDE,
+  validation latency and the key cache; a warning when a forward zone
+  answers Bogus; an error at startup when the clock can't be right.
+- EDE 27 (Unsupported NSEC3 Iterations Value) on answers made Insecure by
+  the NSEC3 iteration limit (RFC 9276 §3.2).
+- Opt-in live and differential DNSSEC tests against Unbound and delv
+  (`cargo test live_ -- --ignored`).
 
 ### Changed
 - Recursive resolution caches zone cuts learnt from referrals, so lookups
@@ -105,10 +129,13 @@ All notable changes to rDNS are documented in this file. The format is based on
   that was asked (name, type, class), not only the query ID.
 - Forward zones match whole labels: a `corp.example.com` forward zone no
   longer captures `notcorp.example.com`.
-- Iterative resolution follows CNAME chains across several zones (up to 8
-  hops) instead of one, and a chain that ends in a missing name now answers
-  NXDOMAIN with the chain (RFC 6604) instead of NOERROR. A query for type
-  CNAME is answered with the CNAME itself, never chased.
+- CNAME and DNAME chains are followed across zones (up to 8 hops) on every
+  upstream path — iteration, forwarders and forward zones — instead of one
+  hop in iterative mode only, so an upstream that doesn't chase (e.g. an
+  authoritative server behind a forward zone) still yields the whole
+  chain. A chain that ends in a missing name answers NXDOMAIN with the
+  chain (RFC 6604) instead of NOERROR. A query for type CNAME is answered
+  with the CNAME itself, never chased.
 - An authoritative server answering REFUSED, SERVFAIL or NOTIMP no longer
   ends iterative resolution: the zone's next server is tried. A cached
   delegation whose servers all refuse (e.g. after the zone moved DNS
