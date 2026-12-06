@@ -800,8 +800,60 @@ impl Resolver {
         })
     }
 
-    /// Ask upstream: forward zone, forwarders, or iteration.
+    /// Ask upstream: forward zone, forwarders, or iteration — and follow
+    /// the CNAME / DNAME chain of the answer to its end, one upstream
+    /// query per hop, whichever path each hop takes. An upstream that
+    /// doesn't chase (an authoritative server behind a forward zone, a
+    /// non-recursive forwarder) returns only the first link; the chain is
+    /// completed here so it can be validated and answered whole. The end
+    /// of the chain decides the rcode and the negative-answer authority
+    /// (RFC 6604); denial records of earlier hops stay, since wildcard
+    /// links need them for validation. A CNAME query is answered by the
+    /// CNAME itself: never chased (RFC 1034 §3.6.2).
     async fn fetch_upstream(
+        &self,
+        ctx: &QueryCtx,
+        name: &DnsName,
+        rtype: RecordType,
+    ) -> anyhow::Result<Message> {
+        let mut merged = self.fetch_upstream_once(ctx, name, rtype).await?;
+        if rtype == RecordType::CNAME {
+            return Ok(merged);
+        }
+        let mut followed: Vec<DnsName> = Vec::new();
+        while merged.header.rcode == Rcode::NoError {
+            let (chain, _) = answer::chain_names(&merged.answers, name);
+            let end = chain.last().expect("chain starts at the query name");
+            if end == name
+                || merged
+                    .answers
+                    .iter()
+                    .any(|rr| rr.name == *end && rr.rtype == rtype)
+                || followed.contains(end)
+                || followed.len() >= MAX_CNAME_HOPS
+            {
+                break;
+            }
+            let target = end.clone();
+            tracing::debug!(original = %name, target = %target, "Following CNAME/DNAME chain");
+            let next = self.fetch_upstream_once(ctx, &target, rtype).await?;
+            followed.push(target);
+            extend_unique(&mut merged.answers, next.answers);
+            let earlier: Vec<_> = std::mem::take(&mut merged.authority)
+                .into_iter()
+                .filter(response::is_denial_record)
+                .collect();
+            merged.authority = next.authority;
+            extend_unique(&mut merged.authority, earlier);
+            merged.header.rcode = next.header.rcode;
+        }
+        merged.header.an_count = merged.answers.len() as u16;
+        merged.header.ns_count = merged.authority.len() as u16;
+        Ok(merged)
+    }
+
+    /// One upstream query: forward zone, forwarders, or iteration.
+    async fn fetch_upstream_once(
         &self,
         ctx: &QueryCtx,
         name: &DnsName,
@@ -819,54 +871,14 @@ impl Resolver {
             )
             .await
         } else if self.inner.forwarders.is_empty() {
-            self.resolve_recursive(ctx, name, rtype).await
+            if self.inner.qname_minimization {
+                tracing::trace!(name = %name, "QNAME minimization enabled");
+            }
+            let params = self.iter_params();
+            super::iterator::iterate(name, rtype, &params, self, ctx).await
         } else {
             self.resolve_forwarded(ctx, name, rtype).await
         }
-    }
-
-    /// Full recursive resolution from root hints.
-    async fn resolve_recursive(
-        &self,
-        ctx: &QueryCtx,
-        name: &DnsName,
-        rtype: RecordType,
-    ) -> anyhow::Result<Message> {
-        if self.inner.qname_minimization {
-            tracing::trace!(name = %name, "QNAME minimization enabled");
-        }
-
-        let params = self.iter_params();
-        let mut merged = super::iterator::iterate(name, rtype, &params, self, ctx).await?;
-
-        // Follow CNAME chains across zones, one iteration per hop. The end
-        // of the chain decides the rcode and the negative-answer authority
-        // (RFC 6604); denial records of earlier hops stay, since wildcard
-        // links need them for validation.
-        let mut followed: Vec<DnsName> = Vec::new();
-        // A CNAME query is answered by the CNAME itself: never chased
-        // (RFC 1034 §3.6.2; review C14).
-        while rtype != RecordType::CNAME
-            && let Some(target) = super::iterator::follow_cnames(&merged, name, rtype)
-        {
-            if followed.contains(&target) || followed.len() >= MAX_CNAME_HOPS {
-                break;
-            }
-            tracing::debug!(original = %name, cname = %target, "Following CNAME");
-            let next = super::iterator::iterate(&target, rtype, &params, self, ctx).await?;
-            followed.push(target);
-            extend_unique(&mut merged.answers, next.answers);
-            let earlier: Vec<_> = std::mem::take(&mut merged.authority)
-                .into_iter()
-                .filter(response::is_denial_record)
-                .collect();
-            merged.authority = next.authority;
-            extend_unique(&mut merged.authority, earlier);
-            merged.header.rcode = next.header.rcode;
-        }
-        merged.header.an_count = merged.answers.len() as u16;
-        merged.header.ns_count = merged.authority.len() as u16;
-        Ok(merged)
     }
 
     fn iter_params(&self) -> IterParams<'_> {

@@ -410,37 +410,50 @@ async fn live_lab_differential() {
     }
 }
 
-/// Reproduction (fails today, hence ignored): a forwarder / forward-zone
+/// Regression (differential test finding 1): a forwarder / forward-zone
 /// server that does not chase CNAMEs — e.g. an authoritative server, which
-/// returns only the CNAME when the target is in another zone — gets a
-/// valid signed chain answered Bogus (EDE 12), because forwarding mode
-/// never follows the chain and the missing target data is then judged as
-/// a missing denial proof. Iterating rDNS, Unbound and delv all answer
-/// Secure. Availability only: nothing forged is accepted.
+/// returns only the CNAME when the target is in another zone — used to get
+/// a valid signed chain answered Bogus (EDE 12), because forwarding mode
+/// never followed the chain and the missing target data was judged as a
+/// missing denial proof; a chain into an unsigned zone came back without
+/// its address. Iterating rDNS, Unbound and delv all answer these.
 #[tokio::test]
-#[ignore = "repro: rDNS forwarding mode answers a partial CNAME chain Bogus"]
-async fn repro_forwarder_partial_cname_chain_is_not_bogus() {
+async fn forwarder_partial_chains_are_completed() {
     let mut b = LabBuilder::new();
     b.zone("test");
-    b.zone("ok.test").cname("far.ok.test", "host.ok3.test");
-    b.zone("ok3.test").a("host.ok3.test", 3);
+    b.zone("ok.test")
+        .cname("far.ok.test", "host.ok3.test")
+        .cname("plain.ok.test", "host.unsigned3.test")
+        .dname("old.ok.test", "ok3.test");
+    b.zone("ok3.test").a("host.ok3.test", 3).a("www.ok3.test", 4);
+    b.unsigned_zone("unsigned3.test").a("host.unsigned3.test", 5);
     let lab = b.build().await;
     // Answers each question from the zone holding it, like an
     // authoritative server: `far.ok.test A` gets only the CNAME.
     let fwd = lab.forwarder(|_| {}).await;
     let r = lab.forwarding_resolver(fwd.addr, CacheStore::new(1000, 0, 86_400, 300));
-    let m = r
-        .resolve(
-            &n("far.ok.test"),
-            RecordType::A,
-            RecordClass::IN,
-            ClientFlags::with_do(),
-        )
-        .await;
-    assert_eq!(
-        (m.header.rcode, m.header.ad),
-        (Rcode::NoError, true),
-        "{}",
-        verdict(&m)
-    );
+    let ask = |name: &'static str| {
+        let r = r.clone();
+        async move {
+            r.resolve(&n(name), RecordType::A, RecordClass::IN, ClientFlags::with_do())
+                .await
+        }
+    };
+    let has_a = |m: &Message| m.answers.iter().any(|x| x.rtype == RecordType::A);
+
+    // CNAME into another signed zone: Secure, with the address.
+    let m = ask("far.ok.test").await;
+    assert_eq!((m.header.rcode, m.header.ad), (Rcode::NoError, true), "{}", verdict(&m));
+    assert!(has_a(&m));
+    // DNAME into another signed zone: Secure, with the address.
+    let m = ask("www.old.ok.test").await;
+    assert_eq!((m.header.rcode, m.header.ad), (Rcode::NoError, true), "{}", verdict(&m));
+    assert!(has_a(&m));
+    // DNAME to a name that doesn't exist: a Secure NXDOMAIN.
+    let m = ask("nope.old.ok.test").await;
+    assert_eq!((m.header.rcode, m.header.ad), (Rcode::NxDomain, true), "{}", verdict(&m));
+    // CNAME into an unsigned zone: the whole chain, Insecure.
+    let m = ask("plain.ok.test").await;
+    assert_eq!((m.header.rcode, m.header.ad), (Rcode::NoError, false), "{}", verdict(&m));
+    assert!(has_a(&m), "chain end missing: {}", verdict(&m));
 }
