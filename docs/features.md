@@ -4,7 +4,7 @@ title: Features
 heading: Everything a modern DNS server needs.
 eyebrow: Features
 lede: From a homelab resolver to an ISP-scale authoritative cluster — rDNS covers it in one binary.
-description: rDNS features — recursive resolver, authoritative server, DNS-over-TLS, RPZ filtering, sharded cache, Prometheus metrics, FreeBSD Capsicum sandbox.
+description: rDNS features — recursive resolver, authoritative server, DNS-over-TLS, opt-in DNSSEC validation, RPZ filtering, sharded cache, Prometheus metrics, FreeBSD Capsicum sandbox.
 ---
 
 <section class="section">
@@ -49,10 +49,12 @@ key  = "/etc/rdns/tls/key.pem"</code></pre>
   <div class="split-row">
     <div>
       <h2>{% include icons/shield.svg %} DNSSEC</h2>
-      <p>DNSSEC validation is <strong>not yet implemented</strong>. rDNS does not verify signatures or set the AD bit, and it refuses to start with <code>dnssec = true</code>. If you need validation, run a validating resolver upstream.</p>
+      <p>Opt-in DNSSEC validation: a chain of trust from the IANA root anchors, NSEC / NSEC3 denial proofs, wildcard and CNAME / DNAME chains, RFC 9276 NSEC3 limits and KeyTrap work caps. Bogus answers get SERVFAIL with an Extended DNS Error; Secure answers get the AD bit for clients that ask.</p>
+      <p>Off by default in 1.20.0 and planned to become the default in a later release. Negative trust anchors keep private zones working; <code>rdns-control dnssec-status</code> and Prometheus counters show what it's doing. <a href="{{ '/dnssec/' | relative_url }}">DNSSEC guide →</a></p>
     </div>
     <pre><code>[resolver]
-dnssec = false   # default; true is rejected</code></pre>
+dnssec = true    # opt-in; default false
+insecure_domains = ["corp.example.com"]</code></pre>
   </div>
 
   <div class="split-row">
@@ -80,17 +82,18 @@ stale_answer_ttl = 30</code></pre>
   <div class="split-row">
     <div>
       <h2>{% include icons/terminal.svg %} Control CLI</h2>
-      <p>Unix socket control interface. Flush the whole cache, flush a single name, dump stats — all without touching the running daemon's config.</p>
+      <p>Unix socket control interface. Flush the whole cache, flush a single name, dump stats, inspect or flush DNSSEC state — all without touching the running daemon's config.</p>
     </div>
     <pre><code>rdns-control stats
 rdns-control flush-cache
-rdns-control flush-name example.com</code></pre>
+rdns-control flush-name example.com
+rdns-control dnssec-status</code></pre>
   </div>
 
   <div class="split-row">
     <div>
       <h2>{% include icons/chart.svg %} Prometheus metrics</h2>
-      <p>Per-listener QPS, cache hit rates, latency histograms, upstream resolution stats — all exposed at <code>/metrics</code> in Prometheus exposition format. Drop into your existing Grafana stack.</p>
+      <p>Cache size and hit rates, per-query budget exhaustion, and DNSSEC validation results, Bogus answers by EDE code, and validation latency — all exposed at <code>/metrics</code> in Prometheus exposition format. Drop into your existing Grafana stack.</p>
     </div>
     <pre><code>[metrics]
 enabled = true
