@@ -4,7 +4,7 @@ title: Use cases
 heading: Built for every scale, from homelab to ISP.
 eyebrow: Use cases
 lede: rDNS is one binary with one config file. The deployment shape is whatever you want it to be.
-description: rDNS deployment recipes — self-hosted homelab resolver, network-wide ad blocking via RPZ, ISP-scale authoritative with PostgreSQL, and high-availability with CARP VIP.
+description: rDNS deployment recipes — self-hosted homelab resolver, DNSSEC-validating office resolver, network-wide ad blocking via RPZ, ISP-scale authoritative with PostgreSQL, and high-availability with CARP VIP.
 ---
 
 <section class="section">
@@ -24,6 +24,23 @@ qname_minimization = true
 [cache]
 max_entries = 1_000_000
 serve_stale = true</code></pre>
+      </div>
+
+      <div class="use-case">
+        <h3>{% include icons/lock.svg %} Validating resolver for an office network</h3>
+        <p>Opt-in DNSSEC validation (off by default in 1.20.0): forged or tampered answers for signed zones become SERVFAIL. The internal zone under the company's signed public domain is exempted, so it keeps resolving.</p>
+        <pre><code>[resolver]
+forwarders = []          # full recursion from the root
+dnssec = true
+
+[[resolver.forward_zones]]
+name = "corp.example.com"
+forwarders = ["10.0.0.53"]
+dnssec = false           # private zone, not in the public chain of trust
+
+[security]
+allow_recursion = ["10.0.0.0/8"]</code></pre>
+        <p>Make sure the host's clock is set before rDNS starts — see the <a href="{{ '/dnssec/' | relative_url }}">DNSSEC guide</a>.</p>
       </div>
 
       <div class="use-case">

@@ -55,6 +55,11 @@ jsonld: software-application
         <p>RFC 7858 encrypted DNS on port 853, via rustls. No OpenSSL dependency.</p>
       </div>
       <div class="feature-card">
+        {% include icons/shield.svg %}
+        <h3>DNSSEC validation</h3>
+        <p>Opt-in chain-of-trust validation from the root anchors. Bogus answers get SERVFAIL with an Extended DNS Error. Off by default in 1.20.0.</p>
+      </div>
+      <div class="feature-card">
         {% include icons/filter.svg %}
         <h3>RPZ filtering</h3>
         <p>Block or redirect domains via Response Policy Zones. Ad blocking, malware filtering, parental controls.</p>
@@ -62,7 +67,7 @@ jsonld: software-application
       <div class="feature-card">
         {% include icons/chart.svg %}
         <h3>Prometheus metrics</h3>
-        <p>Per-listener QPS, cache hit rate, latency histograms — all exposed at <code>/metrics</code>.</p>
+        <p>Cache hit rate, per-query budgets, DNSSEC validation results and latency — all exposed at <code>/metrics</code>.</p>
       </div>
     </div>
     <p class="mt-lg"><a href="{{ '/features/' | relative_url }}">See all features →</a></p>
