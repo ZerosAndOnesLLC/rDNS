@@ -34,6 +34,12 @@ mod chain;
 /// Longest CNAME chain followed for one query (recursion and DNS64).
 const MAX_CNAME_HOPS: usize = 8;
 
+/// Attempts (first send plus retransmits) to the pooled forwarder.
+const MAX_POOL_ATTEMPTS: usize = 3;
+/// No new attempt to the pooled forwarder with less time than this left:
+/// it could not be answered.
+const MIN_POOL_ATTEMPT: Duration = Duration::from_millis(50);
+
 /// Apply the client's DNSSEC view to an answer of `status`: AD only for
 /// Secure data and clients that sent DO or AD, CD echoed, and no DNSSEC
 /// records for clients without DO (RFC 4035 §3.2, RFC 6840 §5.8).
@@ -878,30 +884,88 @@ impl Resolver {
         name: &DnsName,
         rtype: RecordType,
     ) -> anyhow::Result<Message> {
-        // Try the pooled forwarder first (much faster under concurrency)
+        let forwarders = self.inner.forwarders.as_slice();
+        // Try the pooled forwarder (the first one) first: much faster
+        // under concurrency.
         if let Some(pool) = self.get_forwarder_pool().await {
-            let timeout = ctx.start_upstream_query(self.inner.query_timeout)?;
-            match pool
-                .query(name, rtype, self.forward_flags(name), timeout)
-                .await
-            {
-                Ok(resp) => return Ok(resp),
-                Err(e) => {
-                    tracing::debug!(error = %e, "Pooled forwarder failed, falling back");
+            let others = forwarders.get(1..).unwrap_or_default();
+            let primary = pool.server();
+            if others.is_empty() || !self.inner.infra.is_down(primary) {
+                match self.query_pool(ctx, pool, name, rtype).await {
+                    Ok(resp) => return Ok(resp),
+                    Err(e) if others.is_empty() => return Err(e),
+                    Err(e) => {
+                        tracing::debug!(%primary, error = %e, "Pooled forwarder failed; trying the others");
+                    }
                 }
+            } else {
+                tracing::debug!(%primary, "Primary forwarder is down; trying the others");
             }
+            // The primary just failed (or keeps failing): asking it again
+            // single-shot would only double the wait.
+            return super::forwarder::forward(
+                name,
+                rtype,
+                others,
+                self.forward_flags(name),
+                self.inner.query_timeout,
+                ctx,
+            )
+            .await;
         }
 
-        // Fallback to single-shot forwarding
+        // No pool: single-shot forwarding.
         super::forwarder::forward(
             name,
             rtype,
-            &self.inner.forwarders,
+            forwarders,
             self.forward_flags(name),
             self.inner.query_timeout,
             ctx,
         )
         .await
+    }
+
+    /// Ask the pooled (primary) forwarder, retransmitting on timeout: each
+    /// attempt waits for the server's RTO (infrastructure cache), backing
+    /// off, for at most the per-exchange timeout in all. Every attempt is
+    /// drawn from the query's upstream budget.
+    async fn query_pool(
+        &self,
+        ctx: &QueryCtx,
+        pool: &ForwarderPool,
+        name: &DnsName,
+        rtype: RecordType,
+    ) -> anyhow::Result<Message> {
+        let server = pool.server();
+        let infra = &self.inner.infra;
+        let flags = self.forward_flags(name);
+        let window_end = std::time::Instant::now() + self.inner.query_timeout;
+        let mut last_error = None;
+        for _ in 0..MAX_POOL_ATTEMPTS {
+            let left = window_end.saturating_duration_since(std::time::Instant::now());
+            if left < MIN_POOL_ATTEMPT {
+                break;
+            }
+            let full = ctx.start_upstream_query(left)?;
+            let udp = full.min(infra.timeout(server));
+            let started = std::time::Instant::now();
+            match pool.query_with(name, rtype, flags, udp, full).await {
+                Ok(resp) => {
+                    infra.record_rtt(server, started.elapsed());
+                    return Ok(resp);
+                }
+                Err(e) => {
+                    infra.record_failure(server);
+                    if !super::transport::is_timeout(&e) {
+                        return Err(e);
+                    }
+                    tracing::debug!(%server, error = %e, "Pooled forwarder attempt timed out");
+                    last_error = Some(e);
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("forwarder {server} did not answer")))
     }
 
     /// Cache a successful DNS response with bailiwick validation.

@@ -854,6 +854,71 @@ async fn oversized_answer_moves_on_to_the_next_server() {
     assert_eq!(good.udp_count(), 1);
 }
 
+/// A forwarding resolver (pool to the first forwarder) with the given
+/// per-exchange timeout.
+fn forwarding(forwarders: Vec<SocketAddr>, timeout: Duration) -> Resolver {
+    let mut r = Resolver::new(
+        cache(),
+        forwarders,
+        10,
+        DnssecValidator::new(false),
+        false,
+        30,
+    );
+    Arc::get_mut(&mut r.inner)
+        .expect("fresh resolver")
+        .query_timeout = timeout;
+    r
+}
+
+/// P22: a dead primary forwarder is not asked again single-shot after
+/// the pool gave up on it, and once known down it is skipped.
+#[tokio::test]
+async fn dead_primary_forwarder_is_not_asked_twice() {
+    let dead = mock(|_, _| None).await;
+    let good = mock(|q, _| Some(answer_any(q, 90))).await;
+    // One pool attempt fits in the window: exactly one query per lookup.
+    let r = forwarding(vec![dead.addr, good.addr], Duration::from_millis(300));
+
+    for i in 1..=3 {
+        let n = format!("f{i}.test");
+        assert_eq!(resolve(&r, &n).await.answers, vec![a(&n, 90)]);
+        assert_eq!(
+            dead.udp_count(),
+            i,
+            "one attempt per lookup, no fallback re-ask"
+        );
+    }
+    // Three failures in a row: down, skipped while the others answer.
+    let started = std::time::Instant::now();
+    assert_eq!(resolve(&r, "f4.test").await.answers, vec![a("f4.test", 90)]);
+    assert!(started.elapsed() < Duration::from_millis(200));
+    assert_eq!(dead.udp_count(), 3);
+    assert_eq!(good.udp_count(), 4);
+}
+
+/// P22: with a single forwarder, a lost packet is retransmitted after
+/// the RTO rather than failing (or costing the whole timeout).
+#[tokio::test]
+async fn pooled_forwarder_retransmits_a_lost_packet() {
+    let seen = Arc::new(AtomicUsize::new(0));
+    let s = seen.clone();
+    let fwd =
+        mock(move |q, _| (s.fetch_add(1, Ordering::SeqCst) > 0).then(|| answer_any(q, 91))).await;
+    let r = forwarding(vec![fwd.addr], Duration::from_secs(5));
+    let started = std::time::Instant::now();
+    assert_eq!(
+        resolve(&r, "lost.test").await.answers,
+        vec![a("lost.test", 91)]
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(fwd.udp_count(), 2);
+}
+
 /// P11: the per-response passes stay linear: a 50k-record message (which
 /// can't come off the wire, but nothing past the caps should rely on
 /// that) is processed in well under a second.

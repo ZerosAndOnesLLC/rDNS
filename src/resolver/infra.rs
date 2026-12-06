@@ -30,6 +30,11 @@ pub const MAX_RTO: Duration = Duration::from_secs(3);
 /// After this long without news a server's record is forgotten: it is
 /// measured afresh (a server that was dead gets another chance).
 const ENTRY_TTL: Duration = Duration::from_secs(600);
+/// Consecutive failures after which a server counts as down.
+const DOWN_AFTER_FAILURES: u8 = 3;
+/// How long a down server is skipped where an alternative exists; then
+/// one query probes it again.
+const DOWN_HOLD: Duration = Duration::from_secs(60);
 /// Cap on the backoff exponent (the RTO is capped at [`MAX_RTO`] anyway).
 const MAX_BACKOFF: u8 = 6;
 /// Servers whose score is within this of the best one's (plus an eighth
@@ -202,6 +207,15 @@ impl InfraCache {
         self.update(server, |s| s.failures = s.failures.saturating_add(1));
     }
 
+    /// Whether `server` failed repeatedly just now: worth skipping when
+    /// another server can be asked instead.
+    pub fn is_down(&self, server: SocketAddr) -> bool {
+        let now = Instant::now();
+        self.get(&server, now).is_some_and(|s| {
+            s.failures >= DOWN_AFTER_FAILURES && now.duration_since(s.updated) < DOWN_HOLD
+        })
+    }
+
     /// `servers` in the order to try them: unmeasured first (to measure
     /// them), then by smoothed RTT, failing servers last. Servers within a
     /// small band of the best score are shuffled, spreading load among
@@ -282,11 +296,14 @@ mod tests {
         assert_eq!(c.timeout(addr(1)), INITIAL_RTO * 2);
         c.record_failure(addr(1));
         assert_eq!(c.timeout(addr(1)), INITIAL_RTO * 4);
+        assert!(!c.is_down(addr(1)));
         for _ in 0..10 {
             c.record_failure(addr(1));
         }
         assert_eq!(c.timeout(addr(1)), MAX_RTO);
+        assert!(c.is_down(addr(1)));
         c.record_rtt(addr(1), Duration::from_millis(20));
+        assert!(!c.is_down(addr(1)));
         assert_eq!(c.timeout(addr(1)), DEFAULT_MIN_RTO);
     }
 
