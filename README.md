@@ -215,6 +215,19 @@ in its listener list (or on `0.0.0.0`). Because rDNS's cache is local to each no
 clients may see a brief increase in resolver latency on the first query after failover
 (cache miss to upstream), then resume normal cached performance.
 
+## Testing
+
+`cargo test` runs offline. The DNSSEC validator also has opt-in differential
+tests (all `#[ignore]`d):
+
+```bash
+# Real signed / unsigned / broken zones on the internet, iterating from the root;
+# the lab scenarios are also checked against Unbound and delv (both must be on PATH)
+cargo test live_ -- --ignored --nocapture --test-threads=4
+# Save the internet results (tab-separated) or use your own "name type" list
+RDNS_LIVE_OUT=live.tsv RDNS_LIVE_LIST=names.txt cargo test live_differential_report -- --ignored
+```
+
 ## CI and Releases
 
 GitHub Actions (all on GitHub-hosted runners):
