@@ -454,6 +454,8 @@ impl Resolver {
             }
             let mut message = self.build_cached_response(name, rtype, rclass, &entry);
             shape_for_client(client, &mut message, rtype, entry.status);
+            // An informational EDE (e.g. 27 on an Insecure answer).
+            message.edns = entry.ede.map(ede_opt);
             return message;
         }
 
@@ -606,8 +608,10 @@ impl Resolver {
                 }
 
                 shape_for_client(ctx.client, &mut message, rtype, status);
-                // Upstream's OPT (and its options) is not ours to relay.
-                message.edns = None;
+                // Upstream's OPT (and its options) is not ours to relay; an
+                // informational EDE of ours (e.g. 27 on an Insecure answer,
+                // RFC 9276 §3.2) is.
+                message.edns = ede.map(ede_opt);
                 message
             }
             Err(e) => {
@@ -791,7 +795,7 @@ impl Resolver {
                 .cache
                 .insert(cache_key, CacheEntry::bogus(BOGUS_TTL, ede));
         } else {
-            self.cache_response(&cache_key, &message, verdict.status);
+            self.cache_response_with(&cache_key, &message, verdict.status, verdict.ede);
         }
         Ok(Resolved {
             message,
@@ -800,8 +804,70 @@ impl Resolver {
         })
     }
 
-    /// Ask upstream: forward zone, forwarders, or iteration.
+    /// Ask upstream: forward zone, forwarders, or iteration — and follow
+    /// the CNAME / DNAME chain of the answer to its end, one upstream
+    /// query per hop, whichever path each hop takes. An upstream that
+    /// doesn't chase (an authoritative server behind a forward zone, a
+    /// non-recursive forwarder) returns only the first link; the chain is
+    /// completed here so it can be validated and answered whole. The end
+    /// of the chain decides the rcode and the negative-answer authority
+    /// (RFC 6604); denial records of earlier hops stay, since wildcard
+    /// links need them for validation. A CNAME query is answered by the
+    /// CNAME itself: never chased (RFC 1034 §3.6.2).
     async fn fetch_upstream(
+        &self,
+        ctx: &QueryCtx,
+        name: &DnsName,
+        rtype: RecordType,
+    ) -> anyhow::Result<Message> {
+        let mut merged = self.fetch_upstream_once(ctx, name, rtype).await?;
+        // CNAME queries are answered by the CNAME; ANY is never chased.
+        if matches!(rtype, RecordType::CNAME | RecordType::ANY) {
+            return Ok(merged);
+        }
+        let mut followed: Vec<DnsName> = Vec::new();
+        // Chase only an incomplete answer. An SOA in the authority section
+        // is the upstream's own negative answer for the end of the chain (a
+        // recursive forwarder that already chased, or an in-zone NODATA):
+        // asking again would only repeat it (PR #110 review R1).
+        while merged.header.rcode == Rcode::NoError
+            && !merged
+                .authority
+                .iter()
+                .any(|rr| rr.rtype == RecordType::SOA)
+        {
+            let (chain, _) = answer::chain_names(&merged.answers, name);
+            let end = chain.last().expect("chain starts at the query name");
+            if end == name
+                || merged
+                    .answers
+                    .iter()
+                    .any(|rr| rr.name == *end && rr.rtype == rtype)
+                || followed.contains(end)
+                || followed.len() >= MAX_CNAME_HOPS
+            {
+                break;
+            }
+            let target = end.clone();
+            tracing::debug!(original = %name, target = %target, "Following CNAME/DNAME chain");
+            let next = self.fetch_upstream_once(ctx, &target, rtype).await?;
+            followed.push(target);
+            extend_unique(&mut merged.answers, next.answers);
+            let earlier: Vec<_> = std::mem::take(&mut merged.authority)
+                .into_iter()
+                .filter(response::is_denial_record)
+                .collect();
+            merged.authority = next.authority;
+            extend_unique(&mut merged.authority, earlier);
+            merged.header.rcode = next.header.rcode;
+        }
+        merged.header.an_count = merged.answers.len() as u16;
+        merged.header.ns_count = merged.authority.len() as u16;
+        Ok(merged)
+    }
+
+    /// One upstream query: forward zone, forwarders, or iteration.
+    async fn fetch_upstream_once(
         &self,
         ctx: &QueryCtx,
         name: &DnsName,
@@ -819,54 +885,14 @@ impl Resolver {
             )
             .await
         } else if self.inner.forwarders.is_empty() {
-            self.resolve_recursive(ctx, name, rtype).await
+            if self.inner.qname_minimization {
+                tracing::trace!(name = %name, "QNAME minimization enabled");
+            }
+            let params = self.iter_params();
+            super::iterator::iterate(name, rtype, &params, self, ctx).await
         } else {
             self.resolve_forwarded(ctx, name, rtype).await
         }
-    }
-
-    /// Full recursive resolution from root hints.
-    async fn resolve_recursive(
-        &self,
-        ctx: &QueryCtx,
-        name: &DnsName,
-        rtype: RecordType,
-    ) -> anyhow::Result<Message> {
-        if self.inner.qname_minimization {
-            tracing::trace!(name = %name, "QNAME minimization enabled");
-        }
-
-        let params = self.iter_params();
-        let mut merged = super::iterator::iterate(name, rtype, &params, self, ctx).await?;
-
-        // Follow CNAME chains across zones, one iteration per hop. The end
-        // of the chain decides the rcode and the negative-answer authority
-        // (RFC 6604); denial records of earlier hops stay, since wildcard
-        // links need them for validation.
-        let mut followed: Vec<DnsName> = Vec::new();
-        // A CNAME query is answered by the CNAME itself: never chased
-        // (RFC 1034 §3.6.2; review C14).
-        while rtype != RecordType::CNAME
-            && let Some(target) = super::iterator::follow_cnames(&merged, name, rtype)
-        {
-            if followed.contains(&target) || followed.len() >= MAX_CNAME_HOPS {
-                break;
-            }
-            tracing::debug!(original = %name, cname = %target, "Following CNAME");
-            let next = super::iterator::iterate(&target, rtype, &params, self, ctx).await?;
-            followed.push(target);
-            extend_unique(&mut merged.answers, next.answers);
-            let earlier: Vec<_> = std::mem::take(&mut merged.authority)
-                .into_iter()
-                .filter(response::is_denial_record)
-                .collect();
-            merged.authority = next.authority;
-            extend_unique(&mut merged.authority, earlier);
-            merged.header.rcode = next.header.rcode;
-        }
-        merged.header.an_count = merged.answers.len() as u16;
-        merged.header.ns_count = merged.authority.len() as u16;
-        Ok(merged)
     }
 
     fn iter_params(&self) -> IterParams<'_> {
@@ -975,6 +1001,24 @@ impl Resolver {
 
     /// Cache a successful DNS response with bailiwick validation.
     fn cache_response(&self, key: &CacheKey, response: &Message, status: ValidationStatus) {
+        self.cache_response_with(key, response, status, None);
+    }
+
+    /// [`Resolver::cache_response`] with an informational EDE for the entry.
+    fn cache_response_with(
+        &self,
+        key: &CacheKey,
+        response: &Message,
+        status: ValidationStatus,
+        ede: Option<u16>,
+    ) {
+        // Only answers are cached: an upstream (or chain-hop) SERVFAIL,
+        // REFUSED or NOTIMP is not an answer, and caching it — as an empty
+        // or CNAME-only NOERROR — would serve the failure for the record's
+        // TTL after the upstream recovers (PR #110 review R2).
+        if !matches!(response.header.rcode, Rcode::NoError | Rcode::NxDomain) {
+            return;
+        }
         let ttl = response
             .answers
             .iter()
@@ -1066,6 +1110,7 @@ impl Resolver {
         )
         .with_status(status)
         .with_ttl_ceiling(ceiling);
+        let entry = CacheEntry { ede, ..entry };
 
         self.inner.cache.insert(key.clone(), entry);
     }

@@ -456,50 +456,6 @@ fn extract_ns_names(response: &Message, cut: &DnsName) -> Vec<DnsName> {
         .collect()
 }
 
-/// Follow CNAME chains in a response.
-pub fn follow_cnames(
-    response: &Message,
-    original_name: &DnsName,
-    original_type: RecordType,
-) -> Option<DnsName> {
-    let mut current = original_name.clone();
-
-    for _ in 0..16 {
-        // Max CNAME chain length
-        let cname_target = response.answers.iter().find_map(|rr| {
-            if rr.name == current
-                && rr.rtype == RecordType::CNAME
-                && let RData::CNAME(target) = &rr.rdata
-            {
-                return Some(target.clone());
-            }
-            None
-        });
-
-        match cname_target {
-            Some(target) => {
-                // Check if we have an answer for the CNAME target
-                let has_answer = response
-                    .answers
-                    .iter()
-                    .any(|rr| rr.name == target && rr.rtype == original_type);
-                if has_answer {
-                    return None; // Answer already present, no further resolution needed
-                }
-                current = target;
-            }
-            None => {
-                if current != *original_name {
-                    return Some(current); // Need to resolve this CNAME target
-                }
-                return None;
-            }
-        }
-    }
-
-    None // Chain too long
-}
-
 /// Generate a query ID. Prefers `getrandom`; on entropy-source failure falls
 /// back to a time/stack-address mix so we never panic the resolver hot path.
 /// The fallback is not cryptographically strong but is unpredictable enough

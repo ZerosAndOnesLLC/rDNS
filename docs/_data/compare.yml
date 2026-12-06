@@ -18,7 +18,7 @@ rows:
   - feature: DNS-over-TLS
     values: ["yes", "yes", "yes", "yes", "yes", "no"]
   - feature: DNSSEC validation
-    values: ["not yet", "yes", "yes", "yes", "yes", "no"]
+    values: ["opt-in (off by default)", "yes", "yes", "yes", "yes", "no"]
   - feature: RPZ filtering
     values: ["yes", "yes", "yes", "via Lua", "via plugin", "lists only"]
   - feature: PostgreSQL backend

@@ -1,11 +1,13 @@
 //! Signature verification and DS digests on aws-lc-rs (the crypto library
-//! rustls already links).
+//! rustls already links), plus Ed448 (which aws-lc-rs lacks) on the pure-Rust
+//! RustCrypto `ed448-goldilocks`.
 
 use super::algorithms::{Algorithm, DigestType};
 use super::records::{Dnskey, Ds};
 use crate::protocol::name::DnsName;
 use aws_lc_rs::digest;
 use aws_lc_rs::signature::{self, ParsedPublicKey, RsaPublicKeyComponents};
+use ed448_goldilocks::{PUBLIC_KEY_LENGTH, SIGNATURE_LENGTH, Signature, VerifyingKey};
 
 /// Smallest RSA modulus accepted (aws-lc rejects smaller keys); keys below
 /// this are an unsupported algorithm *for that key*.
@@ -31,7 +33,14 @@ pub enum KeyError {
 pub struct PublicKey {
     algorithm: Algorithm,
     key_tag: u16,
-    key: ParsedPublicKey,
+    key: Key,
+}
+
+/// The parsed key, by backend.
+enum Key {
+    AwsLc(ParsedPublicKey),
+    /// Boxed: the decompressed point is several hundred bytes.
+    Ed448(Box<VerifyingKey>),
 }
 
 impl std::fmt::Debug for PublicKey {
@@ -52,31 +61,38 @@ impl PublicKey {
             return Err(KeyError::UnsupportedAlgorithm(u8::from(alg)));
         }
         let key = match alg {
-            Algorithm::RsaSha1 | Algorithm::RsaSha1Nsec3Sha1 => rsa_key(
+            Algorithm::RsaSha1 | Algorithm::RsaSha1Nsec3Sha1 => Key::AwsLc(rsa_key(
                 &dnskey.public_key,
                 &signature::RSA_PKCS1_1024_8192_SHA1_FOR_LEGACY_USE_ONLY,
-            )?,
-            Algorithm::RsaSha256 => rsa_key(
+            )?),
+            Algorithm::RsaSha256 => Key::AwsLc(rsa_key(
                 &dnskey.public_key,
                 &signature::RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY,
-            )?,
-            Algorithm::RsaSha512 => rsa_key(
+            )?),
+            Algorithm::RsaSha512 => Key::AwsLc(rsa_key(
                 &dnskey.public_key,
                 &signature::RSA_PKCS1_1024_8192_SHA512_FOR_LEGACY_USE_ONLY,
-            )?,
-            Algorithm::EcdsaP256Sha256 => {
-                ec_key(&dnskey.public_key, 64, &signature::ECDSA_P256_SHA256_FIXED)?
-            }
-            Algorithm::EcdsaP384Sha384 => {
-                ec_key(&dnskey.public_key, 96, &signature::ECDSA_P384_SHA384_FIXED)?
-            }
+            )?),
+            Algorithm::EcdsaP256Sha256 => Key::AwsLc(ec_key(
+                &dnskey.public_key,
+                64,
+                &signature::ECDSA_P256_SHA256_FIXED,
+            )?),
+            Algorithm::EcdsaP384Sha384 => Key::AwsLc(ec_key(
+                &dnskey.public_key,
+                96,
+                &signature::ECDSA_P384_SHA384_FIXED,
+            )?),
             Algorithm::Ed25519 => {
                 if dnskey.public_key.len() != 32 {
                     return Err(KeyError::Malformed);
                 }
-                ParsedPublicKey::new(&signature::ED25519, &dnskey.public_key)
-                    .map_err(|_| KeyError::Malformed)?
+                Key::AwsLc(
+                    ParsedPublicKey::new(&signature::ED25519, &dnskey.public_key)
+                        .map_err(|_| KeyError::Malformed)?,
+                )
             }
+            Algorithm::Ed448 => Key::Ed448(Box::new(ed448_key(&dnskey.public_key)?)),
             Algorithm::Unknown(n) => return Err(KeyError::UnsupportedAlgorithm(n)),
         };
         Ok(Self {
@@ -106,7 +122,10 @@ impl PublicKey {
     /// `canonical::signed_data`). ECDSA signatures are the fixed-width
     /// r||s form DNSSEC uses (RFC 6605 §4).
     pub fn verify(&self, data: &[u8], signature: &[u8]) -> bool {
-        self.key.verify_sig(data, signature).is_ok()
+        match &self.key {
+            Key::AwsLc(key) => key.verify_sig(data, signature).is_ok(),
+            Key::Ed448(key) => ed448_verify(key, data, signature),
+        }
     }
 }
 
@@ -160,6 +179,23 @@ fn ec_key(
     point.push(0x04);
     point.extend_from_slice(raw);
     ParsedPublicKey::new(alg, &point).map_err(|_| KeyError::Malformed)
+}
+
+/// An Ed448 DNSKEY is the 57-octet encoded point (RFC 8080 §3, RFC 8032
+/// §5.2.2). Points that don't decode, and the identity, are malformed.
+fn ed448_key(raw: &[u8]) -> Result<VerifyingKey, KeyError> {
+    let bytes: &[u8; PUBLIC_KEY_LENGTH] = raw.try_into().map_err(|_| KeyError::Malformed)?;
+    VerifyingKey::from_bytes(bytes).map_err(|_| KeyError::Malformed)
+}
+
+/// PureEdDSA Ed448 with an empty context — the only form DNSSEC uses
+/// (RFC 8080 §4). Signatures are 114 octets, R || S (RFC 8080 §3); the
+/// crate rejects a non-canonical S (S >= L, RFC 8032 §5.2.7).
+fn ed448_verify(key: &VerifyingKey, data: &[u8], signature: &[u8]) -> bool {
+    if signature.len() != SIGNATURE_LENGTH {
+        return false;
+    }
+    Signature::from_slice(signature).is_ok_and(|sig| key.verify_raw(&sig, data).is_ok())
 }
 
 /// DS digest of a DNSKEY: digest(owner canonical wire || DNSKEY rdata)
@@ -229,8 +265,16 @@ mod tests {
     }
 
     #[test]
-    fn ecdsa_and_ed25519_key_length_checked() {
-        for (alg, len) in [(13u8, 63usize), (14, 95), (15, 31)] {
+    fn ecdsa_and_eddsa_key_length_checked() {
+        for (alg, len) in [
+            (13u8, 63usize),
+            (14, 95),
+            (15, 31),
+            (15, 33),
+            (16, 56),
+            (16, 58),
+            (16, 32),
+        ] {
             let key = Dnskey {
                 flags: 256,
                 protocol: 3,
@@ -257,7 +301,7 @@ mod tests {
 
     #[test]
     fn unsupported_algorithms() {
-        for (alg, allow_sha1) in [(1u8, true), (5, false), (7, false), (16, true), (253, true)] {
+        for (alg, allow_sha1) in [(1u8, true), (3, true), (5, false), (7, false), (253, true)] {
             let key = Dnskey {
                 flags: 256,
                 protocol: 3,
@@ -267,6 +311,125 @@ mod tests {
             assert_eq!(
                 PublicKey::from_dnskey(&key, allow_sha1).err(),
                 Some(KeyError::UnsupportedAlgorithm(alg))
+            );
+        }
+    }
+
+    fn ed448_dnskey(public_key: Vec<u8>) -> Dnskey {
+        Dnskey {
+            flags: 256,
+            protocol: 3,
+            algorithm: Algorithm::Ed448,
+            public_key,
+        }
+    }
+
+    /// RFC 8032 §7.4 test vectors (PureEdDSA Ed448) through `PublicKey`.
+    #[test]
+    fn rfc8032_ed448_vectors() {
+        use crate::dnssec::test_util::hex;
+        use ed448_goldilocks::SigningKey;
+        let blank = (
+            "6c82a562cb808d10d632be89c8513ebf6c929f34ddfa8c9f63c9960ef6e348a3
+             528c8a3fcc2f044e39a3fc5b94492f8f032e7549a20098f95b",
+            "5fd7449b59b461fd2ce787ec616ad46a1da1342485a70e1f8a0ea75d80e96778
+             edf124769b46c7061bd6783df1e50f6cd1fa1abeafe8256180",
+            "",
+            "533a37f6bbe457251f023c0d88f976ae2dfb504a843e34d2074fd823d41a591f
+             2b233f034f628281f2fd7a22ddd47d7828c59bd0a21bfd3980ff0d2028d4b18a
+             9df63e006c5d1c2d345b925d8dc00b4104852db99ac5c7cdda8530a113a0f4db
+             b61149f05a7363268c71d95808ff2e652600",
+        );
+        let one_octet = (
+            "c4eab05d357007c632f3dbb48489924d552b08fe0c353a0d4a1f00acda2c463a
+             fbea67c5e8d2877c5e3bc397a659949ef8021e954e0a12274e",
+            "43ba28f430cdff456ae531545f7ecd0ac834a55d9358c0372bfa0c6c6798c086
+             6aea01eb00742802b8438ea4cb82169c235160627b4c3a9480",
+            "03",
+            "26b8f91727bd62897af15e41eb43c377efb9c610d48f2335cb0bd0087810f435
+             2541b143c4b981b7e18f62de8ccdf633fc1bf037ab7cd779805e0dbcc0aae1cb
+             cee1afb2e027df36bc04dcecbf154336c19f0af7e0a6472905e799f1953d2a0f
+             f3348ab21aa4adafd1d234441cf807c03a00",
+        );
+        for (secret, public, msg, sig) in [blank, one_octet] {
+            let (secret, public, msg, sig) = (hex(secret), hex(public), hex(msg), hex(sig));
+            let key = PublicKey::from_dnskey(&ed448_dnskey(public.clone()), false).unwrap();
+            assert_eq!(key.algorithm(), Algorithm::Ed448);
+            assert!(key.verify(&msg, &sig));
+
+            // Signing (used by the test lab) is deterministic: the secret
+            // key reproduces the public key and the signature.
+            let signer = SigningKey::try_from(&secret[..]).unwrap();
+            assert_eq!(&signer.verifying_key().to_bytes()[..], &public[..]);
+            assert_eq!(&signer.sign_raw(&msg).to_bytes()[..], &sig[..]);
+
+            // Corrupted R, corrupted S, another message.
+            for i in [0, 60] {
+                let mut bad = sig.clone();
+                bad[i] ^= 0x01;
+                assert!(!key.verify(&msg, &bad), "byte {i}");
+            }
+            assert!(!key.verify(b"other", &sig));
+            // Wrong signature lengths are rejected, not truncated/padded.
+            assert!(!key.verify(&msg, &sig[..113]));
+            let mut long = sig.clone();
+            long.push(0);
+            assert!(!key.verify(&msg, &long));
+            assert!(!key.verify(&msg, &[]));
+        }
+
+        // RFC 8032 §7.4 "1 octet (with context)": a context signature is
+        // not PureEdDSA with the empty context DNSSEC uses (RFC 8080 §4).
+        let key = PublicKey::from_dnskey(&ed448_dnskey(hex(one_octet.1)), false).unwrap();
+        let ctx_sig = hex(
+            "d4f8f6131770dd46f40867d6fd5d5055de43541f8c5e35abbcd001b32a89f7d2
+             151f7647f11d8ca2ae279fb842d607217fce6e042f6815ea000c85741de5c8da
+             1144a6a1aba7f96de42505d7a7298524fda538fccbbb754f578c1cad10d54d0d
+             5428407e85dcbc98a49155c13764e66c3c00",
+        );
+        assert!(!key.verify(&[3], &ctx_sig));
+    }
+
+    #[test]
+    fn ed448_rejects_non_canonical_s_and_bad_points() {
+        use crate::dnssec::test_util::hex;
+        let public = hex(
+            "5fd7449b59b461fd2ce787ec616ad46a1da1342485a70e1f8a0ea75d80e96778
+             edf124769b46c7061bd6783df1e50f6cd1fa1abeafe8256180",
+        );
+        let key = PublicKey::from_dnskey(&ed448_dnskey(public), false).unwrap();
+        let sig = hex(
+            "533a37f6bbe457251f023c0d88f976ae2dfb504a843e34d2074fd823d41a591f
+             2b233f034f628281f2fd7a22ddd47d7828c59bd0a21bfd3980ff0d2028d4b18a
+             9df63e006c5d1c2d345b925d8dc00b4104852db99ac5c7cdda8530a113a0f4db
+             b61149f05a7363268c71d95808ff2e652600",
+        );
+        // The last octet of S must be zero (S < L < 2^446).
+        let mut high = sig.clone();
+        high[113] = 0x01;
+        assert!(!key.verify(&[], &high));
+        // S + L (same value mod L, non-canonical encoding) is rejected.
+        let l = hex(
+            "f34458ab92c27823558fc58d72c26c219036d6ae49db4ec4e923ca7cffffffff
+             ffffffffffffffffffffffffffffffffffffffffffffff3f00",
+        );
+        let mut s_plus_l = sig.clone();
+        let mut carry = 0u16;
+        for (i, l_byte) in l.iter().enumerate() {
+            let v = u16::from(s_plus_l[57 + i]) + u16::from(*l_byte) + carry;
+            s_plus_l[57 + i] = v as u8;
+            carry = v >> 8;
+        }
+        assert_eq!(carry, 0);
+        assert!(!key.verify(&[], &s_plus_l));
+
+        // 57 bytes that are not a curve point; the identity point (y = 1).
+        let mut identity = vec![0u8; 57];
+        identity[0] = 1;
+        for bad in [vec![0xFF; 57], identity] {
+            assert_eq!(
+                PublicKey::from_dnskey(&ed448_dnskey(bad), false).err(),
+                Some(KeyError::Malformed)
             );
         }
     }

@@ -8,7 +8,7 @@
       "name": "How does rDNS compare to Unbound?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "rDNS measures on par with a fully multi-threaded Unbound 1.19 on cached query throughput in identical hardware tests (ahead at low concurrency, ~640K QPS peak). Both are recursive resolvers with DoT; Unbound validates DNSSEC, which rDNS does not yet do. rDNS adds an authoritative mode, a PostgreSQL backend, and is memory-safe by construction (Rust)."
+        "text": "rDNS measures on par with a fully multi-threaded Unbound 1.19 on cached query throughput in identical hardware tests (ahead at low concurrency, ~640K QPS peak). Both are recursive resolvers with DoT and DNSSEC validation; in rDNS 1.20.0 validation is opt-in (resolver.dnssec = true) and off by default, with plans to make it the default in a later release. rDNS adds an authoritative mode, a PostgreSQL backend, and is memory-safe by construction (Rust)."
       }
     },
     {
@@ -16,7 +16,15 @@
       "name": "Can rDNS replace BIND?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "For most authoritative and recursive workloads, yes. rDNS supports RFC 1035 zone files, DoT, and RPZ (DNSSEC validation is not yet implemented). BIND has more decades of features (e.g. complex view ACLs, full RFC catalog); rDNS targets the common 95% in a far smaller, safer codebase."
+        "text": "For most authoritative and recursive workloads, yes. rDNS supports RFC 1035 zone files, DoT, RPZ, and opt-in DNSSEC validation (off by default in 1.20.0). BIND has more decades of features (e.g. complex view ACLs, full RFC catalog); rDNS targets the common 95% in a far smaller, safer codebase."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Does rDNS validate DNSSEC?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Yes, as an opt-in feature from rDNS 1.20.0. Set resolver.dnssec = true to validate answers against a chain of trust from the IANA root trust anchors, including NSEC/NSEC3 denial of existence. Bogus answers get SERVFAIL with an Extended DNS Error, and Secure answers get the AD bit for clients that ask. Validation is off by default in 1.20.0 and is planned to become the default in a later release. Private zones under a signed public domain need a negative trust anchor (insecure_domains or a forward zone with dnssec = false), and validation needs a correct system clock."
       }
     },
     {

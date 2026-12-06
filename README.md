@@ -19,11 +19,11 @@ A high-performance, security-focused DNS server written in Rust. Supports recurs
 - **Authoritative Server** — Serve zones from RFC 1035 zone files or PostgreSQL
 - **DNS-over-TLS** — RFC 7858 encrypted DNS on port 853 via rustls, with TLS session resumption (tickets + 64k-entry session cache)
 - **Pipelined TCP / DoT** — Queries on one connection are answered as they complete (RFC 7766 out-of-order responses), so a slow lookup never holds up cached answers; up to 32 in flight per connection, 4096 TCP / 2048 DoT connections, 64 per source (IPv4 address or IPv6 /64)
-- **DNSSEC** — Validation is **not yet implemented**; `resolver.dnssec = true` is rejected at startup. Run a validating resolver upstream if you need it.
+- **DNSSEC Validation (opt-in)** — Chain of trust from the IANA root anchors, NSEC/NSEC3 denial proofs, Bogus answers as SERVFAIL with Extended DNS Errors, AD for Secure answers. Off by default in 1.20.0 (`resolver.dnssec = true` to enable); planned to become the default in a later release. See [DNSSEC](#dnssec)
 - **RPZ Filtering** — Block/redirect domains via Response Policy Zones (exact QNAME triggers take precedence over `*.domain` wildcards; among wildcards the most specific match wins; lookups are hash-indexed, so cost does not grow with feed size)
 - **Sharded Cache** — Concurrent cache with TTL eviction, negative caching, configurable bounds
 - **Control Interface** — Unix socket control with `rdns-control` CLI
-- **Prometheus Metrics** — `/metrics` endpoint for monitoring
+- **Prometheus Metrics** — `/metrics` endpoint for monitoring: cache, per-query budgets, DNSSEC validation
 - **Security Hardening** — Privilege dropping, FreeBSD Capsicum, PID file management
 - **Rate Limiting** — Per-source query limit (`security.rate_limit`, per IPv4 address / IPv6 /64) and response rate limiting for public sources (100 identical responses/s per IPv4 /24 or IPv6 /56), both in fixed-size lock-free tables that cannot fill up or grow under spoofed floods
 - **Cross-Platform** — FreeBSD, Linux, macOS
@@ -42,7 +42,7 @@ Benchmarked against **fully multi-threaded** Unbound 1.19 (`num-threads: 24`, `s
 
 Unbound keeps a latency edge (~75 µs vs ~110 µs); rDNS holds a throughput edge at lower concurrency. Earlier releases published far higher multipliers, but those compared against a **single-threaded** Unbound — this table is the honest all-cores-vs-all-cores result. A profiling-driven optimization round ([#86](https://github.com/ZerosAndOnesLLC/rDNS/issues/86)) cut ~33% of per-query CPU (allocation + hashing) to close the gap.
 
-Reproduce with `bench/throughput.sh` (peak throughput) or `bench/run.sh` (latency under sustained load). Full methodology, the optimization journey, and single-client figures in [BENCHMARKS.md](BENCHMARKS.md).
+Reproduce with `bench/throughput.sh` (peak throughput) or `bench/run.sh` (latency under sustained load); `bench/scenarios.sh` measures the authoritative (10k-name zone, half NXDOMAIN) and RPZ (100k rules) paths. Full methodology, the optimization journey, and single-client figures in [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Quick Start
 
@@ -70,6 +70,8 @@ cargo build --release --features postgres
 ./target/release/rdns-control stats
 ./target/release/rdns-control flush-cache
 ./target/release/rdns-control flush-name example.com
+./target/release/rdns-control dnssec-status
+./target/release/rdns-control flush-dnssec
 ```
 
 ## Configuration
@@ -120,6 +122,46 @@ source = "database"
 [authoritative.database]
 connection = "postgresql://rdns:password@localhost:5432/rdns"
 ```
+
+### DNSSEC
+
+DNSSEC validation is **opt-in** and **off by default in 1.20.0**; it is planned to become the default in a later release. To turn it on:
+
+```toml
+[resolver]
+dnssec = true
+```
+
+With validation on, rDNS:
+
+- builds a chain of trust from the built-in IANA root anchors (KSK-2017, KSK-2024), or from `trust_anchor_file`
+- validates RSA/SHA-256, RSA/SHA-512, ECDSA P-256/P-384, Ed25519, Ed448 and — with `dnssec_allow_sha1` (default `true`) — RSA/SHA-1 (algorithms 8, 10, 13, 14, 15, 16, 5, 7); zones signed only with unsupported algorithms are treated as unsigned
+- checks NSEC / NSEC3 denial of existence, wildcard expansions and CNAME / DNAME chains, applying the RFC 9276 NSEC3 iteration limits (over 150: Insecure; over 500: SERVFAIL)
+- answers Bogus data with SERVFAIL plus an Extended DNS Error (RFC 8914) code, caches that SERVFAIL for 60 s, and never serves Bogus data stale
+- sets AD only on Secure answers and only for clients that sent DO or AD; sends RRSIG/NSEC/NSEC3 only to DO clients; echoes DO and CD; CD=1 clients get the data even when it is Bogus
+- never sets AD on DNS64-synthesized or RPZ answers
+- requires forwarders to pass DNSSEC through (echo DO); one that strips it is treated as failing
+- caps the work one query can cause (signature verifications, NSEC3 hashes) against KeyTrap-style attacks
+
+| Key (`[resolver]`) | Default | Purpose |
+|---|---|---|
+| `dnssec` | `false` | Turn validation on |
+| `trust_anchor_file` | built-in root anchors | DS/DNSKEY records (zone-file syntax); replaces the built-ins |
+| `insecure_domains` | `[]` | Negative trust anchors: never validated |
+| `dnssec_builtin_insecure_domains` | `true` | Also exempt `local`, `home.arpa`, `internal`, `lan`, private reverse zones, ... |
+| `dnssec_clock_skew_secs` | `300` | Tolerance on signature validity times |
+| `dnssec_allow_sha1` | `true` | Validate RSA/SHA-1 (algorithms 5, 7) |
+| `forward_zones[].dnssec` | `true` | `false` for a private forward zone outside the public chain of trust |
+
+**Before enabling it**, check the common failure modes:
+
+- **Private zones under a signed public parent** (e.g. internal-only `corp.example.com`) validate as Bogus. Set `dnssec = false` on the forward zone or add the name to `insecure_domains`.
+- **Validation needs a correct clock.** A host that boots with a wrong clock gets SERVFAIL for every signed name, including its NTP servers' names. Give NTP a static address or put its domain in `insecure_domains`; rDNS logs an ERROR at startup if the clock reads before 2026-12-01.
+- **Forwarders that strip DNSSEC** (some routers and filtering services) stop working. Use a DNSSEC-capable forwarder or full recursion.
+
+Operations: `rdns-control dnssec-status` shows the trust anchors, the number of negative trust anchors, the key cache and counters; `rdns-control flush-dnssec` drops the key cache and cached Bogus answers (after fixing a zone or the clock). Prometheus metrics: `rdns_dnssec_enabled`, `rdns_dnssec_validations_total{status}`, `rdns_dnssec_bogus_total{ede}`, `rdns_dnssec_validation_seconds`, `rdns_dnssec_key_cache_{entries,hits_total,misses_total}`, `rdns_dnssec_forward_zone_bogus_total` and `rdns_resolver_budget_exhausted_total{budget}`. A WARN is logged when a forward zone answers Bogus.
+
+Full guide: [docs/dnssec.md](docs/dnssec.md) ([website](https://zerosandonesllc.github.io/rDNS/dnssec/)).
 
 ## Deployment
 
@@ -214,6 +256,20 @@ On CARP failover the new master's rDNS process is already running with the CARP 
 in its listener list (or on `0.0.0.0`). Because rDNS's cache is local to each node,
 clients may see a brief increase in resolver latency on the first query after failover
 (cache miss to upstream), then resume normal cached performance.
+
+## Testing
+
+`cargo test` runs offline, including the DNSSEC validator's RFC test vectors and a
+signed lab of tampered zones. The validator also has opt-in differential tests
+(all `#[ignore]`d):
+
+```bash
+# Real signed / unsigned / broken zones on the internet, iterating from the root;
+# the lab scenarios are also checked against Unbound and delv (both must be on PATH)
+cargo test live_ -- --ignored --nocapture --test-threads=4
+# Save the internet results (tab-separated) or use your own "name type" list
+RDNS_LIVE_OUT=live.tsv RDNS_LIVE_LIST=names.txt cargo test live_differential_report -- --ignored
+```
 
 ## CI and Releases
 

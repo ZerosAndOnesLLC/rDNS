@@ -8,6 +8,10 @@ pub mod denial;
 pub mod key_cache;
 #[cfg(test)]
 pub(crate) mod lab;
+#[cfg(test)]
+mod lab_diff_tests;
+#[cfg(test)]
+mod live_tests;
 pub mod negative;
 #[allow(dead_code)]
 pub mod nsec3;
@@ -26,4 +30,4 @@ pub mod validator;
 pub mod verify;
 
 pub use trust_anchor::ValidationStatus;
-pub use validator::{DnssecValidator, VALIDATION_IMPLEMENTED};
+pub use validator::DnssecValidator;

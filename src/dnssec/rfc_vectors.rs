@@ -5,9 +5,9 @@
 //! Sources: RFC 4034 §5.4, RFC 4509 §2.3, RFC 5702 §6, RFC 6605 §6, and
 //! RFC 8080 §6 as corrected by verified erratum 4935: the published RRSIGs
 //! omit the algorithm and were signed with labels = 3 (root counted), so
-//! they are invalid. The corrected signatures (labels = 2) are used; they
-//! match the erratum and are reproducible from the RFC's private seeds,
-//! since Ed25519 signing is deterministic.
+//! they are invalid. The corrected signatures (labels = 2) are used, for
+//! both Ed25519 and Ed448; they match the erratum and are reproducible from
+//! the RFC's private seeds, since EdDSA signing is deterministic.
 
 use super::algorithms::Algorithm;
 use super::canonical::signed_data;
@@ -253,31 +253,80 @@ fn rfc8080_ed25519() {
 }
 
 #[test]
-fn rfc8080_ed448_is_unsupported_but_its_ds_still_matches() {
-    // aws-lc-rs has no Ed448: the key is unsupported, while the DS digest
-    // (algorithm-independent) still authenticates the DNSKEY. That
-    // combination is what makes a DS set "all unsupported" → Insecure.
+fn rfc8080_ed448() {
+    // Signatures from erratum 4935 (the printed ones were made with
+    // labels = 3). Cross-checked independently with Python `cryptography`
+    // (OpenSSL): the erratum signatures verify over labels = 2 signed data,
+    // and re-signing with the RFC's private keys reproduces them exactly.
+    for (key_b64, tag, ds_hex, sig_b64) in [
+        (
+            "3kgROaDjrh0H2iuixWBrc8g2EpBBLCdGzHmn+G2MpTPhpj/OiBVHHSfPodx1FYYUcJKm1MDpJtIA",
+            9713,
+            "6ccf18d5bc5d7fc2fceb1d59d17321402f2aa8d368048db93dd811f5cb2b19c7",
+            "3cPAHkmlnxcDHMyg7vFC34l0blBhuG1qpwLmjInI8w1CMB29FkEAIJUA0amxWndkmnBZ6SKiwZSAxGIL
+             n/NBtOXft0+Gj7FSvOKxE/07+4RQvE581N3Aj/JtIyaiYVdnYtyMWbSNyGEY2213WKsJlwEA",
+        ),
+        (
+            "kkreGWoccSDmUBGAe7+zsbG6ZAFQp+syPmYUurBRQc3tDjeMCJcVMRDmgcNLp5HlHAMy12VoISsA",
+            38353,
+            "645ff078b3568f5852b70cb60e8e696cc77b75bfaaffc118cf79cbda1ba28af4",
+            "E1/oLjSGIbmLny/4fcgM1z4oL6aqo+izT3urCyHyvEp4Sp8Syg1eI+lJ57CSnZqjJP41O/9l4m0AsQ4f
+             7qI1gVnML8vWWiyW2KXhT9kuAICUSxv5OWbf81Rq7Yu60npabODB0QFPb/rkW3kUZmQ0YQUA",
+        ),
+    ] {
+        let key = dnskey(257, 16, key_b64);
+        assert_eq!(key.algorithm, Algorithm::Ed448);
+        assert_eq!(key.public_key.len(), 57);
+        assert_eq!(key.key_tag(), tag);
+        assert!(ds_matches(
+            &ds(tag, 16, 2, ds_hex),
+            &name("example.com"),
+            &key
+        ));
+        let rrsig = Rrsig::parse(&rrsig_rdata(
+            RecordType::MX,
+            16,
+            2,
+            3600,
+            1_440_021_600,
+            1_438_207_200,
+            tag,
+            "example.com.",
+            sig_b64,
+        ))
+        .unwrap();
+        assert_eq!(rrsig.signature.len(), 114);
+        let mx = rfc8080_mx();
+        assert_verifies(&key, &rrsig, &[&mx]);
+    }
+}
+
+#[test]
+fn rfc8080_ed448_printed_signature_is_invalid() {
+    // The RRSIG as printed in RFC 8080 §6.2 (signed over labels = 3) does
+    // not verify for the record it claims to sign.
     let key = dnskey(
         257,
         16,
         "3kgROaDjrh0H2iuixWBrc8g2EpBBLCdGzHmn+G2MpTPhpj/OiBVHHSfPodx1FYYUcJKm1MDpJtIA",
     );
-    assert_eq!(key.key_tag(), 9713);
-    assert_eq!(key.algorithm, Algorithm::Unknown(16));
-    assert!(ds_matches(
-        &ds(
-            9713,
-            16,
-            2,
-            "6ccf18d5bc5d7fc2fceb1d59d17321402f2aa8d368048db93dd811f5cb2b19c7"
-        ),
-        &name("example.com"),
-        &key
-    ));
-    assert_eq!(
-        PublicKey::from_dnskey(&key, true).err(),
-        Some(KeyError::UnsupportedAlgorithm(16))
-    );
+    let rrsig = Rrsig::parse(&rrsig_rdata(
+        RecordType::MX,
+        16,
+        2,
+        3600,
+        1_440_021_600,
+        1_438_207_200,
+        9713,
+        "example.com.",
+        "Nmc0rgGKpr3GKYXcB1JmqqS4NYwhmechvJTqVzt3jR+Qy/lSLFoIk1L+9e39GPL+5tVzDPN3f9kAwiu8
+         KCuPPjtl227ayaCZtRKZuJax7n9NuYlZJIusX0SOIOKBGzG+yWYtz1/jjbzl5GGkWvREUCUA",
+    ))
+    .unwrap();
+    let mx = rfc8080_mx();
+    let data = signed_data(&rrsig, &[&mx]).unwrap();
+    let public = PublicKey::from_dnskey(&key, false).unwrap();
+    assert!(!public.verify(&data, &rrsig.signature));
 }
 
 // ------------------------------------------------- RFC 4034 / RFC 4509 DS

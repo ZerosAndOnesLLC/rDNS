@@ -4,7 +4,7 @@ title: Configuration
 heading: Configuration reference.
 eyebrow: Docs
 lede: rDNS reads one TOML file. Here's every section, every option.
-description: rDNS configuration reference — every TOML section, the rdns-control CLI, and the Prometheus metrics endpoint.
+description: rDNS configuration reference — every TOML section, DNSSEC validation settings, the rdns-control CLI, and the Prometheus metrics endpoint.
 ---
 
 <section class="section">
@@ -32,9 +32,32 @@ key  = "/etc/rdns/tls/key.pem"</code></pre>
     <h2><code>[resolver]</code></h2>
     <pre><code>[resolver]
 forwarders = []                  # empty = full recursive from root hints
-dnssec = false                   # validation not yet implemented; true is rejected
 qname_minimization = true
-max_recursion_depth = 30</code></pre>
+max_recursion_depth = 30
+
+# DNSSEC validation — opt-in, off by default in 1.20.0
+dnssec = false
+# trust_anchor_file = "/etc/rdns/root.key"   # default: built-in IANA root anchors
+insecure_domains = []                        # negative trust anchors (RFC 7646)
+dnssec_builtin_insecure_domains = true       # local, home.arpa, internal, lan, private reverse zones, ...
+dnssec_clock_skew_secs = 300                 # tolerance on signature validity times
+dnssec_allow_sha1 = true                     # validate RSA/SHA-1 (algorithms 5, 7)
+
+[[resolver.forward_zones]]
+name = "corp.example.com"
+forwarders = ["10.0.0.53"]
+dnssec = true                    # false: don't validate this zone, query it without DO</code></pre>
+    <p>Forward zones send matching names (whole labels) to their own upstream servers instead of the global <code>forwarders</code>.</p>
+    <p><strong>DNSSEC validation</strong> is opt-in: set <code>dnssec = true</code> to turn it on. It is off by default in 1.20.0 and planned to become the default in a later release. When on, Bogus answers get SERVFAIL with an Extended DNS Error, and Secure answers get the AD bit for clients that send DO or AD.</p>
+    <ul>
+      <li><code>trust_anchor_file</code> — DS and/or DNSKEY records in zone-file syntax; replaces the built-in root anchors (KSK-2017, KSK-2024).</li>
+      <li><code>insecure_domains</code> — names (and everything below them) that are never validated. Use for private zones under a signed public parent.</li>
+      <li><code>dnssec_builtin_insecure_domains</code> — also exempt the built-in special-use and private names.</li>
+      <li><code>dnssec_clock_skew_secs</code> — slack on RRSIG inception / expiration. Validation needs a correct clock.</li>
+      <li><code>dnssec_allow_sha1</code> — <code>false</code> treats zones signed only with algorithms 5 / 7 as unsigned.</li>
+      <li><code>forward_zones[].dnssec</code> — <code>false</code> for a private zone whose servers aren't part of the public chain of trust.</li>
+    </ul>
+    <p>Before enabling it, read the <a href="{{ '/dnssec/' | relative_url }}">DNSSEC guide</a>: trust anchors, failure modes (clock, private zones, forwarders that strip DNSSEC) and how to operate it.</p>
 
     <h2><code>[authoritative]</code></h2>
     <pre><code>[authoritative]
@@ -79,8 +102,9 @@ format = "json"     # json | text</code></pre>
 
     <h2><code>[security]</code></h2>
     <pre><code>[security]
-sandbox = true       # enable Capsicum on FreeBSD
-rate_limit = 1000    # max QPS per source IP</code></pre>
+sandbox = true       # Capsicum on FreeBSD; NO_NEW_PRIVS on Linux
+rate_limit = 1000    # max QPS per source IP
+allow_recursion = ["127.0.0.0/8", "::1/128", "10.0.0.0/8"]   # empty = anyone (open resolver)</code></pre>
 
     <h2><code>[edns]</code></h2>
     <pre><code>[edns]
@@ -88,23 +112,34 @@ udp_payload_size = 1232</code></pre>
     <p>Follows DNS Flag Day 2020. Values below 512 are clamped per RFC 6891.</p>
 
     <h2>The <code>rdns-control</code> CLI</h2>
-    <pre><code>rdns-control stats
-rdns-control flush-cache
+    <pre><code>rdns-control stats                 # cache statistics
+rdns-control flush-cache           # flush every cache entry
 rdns-control flush-name example.com
-rdns-control reload-zones</code></pre>
+rdns-control dnssec-status         # validation on/off, trust anchors, negative trust anchors, counters
+rdns-control flush-dnssec          # drop the DNSSEC key cache and cached Bogus SERVFAILs
+rdns-control ping
+rdns-control version</code></pre>
+    <p>Use <code>-s /path/to/control.sock</code> for a non-default socket. The socket also accepts <code>stats-json</code>, <code>top-blocked [N]</code>, <code>reload-rpz</code>, <code>watch &lt;secs&gt;</code> and <code>tail-blocks [N]</code> for scripts; send <code>help</code> for the list. Zone files are loaded at startup; the PostgreSQL backend reloads on <code>LISTEN/NOTIFY</code>.</p>
 
     <h2>Metrics endpoint</h2>
     <p>Sample output at <code>/metrics</code>:</p>
-    <pre><code># HELP rdns_queries_total Total queries received
-# TYPE rdns_queries_total counter
-rdns_queries_total{listener="udp:0.0.0.0:53"} 1245678
+    <pre><code># HELP rdns_cache_entries Current number of cache entries
+# TYPE rdns_cache_entries gauge
+rdns_cache_entries 48211
 
-# HELP rdns_cache_hits_total Cache hit count
+# HELP rdns_cache_hits_total Total cache hits
 # TYPE rdns_cache_hits_total counter
 rdns_cache_hits_total 982341
 
-# HELP rdns_query_duration_seconds Query handling latency
-# TYPE rdns_query_duration_seconds histogram</code></pre>
+# HELP rdns_dnssec_validations_total Upstream answers validated, by result
+# TYPE rdns_dnssec_validations_total counter
+rdns_dnssec_validations_total{status="secure"} 51230
+rdns_dnssec_validations_total{status="bogus"} 12</code></pre>
+    <ul>
+      <li><strong>Cache:</strong> <code>rdns_cache_entries</code>, <code>rdns_cache_max_entries</code>, <code>rdns_cache_hits_total</code>, <code>rdns_cache_misses_total</code>, <code>rdns_cache_insertions_total</code>, <code>rdns_cache_evictions_total</code>, and <code>rdns_info{version}</code>.</li>
+      <li><strong>Resolver</strong> (resolver and both modes): <code>rdns_resolver_budget_exhausted_total{budget}</code> — client queries that ran out of a per-query budget (<code>upstream_queries</code>, <code>deadline</code>, <code>verifications</code>, <code>nsec3_hashes</code>).</li>
+      <li><strong>DNSSEC:</strong> <code>rdns_dnssec_enabled</code>, <code>rdns_dnssec_validations_total{status}</code>, <code>rdns_dnssec_bogus_total{ede}</code>, the <code>rdns_dnssec_validation_seconds</code> histogram, <code>rdns_dnssec_key_cache_entries</code>, <code>rdns_dnssec_key_cache_hits_total</code>, <code>rdns_dnssec_key_cache_misses_total</code>, and <code>rdns_dnssec_forward_zone_bogus_total</code>. See the <a href="{{ '/dnssec/' | relative_url }}">DNSSEC guide</a> for what each one means.</li>
+    </ul>
 
     <p class="mt-lg">The <a href="https://github.com/{{ site.repository }}/blob/main/rdns.toml.example">rdns.toml.example</a> in the repo is the source of truth.</p>
   </div>
