@@ -284,17 +284,9 @@ impl Resolver {
             }
             visited.push(current.clone());
 
-            if let Some(set) = find(&current, qtype) {
-                let mut v = self.check_rrset(ctx, set, &message.authority).await?;
-                if rcode == Rcode::NxDomain {
-                    // Signed data under an unsigned NXDOMAIN rcode.
-                    v = worse(v, Verdict::bogus(ede::DNSSEC_BOGUS));
-                }
-                links.push((current, qtype));
-                return Ok((worse(verdict, v), links));
-            }
-
-            // A DNAME above the current name redirects it (RFC 6672).
+            // A DNAME above the current name redirects it (RFC 6672) and
+            // occludes everything below its owner: it is checked before any
+            // data at the name, which can only be its synthesized CNAME.
             let dname = sets
                 .iter()
                 .filter(|s| s.rtype() == RecordType::DNAME && current.is_subdomain_of(s.name()))
@@ -327,7 +319,20 @@ impl Resolver {
                 }
                 links.push((dname.name().clone(), RecordType::DNAME));
                 links.push((current.clone(), RecordType::CNAME));
+                // Asked for the CNAME itself: the synthesized one is the
+                // answer (PR #110 review R4).
+                if qtype == RecordType::CNAME {
+                    return Ok((verdict, links));
+                }
                 current = next;
+            } else if let Some(set) = find(&current, qtype) {
+                let mut v = self.check_rrset(ctx, set, &message.authority).await?;
+                if rcode == Rcode::NxDomain {
+                    // Signed data under an unsigned NXDOMAIN rcode.
+                    v = worse(v, Verdict::bogus(ede::DNSSEC_BOGUS));
+                }
+                links.push((current, qtype));
+                return Ok((worse(verdict, v), links));
             } else if qtype != RecordType::CNAME
                 && let Some(cname) = find(&current, RecordType::CNAME)
             {

@@ -618,3 +618,20 @@ async fn cname_query_is_not_chased() {
         assert!(!m.answers.iter().any(|x| x.name == n("nothing.other.test")));
     }
 }
+
+/// Regression (PR #110 review R4): a CNAME query for a name below a signed
+/// DNAME is answered with the DNAME and its synthesized CNAME, Secure —
+/// the unsigned synthesized CNAME is not judged as signed answer data.
+#[tokio::test]
+async fn cname_query_below_a_dname_is_secure() {
+    for denial in [NSEC, NSEC3] {
+        let lab = lab(denial).await;
+        let m = query(&lab.resolver(), "www.old.example.test", RecordType::CNAME).await;
+        assert_rcode_ad(&m, Rcode::NoError, true);
+        assert!(m.answers.iter().any(|x| x.rtype == RecordType::DNAME));
+        assert!(m
+            .answers
+            .iter()
+            .any(|x| x.name == n("www.old.example.test") && x.rdata == RData::CNAME(n("www.other.test"))));
+    }
+}
