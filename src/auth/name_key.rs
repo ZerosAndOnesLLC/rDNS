@@ -12,7 +12,7 @@
 //! Hash and equality are ASCII case-insensitive (RFC 4343), matching
 //! `DnsName`'s own `Eq`.
 
-use crate::protocol::name::DnsName;
+use crate::protocol::name::{self, DnsName};
 use std::borrow::Borrow;
 use std::hash::{Hash, Hasher};
 
@@ -62,7 +62,7 @@ impl LabelView for NameKey {
         self.0.labels().len()
     }
     fn label(&self, i: usize) -> &[u8] {
-        &self.0.labels()[i]
+        self.0.labels().get(i).expect("label index in range")
     }
 }
 
@@ -86,9 +86,9 @@ impl<'a> Borrow<dyn LabelView + 'a> for NameKey {
     }
 }
 
-/// A borrowed label slice, e.g. a suffix `&name.labels()[i..]`.
+/// A borrowed label view, e.g. a suffix `name.labels().suffix(i)`.
 #[derive(Clone, Copy)]
-pub struct Labels<'a>(pub &'a [Vec<u8>]);
+pub struct Labels<'a>(pub name::Labels<'a>);
 
 impl LabelView for Labels<'_> {
     fn label_count(&self) -> usize {
@@ -99,9 +99,9 @@ impl LabelView for Labels<'_> {
     }
 }
 
-/// `*` followed by a borrowed label slice: the wildcard owner `*.<suffix>`.
+/// `*` followed by a borrowed label view: the wildcard owner `*.<suffix>`.
 #[derive(Clone, Copy)]
-pub struct WildcardLabels<'a>(pub &'a [Vec<u8>]);
+pub struct WildcardLabels<'a>(pub name::Labels<'a>);
 
 impl LabelView for WildcardLabels<'_> {
     fn label_count(&self) -> usize {
@@ -130,13 +130,19 @@ mod tests {
 
         let q = DnsName::from_str("www.Example.COM").unwrap();
         let labels = q.labels();
-        assert_eq!(map.get(&Labels(&labels[1..]) as &dyn LabelView), Some(&1));
+        assert_eq!(
+            map.get(&Labels(labels.suffix(1)) as &dyn LabelView),
+            Some(&1)
+        );
         assert_eq!(map.get(&Labels(labels) as &dyn LabelView), None);
         assert_eq!(
-            map.get(&WildcardLabels(&labels[1..]) as &dyn LabelView),
+            map.get(&WildcardLabels(labels.suffix(1)) as &dyn LabelView),
             Some(&2)
         );
-        assert_eq!(map.get(&Labels(&labels[3..]) as &dyn LabelView), Some(&3));
+        assert_eq!(
+            map.get(&Labels(labels.suffix(3)) as &dyn LabelView),
+            Some(&3)
+        );
     }
 
     #[test]
@@ -144,7 +150,8 @@ mod tests {
         let mut map: HashMap<NameKey, u32> = HashMap::new();
         map.insert(key("A.B.C"), 1);
         assert_eq!(map.get(&key("a.b.c")), Some(&1));
-        let raw = vec![b"A".to_vec(), b"b".to_vec(), b"C".to_vec()];
-        assert_eq!(map.get(&Labels(&raw) as &dyn LabelView), Some(&1));
+        // A mixed-case view (case kept, as for some rdata names).
+        let (raw, _) = DnsName::decode_preserving_case(b"\x01A\x01b\x01C\x00", 0).unwrap();
+        assert_eq!(map.get(&Labels(raw.labels()) as &dyn LabelView), Some(&1));
     }
 }

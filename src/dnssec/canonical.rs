@@ -157,9 +157,9 @@ pub fn signed_owner(owner: &DnsName, rrsig_labels: u8) -> Result<DnsName, Canoni
             let suffix = owner
                 .trim_left(count - labels)
                 .ok_or(CanonicalError::TooManyLabels)?;
-            let mut wild: Vec<Vec<u8>> = vec![b"*".to_vec()];
-            wild.extend(suffix.labels().iter().cloned());
-            DnsName::from_labels(&wild).map_err(|_| CanonicalError::TooManyLabels)
+            suffix
+                .prepend(b"*")
+                .map_err(|_| CanonicalError::TooManyLabels)
         }
     }
 }

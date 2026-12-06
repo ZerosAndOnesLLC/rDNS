@@ -481,7 +481,7 @@ mod tests {
     fn nsec_next_name_keeps_case() {
         let rdata = b"\x04HoSt\x07example\x00\x00\x01\x40";
         let nsec = Nsec::parse(rdata).unwrap();
-        assert_eq!(nsec.next.labels()[0], b"HoSt");
+        assert_eq!(&nsec.next.labels()[0], b"HoSt");
     }
 
     #[test]

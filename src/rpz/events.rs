@@ -227,7 +227,7 @@ fn prune_top(shard: &mut TopShard) {
 /// (only reachable through a non-validating constructor).
 fn encode_lower<'a>(name: &DnsName, buf: &'a mut [u8; MAX_WIRE_NAME]) -> &'a [u8] {
     let mut pos = 0;
-    for label in name.labels() {
+    for label in name.labels().iter() {
         if pos + 1 + label.len() + 1 > MAX_WIRE_NAME {
             break;
         }

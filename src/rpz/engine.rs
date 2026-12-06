@@ -1,7 +1,7 @@
 use super::events::BlockEvents;
 use super::policy::{PolicyAction, RpzTrigger, action_from_rdata};
 use crate::fasthash::FxBuildHasher;
-use crate::protocol::name::DnsName;
+use crate::protocol::name::{DnsName, Labels};
 use crate::protocol::rdata::RData;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use parking_lot::{Mutex, RwLock};
@@ -54,10 +54,11 @@ pub struct RpzEngine {
     events: Arc<ArcSwapOption<BlockEvents>>,
 }
 
-/// Lowercased labels of a wildcard base name. `Vec<Vec<u8>>: Borrow<[Vec<u8>]>`
-/// and both hash identically, so a query's suffix `&labels[i..]` probes the
-/// index without allocating.
-type WildcardKey = Vec<Vec<u8>>;
+/// Lowercased wire form of a wildcard base name (labels, no root byte).
+/// `Box<[u8]>: Borrow<[u8]>`, and a query name's label-aligned suffix is a
+/// contiguous slice of its wire form, so suffixes probe the index without
+/// allocating.
+type WildcardKey = Box<[u8]>;
 
 /// Rule state swapped atomically on load / reload.
 ///
@@ -100,12 +101,8 @@ impl RpzState {
     /// Add a `*.base` rule. The first rule for a base wins, as it did when
     /// wildcards were scanned in load order.
     fn insert_wildcard(&mut self, base: &DnsName, entry: RuleEntry) {
-        let key: WildcardKey = base
-            .labels()
-            .iter()
-            .map(|l| l.to_ascii_lowercase())
-            .collect();
-        let n = key.len();
+        let key: WildcardKey = base.wire_labels().to_ascii_lowercase().into_boxed_slice();
+        let n = base.label_count();
         self.wildcard_total += 1;
         self.wildcard_rules.entry(key).or_insert(entry);
         self.wild_min_labels = self.wild_min_labels.min(n);
@@ -124,18 +121,17 @@ impl RpzState {
         if self.wildcard_rules.is_empty() {
             return None;
         }
-        let labels = qname.labels();
         // Names off the wire are already lowercase; only a mixed-case name
         // (not produced by the listeners) pays for a lowercased copy.
-        if labels.iter().any(|l| l.iter().any(u8::is_ascii_uppercase)) {
+        if qname.wire_labels().iter().any(u8::is_ascii_uppercase) {
             return self.match_wildcard(qname.to_lowercase().labels());
         }
-        self.match_wildcard(labels)
+        self.match_wildcard(qname.labels())
     }
 
     /// Probe the proper suffixes of `labels` (lowercase), longest first,
     /// limited to the label counts some wildcard base actually has.
-    fn match_wildcard(&self, labels: &[Vec<u8>]) -> Option<&RuleEntry> {
+    fn match_wildcard(&self, labels: Labels<'_>) -> Option<&RuleEntry> {
         let n = labels.len();
         // A `*.base` trigger matches strictly below `base`: k < n labels.
         let hi = n.checked_sub(1)?.min(self.wild_max_labels);
@@ -145,7 +141,7 @@ impl RpzState {
         }
         (lo..=hi)
             .rev()
-            .find_map(|k| self.wildcard_rules.get(&labels[n - k..]))
+            .find_map(|k| self.wildcard_rules.get(labels.suffix(n - k).wire()))
     }
 }
 
@@ -635,7 +631,7 @@ safe.tracking.com CNAME rpz-passthru.
         // Every constructor but this one lowercases; build "WWW.eXample.com".
         let wire = b"\x03WWW\x07eXample\x03com\x00";
         let (mixed, _) = DnsName::decode_preserving_case(wire, 0).unwrap();
-        assert_eq!(mixed.labels()[0], b"WWW");
+        assert_eq!(&mixed.labels()[0], b"WWW");
         assert_eq!(engine.check(&mixed), Some(PolicyAction::NxDomain));
         assert_eq!(engine.check(&n("exact.com")), Some(PolicyAction::NxDomain));
         let (mixed_exact, _) = DnsName::decode_preserving_case(b"\x05EXACT\x03cOm\x00", 0).unwrap();

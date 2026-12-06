@@ -341,7 +341,7 @@ fn build_nsec3(
             let (h, types) = hashed[i];
             let next = hashed[(i + 1) % hashed.len()].0;
             let mut owner_labels = vec![nsec3::base32hex_encode(&h).into_bytes()];
-            owner_labels.extend(zone.labels().iter().cloned());
+            owner_labels.extend(zone.labels().iter().map(<[u8]>::to_vec));
             let owner = DnsName::from_labels(&owner_labels).unwrap();
             raw(
                 &owner,
@@ -826,7 +826,7 @@ impl ServedZone {
         }
         let ce = ce.unwrap_or_else(|| self.name.clone());
         let mut wild_labels = vec![b"*".to_vec()];
-        wild_labels.extend(ce.labels().iter().cloned());
+        wild_labels.extend(ce.labels().iter().map(<[u8]>::to_vec));
         let wildcard = DnsName::from_labels(&wild_labels).unwrap();
         if self.nsec3.is_none() {
             for target in [name, &wildcard] {
@@ -915,13 +915,18 @@ impl ServedZone {
             };
             resp.answers = self.with_sigs(&d.name, RecordType::DNAME);
             let keep = qname.label_count() - d.name.label_count();
-            let mut labels: Vec<Vec<u8>> = qname.labels()[..keep].to_vec();
+            let mut labels: Vec<Vec<u8>> = qname
+                .labels()
+                .iter()
+                .take(keep)
+                .map(<[u8]>::to_vec)
+                .collect();
             let target = if self.forge_dname_cname {
                 n("forged.invalid")
             } else {
                 target.clone()
             };
-            labels.extend(target.labels().iter().cloned());
+            labels.extend(target.labels().iter().map(<[u8]>::to_vec));
             if let Ok(synth) = DnsName::from_labels(&labels) {
                 resp.answers
                     .push(rr(qname, RecordType::CNAME, d.ttl, RData::CNAME(synth)));
@@ -978,7 +983,7 @@ impl ServedZone {
             ce = ce.trim_left(1)?;
         }
         let mut labels = vec![b"*".to_vec()];
-        labels.extend(ce.labels().iter().cloned());
+        labels.extend(ce.labels().iter().map(<[u8]>::to_vec));
         let wild = DnsName::from_labels(&labels).ok()?;
         self.records
             .iter()
@@ -1209,7 +1214,7 @@ impl LabBuilder {
 
 pub fn ns_of(zone: &DnsName) -> DnsName {
     let mut labels = vec![b"ns".to_vec()];
-    labels.extend(zone.labels().iter().cloned());
+    labels.extend(zone.labels().iter().map(<[u8]>::to_vec));
     DnsName::from_labels(&labels).unwrap()
 }
 

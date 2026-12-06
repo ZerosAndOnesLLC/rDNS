@@ -117,19 +117,20 @@ fn encode_target(target: &DnsName, qname: &DnsName, buf: &mut Vec<u8>) {
     let t = target.labels();
     let q = qname.labels();
     for i in 0..t.len() {
-        let suffix = &t[i..];
+        let suffix = t.suffix(i);
         if suffix.len() > q.len() {
             continue;
         }
         let j = q.len() - suffix.len();
-        if q[j..] != *suffix {
+        let q_suffix = q.suffix(j).wire();
+        if q_suffix != suffix.wire() {
             continue;
         }
-        for label in &t[..i] {
+        for label in t.iter().take(i) {
             buf.push(label.len() as u8);
             buf.extend_from_slice(label);
         }
-        let off = HEADER_SIZE + q[..j].iter().map(|l| 1 + l.len()).sum::<usize>();
+        let off = HEADER_SIZE + (qname.wire_labels().len() - q_suffix.len());
         let ptr = 0xC000u16 | off as u16;
         buf.extend_from_slice(&ptr.to_be_bytes());
         return;

@@ -61,7 +61,7 @@ impl ZoneTree {
             if self.depth_mask & depth_bit(labels.len() - i) == 0 {
                 continue;
             }
-            if let Some(zone) = self.zones.get(&Labels(&labels[i..]) as &dyn LabelView) {
+            if let Some(zone) = self.zones.get(&Labels(labels.suffix(i)) as &dyn LabelView) {
                 return Some(zone);
             }
         }

@@ -238,7 +238,7 @@ impl Zone {
         // Walk from zone origin down to the query name looking for NS records
         // Skip the zone apex (that's not a delegation)
         for i in (origin_len + 1)..=name_labels.len() {
-            let candidate = Labels(&name_labels[name_labels.len() - i..]);
+            let candidate = Labels(name_labels.suffix(name_labels.len() - i));
             if let Some(ns_rrset) = self.node(&candidate).and_then(|n| n.get(RecordType::NS)) {
                 return Some(ns_rrset);
             }
@@ -263,7 +263,7 @@ impl Zone {
         // Try wildcard at the closest enclosing name
         // e.g., for "foo.bar.example.com", try "*.bar.example.com", then "*.example.com"
         for i in 1..=(name_labels.len() - origin_len) {
-            let Some(node) = self.node(&WildcardLabels(&name_labels[i..])) else {
+            let Some(node) = self.node(&WildcardLabels(name_labels.suffix(i))) else {
                 continue;
             };
             if let Some(rrset) = node.get(rtype) {
