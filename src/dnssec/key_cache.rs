@@ -185,11 +185,18 @@ mod tests {
             c.get(&n("real.example")).is_some(),
             "real zones evicted last"
         );
-        // NotACut lifetime is capped at an hour.
-        let left = c.entries.read()[&n("r1.evil.example")]
-            .expires
-            .saturating_duration_since(Instant::now());
-        assert!(left <= Duration::from_secs(u64::from(MAX_NOT_A_CUT_TTL)));
+        // NotACut lifetime is capped at an hour. (Check survivors: which
+        // NotACut entries were evicted is random.)
+        let entries = c.entries.read();
+        let survivors: Vec<_> = entries
+            .values()
+            .filter(|e| matches!(e.trust, ZoneTrust::NotACut))
+            .collect();
+        assert!(!survivors.is_empty());
+        for e in survivors {
+            let left = e.expires.saturating_duration_since(Instant::now());
+            assert!(left <= Duration::from_secs(u64::from(MAX_NOT_A_CUT_TTL)));
+        }
     }
 
     #[test]

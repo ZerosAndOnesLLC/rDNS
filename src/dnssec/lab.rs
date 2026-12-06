@@ -30,7 +30,17 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 pub const TTL: u32 = 3600;
-const NSEC3_SALT: &[u8] = &[0xAB, 0xCD];
+/// The NSEC3 salt of lab zones: random per test process, so the proofs
+/// are exercised with different salts across runs. (NSEC3 salts are public
+/// by design — published in NSEC3PARAM — so nothing here is secret.)
+fn nsec3_salt() -> &'static [u8] {
+    static SALT: std::sync::OnceLock<[u8; 4]> = std::sync::OnceLock::new();
+    SALT.get_or_init(|| {
+        let mut salt = [0u8; 4];
+        aws_lc_rs::rand::SecureRandom::fill(&SystemRandom::new(), &mut salt).expect("system RNG");
+        salt
+    })
+}
 
 fn now() -> i64 {
     std::time::SystemTime::now()
@@ -287,7 +297,7 @@ pub fn nsec3_chain(
     iterations: u16,
     opt_out: bool,
 ) -> Vec<(DnsName, Nsec3)> {
-    nsec3_chain_salted(zone, names, NSEC3_SALT, iterations, opt_out)
+    nsec3_chain_salted(zone, names, nsec3_salt(), iterations, opt_out)
 }
 
 /// [`nsec3_chain`] with a chosen salt.
@@ -623,7 +633,7 @@ fn sign_zone(spec: &ZoneSpec) -> ServedZone {
                     anc = a.trim_left(1);
                 }
             }
-            records.extend(build_nsec3(zone, &all, NSEC3_SALT, iterations, opt_out));
+            records.extend(build_nsec3(zone, &all, nsec3_salt(), iterations, opt_out));
         }
     }
 
@@ -741,7 +751,7 @@ impl ServedZone {
     /// NSEC3 matching `name`, or covering it.
     fn nsec3_for(&self, name: &DnsName, covering: bool) -> Option<ResourceRecord> {
         let iterations = self.nsec3?;
-        let h = nsec3::hash(name, NSEC3_SALT, iterations);
+        let h = nsec3::hash(name, nsec3_salt(), iterations);
         self.nsec3_records().into_iter().find_map(|(r, rec)| {
             let owner = nsec3::owner_hash(&r.name)?;
             let hit = if covering {
