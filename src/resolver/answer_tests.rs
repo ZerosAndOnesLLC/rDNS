@@ -357,14 +357,26 @@ async fn dname_redirects_validate() {
     }
 }
 
+/// A forged synthesized CNAME under a validated DNAME is rebuilt from the
+/// DNAME (as Unbound does, differential test finding 2): the client gets
+/// the real target, Secure — never the forged one.
 #[tokio::test]
-async fn forged_dname_synthesis_is_bogus() {
+async fn forged_dname_synthesis_is_rebuilt() {
     let lab = lab(NSEC).await;
     lab.update("example.test", |z| z.forge_dname_cname = true);
-    assert_bogus(
-        &a(&lab.resolver(), "www.old.example.test").await,
-        ede::DNSSEC_BOGUS,
-    );
+    let m = a(&lab.resolver(), "www.old.example.test").await;
+    assert_rcode_ad(&m, Rcode::NoError, true);
+    let cnames: Vec<_> = m
+        .answers
+        .iter()
+        .filter_map(|x| match &x.rdata {
+            RData::CNAME(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cnames, vec![n("www.other.test")]);
+    assert_eq!(addresses(&m, "www.other.test").len(), 1);
+    assert!(!m.answers.iter().any(|x| x.name == n("forged.invalid")));
 }
 
 // ------------------------------------------- tampered complete responses
@@ -390,7 +402,7 @@ async fn revalidate(r: &Resolver, name: &str, m: &mut Message) -> Verdict {
 }
 
 #[tokio::test]
-async fn synthesized_cname_must_match_the_dname() {
+async fn synthesized_cname_is_rebuilt_from_the_dname() {
     let lab = lab(NSEC).await;
     let (r, mut m) = upstream_response(&lab, "www.old.example.test").await;
     // Everything signed stays intact; only the unsigned synthesized CNAME
@@ -401,7 +413,32 @@ async fn synthesized_cname_must_match_the_dname() {
         }
     }
     let v = revalidate(&r, "www.old.example.test", &mut m).await;
-    assert_eq!(v.status, ValidationStatus::Bogus);
+    // Rebuilt from the validated DNAME, not trusted and not fatal.
+    assert_eq!(v.status, ValidationStatus::Secure);
+    let cname = m
+        .answers
+        .iter()
+        .find(|x| x.rtype == RecordType::CNAME)
+        .expect("synthesized CNAME");
+    assert_eq!(cname.rdata, RData::CNAME(n("www.other.test")));
+    assert_eq!(
+        m.answers
+            .iter()
+            .filter(|x| x.rtype == RecordType::CNAME)
+            .count(),
+        1
+    );
+
+    // And a missing synthesized CNAME is supplied.
+    let (r, mut m) = upstream_response(&lab, "www.old.example.test").await;
+    m.answers.retain(|x| x.rtype != RecordType::CNAME);
+    let v = revalidate(&r, "www.old.example.test", &mut m).await;
+    assert_eq!(v.status, ValidationStatus::Secure);
+    assert!(
+        m.answers
+            .iter()
+            .any(|x| x.rdata == RData::CNAME(n("www.other.test")))
+    );
 }
 
 #[tokio::test]

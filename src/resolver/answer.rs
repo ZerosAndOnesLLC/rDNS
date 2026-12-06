@@ -163,6 +163,34 @@ fn parse_rdata<T>(rr: &ResourceRecord, parse: impl Fn(&[u8]) -> Option<T>) -> Op
 
 /// Keep only the answer records on the validated chain (and their
 /// RRSIGs): nothing unvalidated rides along in a Secure answer.
+/// Replace the CNAMEs at the given owners (and any RRSIGs over them) with
+/// the ones the validated DNAMEs synthesize.
+fn resynthesize_cnames(message: &mut Message, synthesized: &[(DnsName, DnsName, u32)]) {
+    if synthesized.is_empty() {
+        return;
+    }
+    let rewritten = |name: &DnsName| synthesized.iter().any(|(owner, _, _)| owner == name);
+    message.answers.retain(|rr| match rr.rtype {
+        RecordType::CNAME => !rewritten(&rr.name),
+        RecordType::RRSIG => {
+            !(rewritten(&rr.name)
+                && parse_rdata(rr, |d| Rrsig::parse(d).ok())
+                    .is_some_and(|sig| sig.type_covered == RecordType::CNAME))
+        }
+        _ => true,
+    });
+    for (owner, target, ttl) in synthesized {
+        message.answers.push(ResourceRecord {
+            name: owner.clone(),
+            rtype: RecordType::CNAME,
+            rclass: RecordClass::IN,
+            ttl: *ttl,
+            rdata: RData::CNAME(target.clone()),
+        });
+    }
+    message.header.an_count = message.answers.len() as u16;
+}
+
 fn prune_to_chain(message: &mut Message, links: &[(DnsName, RecordType)]) {
     let on_chain =
         |name: &DnsName, t: RecordType| links.iter().any(|(n, lt)| n == name && *lt == t);
@@ -211,7 +239,11 @@ impl Resolver {
         {
             return Ok(indeterminate());
         }
-        let (verdict, links) = self.validate_chain(ctx, name, rtype, message).await?;
+        let mut synthesized = Vec::new();
+        let (verdict, links) = self
+            .validate_chain(ctx, name, rtype, message, &mut synthesized)
+            .await?;
+        resynthesize_cnames(message, &synthesized);
         if verdict.status == ValidationStatus::Secure {
             prune_to_chain(message, &links);
         }
@@ -222,12 +254,16 @@ impl Resolver {
     /// chain, a DNAME above or a CNAME at the current name moves it on,
     /// and a name with neither must be proven not to have the data.
     /// Returns the verdict and the validated (owner, type) links.
+    /// `synthesized` collects the CNAMEs a DNAME implies that the answer
+    /// doesn't carry correctly (owner, target, TTL), for the caller to
+    /// rebuild.
     async fn validate_chain(
         &self,
         ctx: &QueryCtx,
         qname: &DnsName,
         qtype: RecordType,
         message: &Message,
+        synthesized: &mut Vec<(DnsName, DnsName, u32)>,
     ) -> anyhow::Result<(Verdict, Vec<(DnsName, RecordType)>)> {
         let sets = verify::rrsets_with_sigs(&message.answers);
         let find = |name: &DnsName, t: RecordType| {
@@ -256,8 +292,7 @@ impl Resolver {
                 return Ok((worse(verdict, v), links));
             }
 
-            // A DNAME above the current name redirects it (RFC 6672); the
-            // CNAME it synthesizes is unsigned and must match.
+            // A DNAME above the current name redirects it (RFC 6672).
             let dname = sets
                 .iter()
                 .filter(|s| s.rtype() == RecordType::DNAME && current.is_subdomain_of(s.name()))
@@ -281,10 +316,12 @@ impl Resolver {
                 else {
                     return Ok((worse(verdict, Verdict::bogus(ede::DNSSEC_BOGUS)), links));
                 };
-                if let Some(cname) = find(&current, RecordType::CNAME)
-                    && single_target(cname) != Some(&next)
-                {
-                    return Ok((worse(verdict, Verdict::bogus(ede::DNSSEC_BOGUS)), links));
+                // The synthesized CNAME is unsigned and fully determined by
+                // the DNAME (RFC 6672 §3.4, §5.3.1): one that is missing or
+                // points elsewhere is rebuilt from the validated DNAME, as
+                // Unbound does, rather than failing the whole answer.
+                if find(&current, RecordType::CNAME).and_then(single_target) != Some(&next) {
+                    synthesized.push((current.clone(), next.clone(), dname.records[0].ttl));
                 }
                 links.push((dname.name().clone(), RecordType::DNAME));
                 links.push((current.clone(), RecordType::CNAME));

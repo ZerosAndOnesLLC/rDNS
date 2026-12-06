@@ -425,8 +425,11 @@ async fn forwarder_partial_chains_are_completed() {
         .cname("far.ok.test", "host.ok3.test")
         .cname("plain.ok.test", "host.unsigned3.test")
         .dname("old.ok.test", "ok3.test");
-    b.zone("ok3.test").a("host.ok3.test", 3).a("www.ok3.test", 4);
-    b.unsigned_zone("unsigned3.test").a("host.unsigned3.test", 5);
+    b.zone("ok3.test")
+        .a("host.ok3.test", 3)
+        .a("www.ok3.test", 4);
+    b.unsigned_zone("unsigned3.test")
+        .a("host.unsigned3.test", 5);
     let lab = b.build().await;
     // Answers each question from the zone holding it, like an
     // authoritative server: `far.ok.test A` gets only the CNAME.
@@ -435,25 +438,50 @@ async fn forwarder_partial_chains_are_completed() {
     let ask = |name: &'static str| {
         let r = r.clone();
         async move {
-            r.resolve(&n(name), RecordType::A, RecordClass::IN, ClientFlags::with_do())
-                .await
+            r.resolve(
+                &n(name),
+                RecordType::A,
+                RecordClass::IN,
+                ClientFlags::with_do(),
+            )
+            .await
         }
     };
     let has_a = |m: &Message| m.answers.iter().any(|x| x.rtype == RecordType::A);
 
     // CNAME into another signed zone: Secure, with the address.
     let m = ask("far.ok.test").await;
-    assert_eq!((m.header.rcode, m.header.ad), (Rcode::NoError, true), "{}", verdict(&m));
+    assert_eq!(
+        (m.header.rcode, m.header.ad),
+        (Rcode::NoError, true),
+        "{}",
+        verdict(&m)
+    );
     assert!(has_a(&m));
     // DNAME into another signed zone: Secure, with the address.
     let m = ask("www.old.ok.test").await;
-    assert_eq!((m.header.rcode, m.header.ad), (Rcode::NoError, true), "{}", verdict(&m));
+    assert_eq!(
+        (m.header.rcode, m.header.ad),
+        (Rcode::NoError, true),
+        "{}",
+        verdict(&m)
+    );
     assert!(has_a(&m));
     // DNAME to a name that doesn't exist: a Secure NXDOMAIN.
     let m = ask("nope.old.ok.test").await;
-    assert_eq!((m.header.rcode, m.header.ad), (Rcode::NxDomain, true), "{}", verdict(&m));
+    assert_eq!(
+        (m.header.rcode, m.header.ad),
+        (Rcode::NxDomain, true),
+        "{}",
+        verdict(&m)
+    );
     // CNAME into an unsigned zone: the whole chain, Insecure.
     let m = ask("plain.ok.test").await;
-    assert_eq!((m.header.rcode, m.header.ad), (Rcode::NoError, false), "{}", verdict(&m));
+    assert_eq!(
+        (m.header.rcode, m.header.ad),
+        (Rcode::NoError, false),
+        "{}",
+        verdict(&m)
+    );
     assert!(has_a(&m), "chain end missing: {}", verdict(&m));
 }

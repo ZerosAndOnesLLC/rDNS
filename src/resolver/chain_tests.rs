@@ -206,7 +206,10 @@ async fn zone_without_any_signatures_is_rrsigs_missing() {
         .a("www.example.test", 1)
         .strip_sig_alg = Some(Algorithm::from(13));
     let lab = b.build().await;
-    assert_bogus(&a(&lab.resolver(), "www.example.test").await, ede::RRSIGS_MISSING);
+    assert_bogus(
+        &a(&lab.resolver(), "www.example.test").await,
+        ede::RRSIGS_MISSING,
+    );
 }
 
 #[tokio::test]
