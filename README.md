@@ -14,8 +14,8 @@ A high-performance, security-focused DNS server written in Rust. Supports recurs
 
 ## Features
 
-- **Recursive Resolver** — Full iterative resolution from root hints with CNAME chain following, glueless-referral resolution, a delegation cache, coalescing of identical in-flight lookups, per-query work limits, and TCP fallback for truncated answers
-- **Forwarder Mode** — Forward queries to upstream resolvers (Cloudflare, Google, etc.)
+- **Recursive Resolver** — Full iterative resolution from root hints with CNAME chain following, glueless-referral resolution, a delegation cache, coalescing of identical in-flight lookups, per-query work limits, RTT-based nameserver selection with adaptive timeouts and retransmits, and TCP fallback for truncated answers
+- **Forwarder Mode** — Forward queries to upstream resolvers (Cloudflare, Google, etc.), with a pooled primary that is retransmitted to on loss and skipped while down
 - **Authoritative Server** — Serve zones from RFC 1035 zone files or PostgreSQL
 - **DNS-over-TLS** — RFC 7858 encrypted DNS on port 853 via rustls
 - **DNSSEC** — Validation is **not yet implemented**; `resolver.dnssec = true` is rejected at startup. Run a validating resolver upstream if you need it.
