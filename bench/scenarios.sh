@@ -23,6 +23,7 @@ CLIENTS="${CLIENTS:-100}"
 CORES="$(nproc 2>/dev/null || echo 4)"
 THREADS="${THREADS:-$(( CORES / 2 > 0 ? CORES / 2 : 1 ))}"
 WORKDIR="${WORKDIR:-$(mktemp -d)}"
+mkdir -p "$WORKDIR"
 PORT=5555
 ZONE_NAMES=10000
 RPZ_RULES=100000
