@@ -27,6 +27,9 @@ All notable changes to rDNS are documented in this file. The format is based on
 - TLS now uses only the aws-lc-rs provider, so DoT clients that support it
   negotiate the post-quantum hybrid key exchange X25519MLKEM768.
 
+### Added
+- DNSSEC: Ed448 (algorithm 16) signatures are validated.
+
 ### Changed
 - Recursive resolution caches zone cuts learnt from referrals, so lookups
   start at the closest known zone instead of the root servers each time.

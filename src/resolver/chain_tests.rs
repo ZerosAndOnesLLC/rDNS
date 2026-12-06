@@ -101,7 +101,7 @@ async fn dnskey_and_ds_answers_are_secure() {
 
 #[tokio::test]
 async fn every_signing_algorithm_validates() {
-    for alg in [KeyAlg::EcdsaP256, KeyAlg::Ed25519, KeyAlg::RsaSha256] {
+    for alg in KeyAlg::ALL {
         let mut b = LabBuilder::new();
         b.zone("test");
         let z = b.zone("example.test").a("www.example.test", 1);
@@ -408,7 +408,7 @@ async fn trimmed_dnskey_set_cannot_downgrade_to_insecure() {
 }
 
 /// Regression (review C11): a SHA-256 DS for an algorithm we can't
-/// validate (Ed448) must not knock out a SHA-1 DS for one we can.
+/// validate (DSA, algorithm 3) must not knock out a SHA-1 DS for one we can.
 #[tokio::test]
 async fn sha1_ds_kept_when_the_sha256_ds_is_unsupported() {
     let mut b = LabBuilder::new();
@@ -419,7 +419,7 @@ async fn sha1_ds_kept_when_the_sha256_ds_is_unsupported() {
         ksk.ds(&n("example.test"), DigestType::Sha1),
         Ds {
             key_tag: 4242,
-            algorithm: Algorithm::from(16),
+            algorithm: Algorithm::from(3),
             digest_type: DigestType::Sha256,
             digest: vec![0xAB; 32],
         },

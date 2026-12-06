@@ -81,12 +81,24 @@ fn raw(name: &DnsName, rtype: RecordType, ttl: u32, data: Vec<u8>) -> ResourceRe
 pub enum KeyAlg {
     EcdsaP256,
     Ed25519,
+    Ed448,
     RsaSha256,
+}
+
+impl KeyAlg {
+    /// Every algorithm the lab can sign with.
+    pub const ALL: [KeyAlg; 4] = [
+        KeyAlg::EcdsaP256,
+        KeyAlg::Ed25519,
+        KeyAlg::Ed448,
+        KeyAlg::RsaSha256,
+    ];
 }
 
 enum Signer {
     Ec(EcdsaKeyPair),
     Ed(Ed25519KeyPair),
+    Ed448(Box<ed448_goldilocks::SigningKey>),
     Rsa(RsaKeyPair),
 }
 
@@ -120,6 +132,16 @@ impl LabKey {
                 let kp = Ed25519KeyPair::generate().unwrap();
                 (kp.public_key().as_ref().to_vec(), Signer::Ed(kp))
             }
+            KeyAlg::Ed448 => {
+                let mut secret = [0u8; ed448_goldilocks::SECRET_KEY_LENGTH];
+                aws_lc_rs::rand::SecureRandom::fill(&SystemRandom::new(), &mut secret)
+                    .expect("system RNG");
+                let sk = ed448_goldilocks::SigningKey::try_from(&secret[..]).unwrap();
+                (
+                    sk.verifying_key().to_bytes().to_vec(),
+                    Signer::Ed448(Box::new(sk)),
+                )
+            }
             KeyAlg::RsaSha256 => {
                 let kp = RsaKeyPair::generate(aws_lc_rs::rsa::KeySize::Rsa2048).unwrap();
                 let (n, e) = rsa_public_der(kp.public_key().as_ref());
@@ -142,6 +164,7 @@ impl LabKey {
         Algorithm::from(match self.alg {
             KeyAlg::EcdsaP256 => 13,
             KeyAlg::Ed25519 => 15,
+            KeyAlg::Ed448 => 16,
             KeyAlg::RsaSha256 => 8,
         })
     }
@@ -186,6 +209,7 @@ impl LabKey {
         match &self.signer {
             Signer::Ec(kp) => kp.sign(&rng, data).unwrap().as_ref().to_vec(),
             Signer::Ed(kp) => kp.sign(data).as_ref().to_vec(),
+            Signer::Ed448(sk) => sk.sign_raw(data).to_bytes().to_vec(),
             Signer::Rsa(kp) => {
                 let mut sig = vec![0u8; kp.public_modulus_len()];
                 kp.sign(&signature::RSA_PKCS1_SHA256, &rng, data, &mut sig)

@@ -93,7 +93,7 @@ const CASES: &[(&str, &str)] = &[
     ("www.ietf.org", "A"),
     ("www.cloudflare.com", "A"),
     ("zzwild-q7.herokuapp.com", "A"), // online-signed synthesized CNAME (Route 53)
-    // --- Policy: SHA-1, Ed448, DSA, unknown algorithms, high iterations
+    // --- Policy and rarer algorithms: SHA-1, Ed448, DSA, unknown, high iterations
     ("pir.org", "A"),                       // alg 5 (RSA/SHA-1)
     ("defense.gov", "A"),                   // alg 7
     ("cmu.edu", "A"),                       // alg 7
