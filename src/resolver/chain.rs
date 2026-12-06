@@ -453,6 +453,11 @@ impl Resolver {
             // supported path exists.
             return Ok((ZoneTrust::Insecure, ds_ttl));
         }
+        // A DNSKEY set with no RRSIGs at all: the zone's signatures are
+        // missing (EDE 10, RFC 8914 §4.11), not a key mismatch (EDE 9).
+        if set.sigs.is_empty() {
+            return Ok((ZoneTrust::Bogus(ede::RRSIGS_MISSING), BOGUS_KEY_TTL));
+        }
         Ok((ZoneTrust::Bogus(worst.ede()), BOGUS_KEY_TTL))
     }
 

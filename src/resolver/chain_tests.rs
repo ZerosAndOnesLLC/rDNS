@@ -195,6 +195,20 @@ async fn stripped_answer_signatures_are_bogus() {
     ));
 }
 
+/// Regression (differential test finding 3): DS in the parent, DNSKEY
+/// served but no signatures anywhere — EDE 10 (RRSIGs Missing), as
+/// Unbound reports, not EDE 9 (DNSKEY Missing).
+#[tokio::test]
+async fn zone_without_any_signatures_is_rrsigs_missing() {
+    let mut b = LabBuilder::new();
+    b.zone("test");
+    b.zone("example.test")
+        .a("www.example.test", 1)
+        .strip_sig_alg = Some(Algorithm::from(13));
+    let lab = b.build().await;
+    assert_bogus(&a(&lab.resolver(), "www.example.test").await, ede::RRSIGS_MISSING);
+}
+
 #[tokio::test]
 async fn stripped_zone_with_ds_in_parent_is_bogus() {
     // The parent publishes DS, the zone answers unsigned: a downgrade.
