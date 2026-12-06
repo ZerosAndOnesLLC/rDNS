@@ -948,7 +948,7 @@ mod tests {
         assert_eq!(l.len(), 3);
         assert_eq!(l.first(), Some(&b"www"[..]));
         assert_eq!(l.last(), Some(&b"com"[..]));
-        assert_eq!(l.iter().rev().next(), Some(&b"com"[..]));
+        assert_eq!(l.iter().next_back(), Some(&b"com"[..]));
         assert_eq!(l.suffix(1).wire(), b"\x07example\x03com");
         assert_eq!(l.suffix(1).len(), 2);
         assert_eq!(&l.suffix(1)[0], b"example");

@@ -696,7 +696,9 @@ mod tests {
 
     #[test]
     fn test_fast_cache_flush() {
-        let store = FastCacheStore::new(1000, 60, 86400, 300);
+        // Room for every key in any shard: 1000 entries over 256 shards is
+        // 4 per shard, which a random seed overfills now and then.
+        let store = FastCacheStore::new(100_000, 60, 86400, 300);
         for i in 0..100 {
             let name = format!("test{}.com", i);
             store.insert(
