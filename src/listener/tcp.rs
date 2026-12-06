@@ -1,13 +1,15 @@
 use super::StreamContext;
+use super::stream_context::{
+    ConnectionTracker, MAX_CONNECTIONS_PER_SOURCE, StreamConfig, serve_connection,
+};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
 /// Maximum concurrent TCP connections.
-const MAX_TCP_CONNECTIONS: usize = 512;
+const MAX_TCP_CONNECTIONS: usize = 4096;
 
 /// Idle timeout for TCP connections waiting for the next query.
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -21,11 +23,34 @@ const TCP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Timeout for overall query resolution.
 const TCP_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Connection limits for one listener.
+pub(crate) struct ConnectionLimits {
+    pub total: usize,
+    pub per_source: u32,
+}
+
 pub async fn serve(addr: SocketAddr, ctx: StreamContext) -> anyhow::Result<()> {
     let listener = TcpListener::bind(addr).await?;
-    let semaphore = Arc::new(Semaphore::new(MAX_TCP_CONNECTIONS));
-    let ctx = Arc::new(ctx);
-    tracing::info!(%addr, max_connections = MAX_TCP_CONNECTIONS, "TCP listener bound");
+    tracing::info!(%addr, max_connections = MAX_TCP_CONNECTIONS, per_source = MAX_CONNECTIONS_PER_SOURCE, "TCP listener bound");
+    serve_listener(
+        listener,
+        Arc::new(ctx),
+        ConnectionLimits {
+            total: MAX_TCP_CONNECTIONS,
+            per_source: MAX_CONNECTIONS_PER_SOURCE,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn serve_listener(
+    listener: TcpListener,
+    ctx: Arc<StreamContext>,
+    limits: ConnectionLimits,
+) -> anyhow::Result<()> {
+    let addr = listener.local_addr()?;
+    let semaphore = Arc::new(Semaphore::new(limits.total));
+    let per_source = ConnectionTracker::new(limits.per_source);
 
     loop {
         let (stream, src) = match listener.accept().await {
@@ -58,91 +83,192 @@ pub async fn serve(addr: SocketAddr, ctx: StreamContext) -> anyhow::Result<()> {
                 continue;
             }
         };
+        let Some(source_slot) = per_source.try_acquire(src.ip()) else {
+            tracing::debug!(%src, "TCP connection rejected: per-source connection cap");
+            drop(stream);
+            continue;
+        };
+
+        // Responses are written whole; don't let Nagle hold them back
+        // waiting for the client's ACK of the previous segment.
+        if let Err(e) = stream.set_nodelay(true) {
+            tracing::debug!(%src, error = %e, "TCP_NODELAY failed");
+        }
 
         let ctx = ctx.clone();
         let recursion_allowed = ctx.acl.is_allowed(src.ip());
         tokio::spawn(async move {
             let _permit = permit; // held until task completes
-            if let Err(e) = handle_connection_inner(stream, &ctx, recursion_allowed, src).await {
+            let _source_slot = source_slot;
+            let (rd, wr) = stream.into_split();
+            let cfg = StreamConfig {
+                transport: "tcp",
+                idle_timeout: TCP_IDLE_TIMEOUT,
+                read_timeout: TCP_READ_TIMEOUT,
+                write_timeout: TCP_WRITE_TIMEOUT,
+                query_timeout: super::effective_query_timeout(TCP_QUERY_TIMEOUT),
+            };
+            if let Err(e) = serve_connection(rd, wr, ctx, recursion_allowed, src, &cfg).await {
                 tracing::debug!(%src, error = %e, "TCP connection error");
             }
         });
     }
 }
 
-async fn handle_connection_inner(
-    mut stream: tokio::net::TcpStream,
-    ctx: &StreamContext,
-    recursion_allowed: bool,
-    src: SocketAddr,
-) -> anyhow::Result<()> {
-    loop {
-        // Per-query rate limit check
-        if !ctx.rate_limiter.check(src.ip()) {
-            // Rate limited — close connection
-            return Ok(());
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::CacheStore;
+    use crate::cache::entry::{CacheEntry, CacheKey};
+    use crate::dnssec::DnssecValidator;
+    use crate::protocol::message::Message;
+    use crate::protocol::name::DnsName;
+    use crate::protocol::rcode::Rcode;
+    use crate::protocol::rdata::RData;
+    use crate::protocol::record::{RecordClass, RecordType, ResourceRecord};
+    use crate::resolver::Resolver;
+    use crate::resolver::transport::{QueryFlags, build_query};
+    use crate::rpz::RpzEngine;
+    use crate::security::acl::RecursionAcl;
+    use crate::security::rate_limit::RateLimiter;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
 
-        // Idle timeout: wait for next query length prefix
-        let len = match tokio::time::timeout(TCP_IDLE_TIMEOUT, stream.read_u16()).await {
-            Ok(Ok(len)) => len as usize,
-            Ok(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
-            Ok(Err(e)) => return Err(e.into()),
-            Err(_) => return Ok(()), // idle timeout — close cleanly
+    fn name(s: &str) -> DnsName {
+        DnsName::from_str(s).unwrap()
+    }
+
+    /// A listener whose resolver forwards to a server that never answers
+    /// (so misses are slow), with `fast.test A` cached.
+    async fn start(limits: ConnectionLimits) -> (SocketAddr, std::net::UdpSocket) {
+        // Bound but never read: queries to it go unanswered.
+        let blackhole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let cache = CacheStore::new(1000, 0, 86_400, 300);
+        let rr = ResourceRecord {
+            name: name("fast.test"),
+            rtype: RecordType::A,
+            rclass: RecordClass::IN,
+            ttl: 300,
+            rdata: RData::A("192.0.2.7".parse().unwrap()),
         };
+        cache.insert(
+            CacheKey::new(name("fast.test"), RecordType::A, RecordClass::IN),
+            CacheEntry::new(vec![rr], vec![], vec![], 300, false, Rcode::NoError),
+        );
+        let resolver = Resolver::new(
+            cache.clone(),
+            vec![blackhole.local_addr().unwrap()],
+            8,
+            DnssecValidator::new(false),
+            false,
+            30,
+        );
+        let ctx = Arc::new(StreamContext {
+            cache,
+            resolver: Some(resolver),
+            auth: None,
+            rpz: RpzEngine::new(),
+            rate_limiter: RateLimiter::new(0),
+            acl: RecursionAcl::from_cidrs(&[]),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_listener(listener, ctx, limits));
+        (addr, blackhole)
+    }
 
-        if len == 0 || len > 16384 {
-            return Ok(());
-        }
-
-        // Read timeout: don't let a slow client hold the connection
-        let mut buf = vec![0u8; len];
-        match tokio::time::timeout(TCP_READ_TIMEOUT, stream.read_exact(&mut buf)).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => return Err(e.into()),
-            Err(_) => {
-                anyhow::bail!("TCP read timeout");
-            }
-        }
-
-        let response = match tokio::time::timeout(
-            super::effective_query_timeout(TCP_QUERY_TIMEOUT),
-            super::handle_query(
-                &buf,
-                &ctx.cache,
-                &ctx.resolver,
-                &ctx.auth,
-                &ctx.rpz,
-                recursion_allowed,
-            ),
+    fn frame(id: u16, qname: &str) -> Vec<u8> {
+        let q = build_query(
+            id,
+            &name(qname),
+            RecordType::A,
+            QueryFlags {
+                rd: true,
+                dnssec_ok: false,
+                cd: false,
+            },
         )
-        .await
-        {
-            Ok(resp) => resp,
-            Err(_) => {
-                tracing::debug!("TCP query resolution timed out");
-                continue; // Skip this query, wait for next
-            }
-        };
+        .encode();
+        let mut f = (q.len() as u16).to_be_bytes().to_vec();
+        f.extend_from_slice(&q);
+        f
+    }
 
-        // Empty response = RPZ Drop — close connection silently
-        if response.is_empty() {
-            return Ok(());
-        }
+    async fn read_response(stream: &mut TcpStream) -> Message {
+        let len = stream.read_u16().await.unwrap() as usize;
+        let mut buf = vec![0u8; len];
+        stream.read_exact(&mut buf).await.unwrap();
+        Message::decode(&buf).unwrap()
+    }
 
-        match tokio::time::timeout(TCP_WRITE_TIMEOUT, async {
-            stream.write_u16(response.len() as u16).await?;
-            stream.write_all(&response).await?;
-            stream.flush().await?;
-            Ok::<(), std::io::Error>(())
+    #[tokio::test]
+    async fn slow_query_does_not_block_later_cached_answer() {
+        let (addr, _blackhole) = start(ConnectionLimits {
+            total: 16,
+            per_source: 4,
         })
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(e.into()),
-            Err(_) => anyhow::bail!("TCP write timeout"),
-        }
+        .await;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        // Pipelined: a miss (slow) first, then a cache hit.
+        let mut both = frame(1, "slow.test");
+        both.extend(frame(2, "fast.test"));
+        stream.write_all(&both).await.unwrap();
 
-        super::log_query(src, &buf, &response, "tcp");
+        let m = tokio::time::timeout(Duration::from_secs(2), read_response(&mut stream))
+            .await
+            .expect("cached answer not held up by the slow query");
+        assert_eq!(m.header.id, 2, "answered out of order");
+        assert_eq!(m.answers.len(), 1);
+
+        // More cache hits on the same connection keep flowing.
+        for id in 3..6 {
+            stream.write_all(&frame(id, "fast.test")).await.unwrap();
+            let m = tokio::time::timeout(Duration::from_secs(2), read_response(&mut stream))
+                .await
+                .unwrap();
+            assert_eq!(m.header.id, id);
+        }
+    }
+
+    #[tokio::test]
+    async fn per_source_connection_cap() {
+        let (addr, _blackhole) = start(ConnectionLimits {
+            total: 16,
+            per_source: 1,
+        })
+        .await;
+        let mut first = TcpStream::connect(addr).await.unwrap();
+        first.write_all(&frame(1, "fast.test")).await.unwrap();
+        assert_eq!(read_response(&mut first).await.header.id, 1);
+
+        // A second connection from the same source is closed at once.
+        let mut second = TcpStream::connect(addr).await.unwrap();
+        let mut b = [0u8; 1];
+        let n = tokio::time::timeout(Duration::from_secs(2), second.read(&mut b))
+            .await
+            .expect("over-cap connection closed promptly")
+            .unwrap_or(0);
+        assert_eq!(n, 0);
+
+        // Once the first closes, the source may connect again.
+        drop(first);
+        let mut third = None;
+        for _ in 0..50 {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(&frame(7, "fast.test")).await.unwrap();
+            let r = tokio::time::timeout(Duration::from_millis(200), async {
+                let len = s.read_u16().await.ok()?;
+                let mut buf = vec![0u8; len as usize];
+                s.read_exact(&mut buf).await.ok()?;
+                Some(buf)
+            })
+            .await;
+            if let Ok(Some(buf)) = r {
+                third = Some(Message::decode(&buf).unwrap());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(third.expect("slot released").header.id, 7);
     }
 }
