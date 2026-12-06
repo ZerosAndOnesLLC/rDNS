@@ -13,8 +13,8 @@
 //! (name, type) — name, type, verdict, rcode, AD, EDE, answer count, cold
 //! latency, note — and, with `RDNS_LIVE_OUT=<file>`, writes the rows there.
 //! `RDNS_LIVE_LIST=<file>` replaces the built-in list (one `name type` per
-//! line, `#` comments); `RDNS_LIVE_ALLOW_SHA1=1` validates algorithms 5
-//! and 7 instead of treating them as unsupported. The other `live_*`
+//! line, `#` comments); `RDNS_LIVE_ALLOW_SHA1=0` treats algorithms 5 and
+//! 7 as unsupported instead of validating them (the default). The other `live_*`
 //! tests pin the verdicts of zones whose state is stable and assert them.
 
 use crate::cache::CacheStore;
@@ -166,11 +166,12 @@ fn rtype(s: &str) -> RecordType {
 }
 
 /// A fresh, cold resolver: iterates from the real root hints with the
-/// built-in IANA root anchors and default limits. `RDNS_LIVE_ALLOW_SHA1=1`
-/// turns on `dnssec_allow_sha1` (algorithms 5 and 7).
+/// built-in IANA root anchors and default limits, SHA-1 algorithms 5 and
+/// 7 validated (the default). `RDNS_LIVE_ALLOW_SHA1=0` turns
+/// `dnssec_allow_sha1` off.
 fn live_resolver() -> Resolver {
     let settings = ValidatorSettings {
-        allow_sha1: std::env::var("RDNS_LIVE_ALLOW_SHA1").is_ok_and(|v| v == "1"),
+        allow_sha1: std::env::var("RDNS_LIVE_ALLOW_SHA1").map_or(true, |v| v != "0"),
         ..ValidatorSettings::enabled()
     };
     Resolver::new(

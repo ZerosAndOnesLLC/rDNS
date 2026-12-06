@@ -95,7 +95,7 @@ impl ValidatorSettings {
     pub fn disabled() -> Self {
         Self {
             enabled: false,
-            allow_sha1: false,
+            allow_sha1: true,
             clock_skew_secs: DEFAULT_CLOCK_SKEW_SECS,
             anchors: TrustAnchors::builtin(),
             insecure_domains: Vec::new(),
@@ -289,11 +289,11 @@ mod tests {
     fn settings_from_config() {
         let cfg = crate::config::Config::parse_allowing_unreleased_dnssec(
             "[server]\nmode = \"resolver\"\n[resolver]\ndnssec = true\ninsecure_domains = [\"lan\", \"corp.example\"]\n\
-             dnssec_clock_skew_secs = 60\ndnssec_allow_sha1 = true\n",
+             dnssec_clock_skew_secs = 60\ndnssec_allow_sha1 = false\n",
         )
         .unwrap();
         let s = ValidatorSettings::from_config(&cfg.resolver).unwrap();
-        assert!(s.enabled && s.allow_sha1);
+        assert!(s.enabled && !s.allow_sha1);
         assert_eq!(s.clock_skew_secs, 60);
         // "lan" is also built in: listed once.
         assert_eq!(

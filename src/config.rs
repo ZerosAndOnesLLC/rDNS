@@ -177,9 +177,11 @@ pub struct ResolverConfig {
     #[serde(default = "default_dnssec_clock_skew_secs")]
     pub dnssec_clock_skew_secs: u64,
 
-    /// Validate RSA/SHA-1 signatures (algorithms 5 and 7). Off: zones
-    /// signed only with them are treated as unsigned (Insecure).
-    #[serde(default)]
+    /// Validate RSA/SHA-1 signatures (algorithms 5 and 7). Default true,
+    /// as in Unbound and BIND (RFC 8624 still requires validators to
+    /// support them; zones such as pir.org still sign with them). False:
+    /// zones signed only with them are treated as unsigned (Insecure).
+    #[serde(default = "default_true")]
     pub dnssec_allow_sha1: bool,
 
     #[serde(default = "default_true")]
@@ -413,7 +415,7 @@ impl Default for ResolverConfig {
             insecure_domains: Vec::new(),
             dnssec_builtin_insecure_domains: true,
             dnssec_clock_skew_secs: default_dnssec_clock_skew_secs(),
-            dnssec_allow_sha1: false,
+            dnssec_allow_sha1: true,
             qname_minimization: true,
             max_recursion_depth: 30,
             forward_zones: Vec::new(),
@@ -574,6 +576,15 @@ mod tests {
         assert!(!ResolverConfig::default().dnssec);
         let cfg = Config::parse(MINIMAL).unwrap();
         assert!(!cfg.resolver.dnssec);
+    }
+
+    #[test]
+    fn sha1_algorithms_validated_by_default() {
+        assert!(ResolverConfig::default().dnssec_allow_sha1);
+        assert!(Config::parse(MINIMAL).unwrap().resolver.dnssec_allow_sha1);
+        let off =
+            Config::parse(&format!("{MINIMAL}[resolver]\ndnssec_allow_sha1 = false\n")).unwrap();
+        assert!(!off.resolver.dnssec_allow_sha1);
     }
 
     #[test]
