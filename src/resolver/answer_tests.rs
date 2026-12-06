@@ -206,10 +206,15 @@ async fn nsec3_iterations_are_checked_after_the_signature() {
         iterations: NSEC3_INSECURE_ITERATIONS + 50,
         opt_out: false,
     };
-    // Genuine: Insecure (RFC 9276 §3.2), the answer passes without AD.
+    // Genuine: Insecure (RFC 9276 §3.2), the answer passes without AD and
+    // with EDE 27 saying why — fresh and from the cache.
     let lab = lab(high).await;
-    let m = a(&lab.resolver(), "nope.example.test").await;
-    assert_rcode_ad(&m, Rcode::NxDomain, false);
+    let r = lab.resolver();
+    for _ in 0..2 {
+        let m = a(&r, "nope.example.test").await;
+        assert_rcode_ad(&m, Rcode::NxDomain, false);
+        assert_eq!(ede_codes(&m), vec![ede::UNSUPPORTED_NSEC3_ITERATIONS]);
+    }
 
     // Forged high-iteration NSEC3: the signature fails first — Bogus, not
     // a downgrade to Insecure.

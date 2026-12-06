@@ -454,6 +454,8 @@ impl Resolver {
             }
             let mut message = self.build_cached_response(name, rtype, rclass, &entry);
             shape_for_client(client, &mut message, rtype, entry.status);
+            // An informational EDE (e.g. 27 on an Insecure answer).
+            message.edns = entry.ede.map(ede_opt);
             return message;
         }
 
@@ -606,8 +608,10 @@ impl Resolver {
                 }
 
                 shape_for_client(ctx.client, &mut message, rtype, status);
-                // Upstream's OPT (and its options) is not ours to relay.
-                message.edns = None;
+                // Upstream's OPT (and its options) is not ours to relay; an
+                // informational EDE of ours (e.g. 27 on an Insecure answer,
+                // RFC 9276 §3.2) is.
+                message.edns = ede.map(ede_opt);
                 message
             }
             Err(e) => {
@@ -791,7 +795,7 @@ impl Resolver {
                 .cache
                 .insert(cache_key, CacheEntry::bogus(BOGUS_TTL, ede));
         } else {
-            self.cache_response(&cache_key, &message, verdict.status);
+            self.cache_response_with(&cache_key, &message, verdict.status, verdict.ede);
         }
         Ok(Resolved {
             message,
@@ -987,6 +991,17 @@ impl Resolver {
 
     /// Cache a successful DNS response with bailiwick validation.
     fn cache_response(&self, key: &CacheKey, response: &Message, status: ValidationStatus) {
+        self.cache_response_with(key, response, status, None);
+    }
+
+    /// [`Resolver::cache_response`] with an informational EDE for the entry.
+    fn cache_response_with(
+        &self,
+        key: &CacheKey,
+        response: &Message,
+        status: ValidationStatus,
+        ede: Option<u16>,
+    ) {
         let ttl = response
             .answers
             .iter()
@@ -1078,6 +1093,7 @@ impl Resolver {
         )
         .with_status(status)
         .with_ttl_ceiling(ceiling);
+        let entry = CacheEntry { ede, ..entry };
 
         self.inner.cache.insert(key.clone(), entry);
     }

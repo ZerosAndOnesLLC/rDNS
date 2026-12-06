@@ -131,8 +131,10 @@ impl std::error::Error for ValidationIncomplete {}
 fn proof_verdict(proof: Proof) -> Verdict {
     match proof {
         Proof::Proven => Verdict::of(ValidationStatus::Secure),
-        Proof::OptOut | Proof::TooManyIterations { servfail: false } => {
-            Verdict::of(ValidationStatus::Insecure)
+        Proof::OptOut => Verdict::of(ValidationStatus::Insecure),
+        // Insecure, and EDE 27 tells the client why (RFC 9276 §3.2).
+        Proof::TooManyIterations { servfail: false } => {
+            Verdict::insecure(Some(ede::UNSUPPORTED_NSEC3_ITERATIONS))
         }
         Proof::TooManyIterations { servfail: true } => {
             Verdict::bogus(ede::UNSUPPORTED_NSEC3_ITERATIONS)
@@ -450,7 +452,7 @@ impl Resolver {
             });
             let (_, trust) = self.zone_trust(ctx, &holder).await?;
             return Ok(match trust {
-                Trust::Insecure => Verdict::of(ValidationStatus::Insecure),
+                Trust::Insecure(e) => Verdict::insecure(e),
                 Trust::Secure(_) => Verdict::bogus(ede::NSEC_MISSING),
                 Trust::Bogus(e) => Verdict::bogus(e),
             });

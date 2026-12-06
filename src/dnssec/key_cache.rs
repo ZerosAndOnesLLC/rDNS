@@ -31,8 +31,9 @@ pub enum ZoneTrust {
     /// A secure zone apex and its validated keys.
     Secure(Arc<ZoneKeys>),
     /// An insecure zone apex (proven unsigned delegation, or every DS
-    /// unsupported): everything at or below it is Insecure.
-    Insecure,
+    /// unsupported): everything at or below it is Insecure. The EDE info
+    /// code, if any, says why (27: NSEC3 iterations over the limit).
+    Insecure(Option<u16>),
     /// The chain to this zone failed; the EDE info code says why.
     Bogus(u16),
     /// Proven to be an ordinary name (or empty non-terminal) inside its
@@ -192,12 +193,12 @@ mod tests {
     #[test]
     fn full_cache_evicts_not_a_cut_first() {
         let c = KeyCache::new();
-        c.insert(n("real.example"), ZoneTrust::Insecure, 86_400);
+        c.insert(n("real.example"), ZoneTrust::Insecure(None), 86_400);
         for i in 1..MAX_ENTRIES {
             c.insert(n(&format!("r{i}.evil.example")), ZoneTrust::NotACut, 86_400);
         }
         assert_eq!(c.entries.read().len(), MAX_ENTRIES);
-        c.insert(n("popular.example"), ZoneTrust::Insecure, 86_400);
+        c.insert(n("popular.example"), ZoneTrust::Insecure(None), 86_400);
         assert!(c.get(&n("popular.example")).is_some());
         assert!(
             c.get(&n("real.example")).is_some(),
@@ -221,8 +222,8 @@ mod tests {
     fn insert_get_expire_remove() {
         let c = KeyCache::new();
         assert!(c.get(&n("test")).is_none());
-        c.insert(n("test"), ZoneTrust::Insecure, 300);
-        assert!(matches!(c.get(&n("TEST")), Some(ZoneTrust::Insecure)));
+        c.insert(n("test"), ZoneTrust::Insecure(None), 300);
+        assert!(matches!(c.get(&n("TEST")), Some(ZoneTrust::Insecure(_))));
         c.insert(n("zero.test"), ZoneTrust::NotACut, 0);
         assert!(c.get(&n("zero.test")).is_none());
         c.entries.write().get_mut(&n("test")).unwrap().expires = Instant::now();

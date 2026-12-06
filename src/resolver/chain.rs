@@ -39,6 +39,14 @@ impl Verdict {
         Self { status, ede: None }
     }
 
+    /// Insecure, with the EDE that explains it if there is one.
+    pub(super) fn insecure(ede: Option<u16>) -> Self {
+        Self {
+            status: ValidationStatus::Insecure,
+            ede,
+        }
+    }
+
     pub(super) fn bogus(ede: u16) -> Self {
         Self {
             status: ValidationStatus::Bogus,
@@ -50,7 +58,8 @@ impl Verdict {
 /// Trust of the zone holding a name.
 pub(super) enum Trust {
     Secure(Arc<ZoneKeys>),
-    Insecure,
+    /// With the EDE that explains it, if any.
+    Insecure(Option<u16>),
     Bogus(u16),
 }
 
@@ -101,7 +110,7 @@ impl Resolver {
             };
             let (_, trust) = self.zone_trust(ctx, &holder).await?;
             return Ok(RrsetResult::done(match trust {
-                Trust::Insecure => Verdict::of(ValidationStatus::Insecure),
+                Trust::Insecure(e) => Verdict::insecure(e),
                 // Stripped: signed zone, no signatures (plan M5).
                 Trust::Secure(_) => Verdict::bogus(ede::RRSIGS_MISSING),
                 Trust::Bogus(e) => Verdict::bogus(e),
@@ -171,7 +180,7 @@ impl Resolver {
     ) -> anyhow::Result<Result<Arc<ZoneKeys>, Verdict>> {
         let (zone, trust) = self.zone_trust(ctx, signer).await?;
         Ok(match trust {
-            Trust::Insecure => Err(Verdict::of(ValidationStatus::Insecure)),
+            Trust::Insecure(e) => Err(Verdict::insecure(e)),
             Trust::Bogus(e) => Err(Verdict::bogus(e)),
             // The signer is not a zone apex on the chain.
             Trust::Secure(_) if zone != *signer => Err(Verdict::bogus(ede::DNSSEC_BOGUS)),
@@ -202,7 +211,7 @@ impl Resolver {
         let v = &self.inner.dnssec_validator;
         let Some((anchor, anchor_ds)) = v.anchors().closest(target) else {
             // No trust anchor above this name: nothing to validate against.
-            return Ok((DnsName::root(), Trust::Insecure));
+            return Ok((DnsName::root(), Trust::Insecure(None)));
         };
         let keys = v.keys();
 
@@ -220,7 +229,7 @@ impl Resolver {
         for skip in (0..below).rev() {
             let parent_keys = match &trust {
                 ZoneTrust::Secure(k) => k.clone(),
-                ZoneTrust::Insecure | ZoneTrust::Bogus(_) | ZoneTrust::NotACut => break,
+                ZoneTrust::Insecure(_) | ZoneTrust::Bogus(_) | ZoneTrust::NotACut => break,
             };
             let Some(child) = target.trim_left(skip) else {
                 break;
@@ -243,7 +252,7 @@ impl Resolver {
             zone,
             match trust {
                 ZoneTrust::Secure(k) => Trust::Secure(k),
-                ZoneTrust::Insecure => Trust::Insecure,
+                ZoneTrust::Insecure(e) => Trust::Insecure(e),
                 ZoneTrust::Bogus(e) => Trust::Bogus(e),
                 ZoneTrust::NotACut => Trust::Bogus(ede::DNSSEC_BOGUS),
             },
@@ -320,9 +329,15 @@ impl Resolver {
         });
         tracing::trace!(child = %child, ?proof, "DS denial");
         Ok(match proof {
-            DsProof::NoDs { delegation: true } | DsProof::OptOut => (ZoneTrust::Insecure, ttl),
+            DsProof::NoDs { delegation: true } | DsProof::OptOut => {
+                (ZoneTrust::Insecure(None), ttl)
+            }
             DsProof::NoDs { delegation: false } => (ZoneTrust::NotACut, ttl),
-            DsProof::TooManyIterations { servfail: false } => (ZoneTrust::Insecure, ttl),
+            // Insecure, and EDE 27 tells the client why (RFC 9276 §3.2).
+            DsProof::TooManyIterations { servfail: false } => (
+                ZoneTrust::Insecure(Some(ede::UNSUPPORTED_NSEC3_ITERATIONS)),
+                ttl,
+            ),
             DsProof::TooManyIterations { servfail: true } => (
                 ZoneTrust::Bogus(ede::UNSUPPORTED_NSEC3_ITERATIONS),
                 BOGUS_KEY_TTL,
@@ -367,7 +382,7 @@ impl Resolver {
             .collect();
         if supported.is_empty() {
             // Every DS unsupported: Insecure (RFC 4035 §5.2, RFC 6840 §5.2).
-            return Ok((ZoneTrust::Insecure, ds_ttl));
+            return Ok((ZoneTrust::Insecure(None), ds_ttl));
         }
 
         let msg = self.fetch_raw(ctx, zone, RecordType::DNSKEY).await?;
@@ -451,7 +466,7 @@ impl Resolver {
         if only_unsupported.iter().all(|&u| u) {
             // Every supported DS leads only to unsupported keys: no
             // supported path exists.
-            return Ok((ZoneTrust::Insecure, ds_ttl));
+            return Ok((ZoneTrust::Insecure(None), ds_ttl));
         }
         // A DNSKEY set with no RRSIGs at all: the zone's signatures are
         // missing (EDE 10, RFC 8914 §4.11), not a key mismatch (EDE 9).

@@ -251,7 +251,7 @@ async fn insecure_delegation_with_nsec() {
     assert_insecure(&a(&r, "www.unsigned.test").await);
     assert!(matches!(
         trust(&r, "unsigned.test"),
-        Some(ZoneTrust::Insecure)
+        Some(ZoneTrust::Insecure(_))
     ));
 }
 
@@ -282,11 +282,23 @@ async fn nsec3_iteration_limits() {
         };
         b.unsigned_zone("unsigned.test").a("www.unsigned.test", 9);
         let lab = b.build().await;
-        let m = a(&lab.resolver(), "www.unsigned.test").await;
+        let r = lab.resolver();
+        let m = a(&r, "www.unsigned.test").await;
         if servfail {
             assert_bogus(&m, ede::UNSUPPORTED_NSEC3_ITERATIONS);
         } else {
+            // Insecure because of the iteration limit: EDE 27 says so
+            // (RFC 9276 §3.2), fresh and from the cache.
             assert_insecure(&m);
+            assert_eq!(ede_codes(&m), vec![ede::UNSUPPORTED_NSEC3_ITERATIONS]);
+            let m = a(&r, "www.unsigned.test").await;
+            assert_eq!(ede_codes(&m), vec![ede::UNSUPPORTED_NSEC3_ITERATIONS]);
+            // A plain unsigned zone carries no EDE.
+            let mut b = LabBuilder::new();
+            b.zone("test");
+            b.unsigned_zone("unsigned.test").a("www.unsigned.test", 9);
+            let plain = b.build().await;
+            assert!(ede_codes(&a(&plain.resolver(), "www.unsigned.test").await).is_empty());
         }
     }
 }
