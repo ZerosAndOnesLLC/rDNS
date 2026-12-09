@@ -278,6 +278,7 @@ GitHub Actions (all on GitHub-hosted runners):
 - **`ci.yml`** — every PR and push to `main`: `rustfmt`, `clippy -D warnings` (default and `postgres` features), tests on Linux x86_64/aarch64, macOS and FreeBSD 15 (VM), MSRV check (`rust-version` in `Cargo.toml`), `cargo-deny` (advisories, licenses, sources — see `deny.toml`), `sqlx migrate run` against PostgreSQL, a Docker build smoke test, and `cargo publish --dry-run`.
 - **`release.yml`** — on a `v*` tag: verifies the tag matches `Cargo.toml`, builds tarballs for every platform, attests them, and creates the GitHub release as a **pre-release** (notes from `CHANGELOG.md`), or uploads to the release if it already exists.
 - **`publish.yml`** — when a release becomes stable: pushes the multi-arch image to GHCR.
+- **`discord-release.yml`** — when a release becomes stable: posts the changes since the previous stable release to Discord (webhook in the `DISCORD_RELEASE_WEBHOOK` repo secret). Pre-releases aren't announced; re-announce one by running the workflow manually with its tag.
 - **`crates-io.yml`** — manual only: publishes a release tag to crates.io (trusted publishing). Runs the tests and a dry-run first, skips versions already published, and has a `dry_run` option.
 
 Cutting a release:

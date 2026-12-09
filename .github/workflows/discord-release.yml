@@ -1,0 +1,128 @@
+name: Announce Release on Discord
+
+# Posts to Discord when a release becomes stable: published as a full
+# release, or promoted from pre-release with
+#   gh release edit <tag> --prerelease=false --latest
+# Pre-releases and drafts are not announced.
+#
+# The webhook URL is the repo secret DISCORD_RELEASE_WEBHOOK. Anyone holding
+# it can post to the channel, so it never goes in the repo.
+# Re-announce (or test) an existing stable release with workflow_dispatch.
+on:
+  release:
+    types: [released]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing stable release tag to announce (e.g. v1.2.3)'
+        required: true
+
+permissions:
+  # generate-notes (below) is read-only in effect, but GitHub requires
+  # contents: write for it; with read it 403s and the post has no changelog.
+  contents: write
+
+concurrency:
+  group: discord-release-${{ inputs.tag || github.event.release.tag_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag || github.event.release.tag_name }}
+  # Skip releases that have no downloadable files attached yet.
+  REQUIRE_ASSETS: "true"
+
+jobs:
+  announce:
+    name: Post to Discord
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Post release announcement
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WEBHOOK: ${{ secrets.DISCORD_RELEASE_WEBHOOK }}
+        run: |
+          set -euo pipefail
+          if [ -z "$WEBHOOK" ]; then
+            echo "::warning::DISCORD_RELEASE_WEBHOOK is not set; skipping announcement"
+            exit 0
+          fi
+
+          # Read the release's live state rather than the event payload, and
+          # only announce a release that is stable (and has assets, if required).
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --json tagName,name,url,isPrerelease,isDraft,publishedAt,assets \
+            > "$RUNNER_TEMP/release.json"
+          if [ "$(jq -r '.isPrerelease or .isDraft' "$RUNNER_TEMP/release.json")" = "true" ]; then
+            echo "$TAG is a pre-release or draft; not announcing"
+            exit 0
+          fi
+          if [ "$REQUIRE_ASSETS" = "true" ] &&
+             [ "$(jq '.assets | length' "$RUNNER_TEMP/release.json")" -eq 0 ]; then
+            echo "$TAG has no assets yet; not announcing"
+            exit 0
+          fi
+
+          # Changes since the previous *stable* release of the same tag family
+          # (api-v*, desktop-v*, v*-broker and v* are separate families), so
+          # every pre-release in between is rolled up.
+          fam() { sed -E 's/[0-9]+(\.[0-9]+)*/N/' <<<"$1"; }
+          mine=$(fam "$TAG")
+          prev=$(gh release list --repo "$GITHUB_REPOSITORY" \
+                   --exclude-pre-releases --exclude-drafts --limit 100 \
+                   --json tagName -q '.[].tagName' \
+                 | while read -r t; do
+                     if [ "$(fam "$t")" = "$mine" ]; then echo "$t"; fi
+                   done \
+                 | grep -A1 -x "$TAG" | sed -n 2p || true)
+          args=(-f tag_name="$TAG")
+          [ -n "$prev" ] && args+=(-f previous_tag_name="$prev")
+          if ! gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" "${args[@]}" \
+                 --jq .body > "$RUNNER_TEMP/changes.md"; then
+            echo "::warning::could not generate notes for $TAG; announcing without a changelog"
+            : > "$RUNNER_TEMP/changes.md"
+          fi
+
+          # Discord caps an embed description at 4096 chars; trim well under
+          # that and link out to the full compare view.
+          jq --rawfile changes "$RUNNER_TEMP/changes.md" \
+             --arg prev "$prev" --arg repo "$GITHUB_REPOSITORY" '
+            ($repo | split("/")[1]) as $proj
+            | ((.name // "") as $n
+               | if $n == "" then $proj + " " + .tagName
+                 elif ($n | ascii_downcase | contains($proj | ascii_downcase)) then $n
+                 else $proj + " " + $n end) as $title
+            | ($changes
+              | gsub("\r"; "")
+              | sub("(?m)^## What.s Changed\\s*"; "")
+              | sub("(?s)\\n*\\*\\*Full Changelog\\*\\*.*$"; "")
+              | gsub(" by @[^ ]+ in (?<u>https://github\\.com/[^ ]+/pull/(?<n>[0-9]+))"; " ([#\(.n)](\(.u)))")
+              | if length > 3500 then .[0:3500] + "\n…" else . end) as $desc
+            | ("https://github.com/" + $repo + "/compare/" + $prev + "..." + .tagName) as $compare
+            | {
+                username: ($proj + " Releases"),
+                embeds: [{
+                  title: ($title + " released"),
+                  url: .url,
+                  color: 3066993,
+                  description: (if ($desc | length) > 0 then $desc else "See the release notes." end),
+                  fields: ([
+                    { name: "Release", value: ("[Release page](" + .url + ")"), inline: true }
+                  ] + (if $prev != "" then [
+                    { name: "Changes since", value: ("[" + $prev + "](" + $compare + ")"), inline: true }
+                  ] else [] end)),
+                  footer: { text: $repo },
+                  timestamp: .publishedAt
+                }],
+                allowed_mentions: { parse: [] }
+              }
+          ' "$RUNNER_TEMP/release.json" > "$RUNNER_TEMP/payload.json"
+
+          if curl --fail-with-body -sS -X POST \
+               -H "Content-Type: application/json" \
+               --data-binary "@$RUNNER_TEMP/payload.json" \
+               "$WEBHOOK"; then
+            echo "Announced $TAG on Discord"
+          else
+            echo "::warning::Discord webhook post failed for $TAG"
+          fi
