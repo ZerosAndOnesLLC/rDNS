@@ -2,6 +2,7 @@ use super::clock;
 use crate::dnssec::ValidationStatus;
 use crate::protocol::name::DnsName;
 use crate::protocol::rcode::Rcode;
+use crate::protocol::rdata::RData;
 use crate::protocol::record::{RecordClass, RecordType, ResourceRecord};
 use std::sync::OnceLock;
 
@@ -69,6 +70,10 @@ pub struct CacheEntry {
     /// DO hit, and boxed so entries no DO client asks for pay one pointer
     /// for it rather than a whole inline `CachedWire`.
     pub wire_do: OnceLock<Box<CachedWire>>,
+    /// Bytes the cache charged for this entry ([`CacheEntry::approx_bytes`]
+    /// at insert); 0 until inserted. Kept here, not in the cache's map
+    /// item, so the map bucket stays small.
+    pub charged_bytes: u32,
 }
 
 /// Cache lookup key: (name, type, class)
@@ -111,7 +116,38 @@ impl CacheEntry {
             ttl_ceiling: None,
             wire: OnceLock::new(),
             wire_do: OnceLock::new(),
+            charged_bytes: 0,
         }
+    }
+
+    /// Approximate heap + inline bytes this entry holds once cached, for
+    /// the cache's byte budget: the entry itself, each record's parsed
+    /// form counted allocation by allocation (so adversarial rdata such as
+    /// a TXT of thousands of empty strings is charged what it really
+    /// holds), and the two lazily-built wire forms ([`CacheEntry::wire`],
+    /// [`CacheEntry::wire_do`]) a hit can fill in, counted at wire size.
+    pub fn approx_bytes(&self) -> usize {
+        let mut scratch = Vec::new();
+        let sections = [&self.answers, &self.authority, &self.additional];
+        let vec_slots: usize = sections
+            .iter()
+            .map(|v| heap(v.capacity() * std::mem::size_of::<ResourceRecord>()))
+            .sum();
+        let records: usize = sections
+            .iter()
+            .flat_map(|v| v.iter())
+            .map(|rr| {
+                scratch.clear();
+                rr.rdata.encode(&mut scratch);
+                // owner name + type/class/ttl/rdlength + rdata
+                let wire = rr.name.wire_len() + 10 + scratch.len();
+                name_heap(&rr.name) + rdata_heap(&rr.rdata) + 2 * wire
+            })
+            .sum();
+        std::mem::size_of::<CacheEntry>()
+            + std::mem::size_of::<CachedWire>() * 2
+            + vec_slots
+            + records
     }
 
     /// Record the validation status of the data.
@@ -286,6 +322,44 @@ impl CacheEntry {
     }
 }
 
+/// Bookkeeping charged per heap allocation on top of its payload (a
+/// conservative figure for the allocator's header and rounding).
+pub const ALLOC_OVERHEAD: usize = 16;
+
+/// Bytes charged for one heap allocation of `n` payload bytes (none if
+/// empty: an empty `Vec` does not allocate).
+#[inline]
+fn heap(n: usize) -> usize {
+    if n == 0 { 0 } else { n + ALLOC_OVERHEAD }
+}
+
+/// Heap bytes behind a name (its boxed wire labels).
+#[inline]
+pub fn name_heap(name: &DnsName) -> usize {
+    heap(name.wire_len())
+}
+
+/// Heap bytes behind parsed rdata, allocation by allocation.
+fn rdata_heap(rdata: &RData) -> usize {
+    match rdata {
+        RData::A(_) | RData::AAAA(_) => 0,
+        RData::NS(n) | RData::CNAME(n) | RData::DNAME(n) | RData::PTR(n) => name_heap(n),
+        RData::MX { exchange, .. } => name_heap(exchange),
+        RData::SOA(soa) => name_heap(&soa.mname) + name_heap(&soa.rname),
+        RData::TXT(strings) => {
+            heap(strings.capacity() * std::mem::size_of::<Vec<u8>>())
+                + strings.iter().map(|s| heap(s.capacity())).sum::<usize>()
+        }
+        RData::SRV(srv) => name_heap(&srv.target),
+        RData::CAA(caa) => heap(caa.tag.capacity()) + heap(caa.value.capacity()),
+        RData::HINFO { cpu, os } => heap(cpu.capacity()) + heap(os.capacity()),
+        RData::SVCB(svcb) | RData::HTTPS(svcb) => {
+            name_heap(&svcb.target) + heap(svcb.params.capacity())
+        }
+        RData::Raw { data, .. } => heap(data.capacity()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -448,9 +522,11 @@ mod tests {
 
     /// Memory regression guard (review P35): was 248 bytes before the
     /// coarse clock, the dropped hit counter and the boxed DO wire form.
+    /// 160 → 168 for `charged_bytes`, which the cache's byte budget needs
+    /// (GHSA-6rjh-4cjj-wrmh).
     #[test]
     fn entry_stays_compact() {
-        assert!(std::mem::size_of::<CacheEntry>() <= 160);
+        assert!(std::mem::size_of::<CacheEntry>() <= 168);
         assert!(std::mem::size_of::<CachedWire>() <= 40);
     }
 }

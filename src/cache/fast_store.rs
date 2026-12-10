@@ -26,6 +26,18 @@ const SHARD_SHIFT: u32 = 40;
 /// `capacity / EVICT_DIVISOR` inserts into that shard — O(1) amortised.
 const EVICT_DIVISOR: usize = 10;
 
+/// Default total byte budget for cached entries (`cache.max_bytes`).
+pub const DEFAULT_MAX_BYTES: usize = 512 * 1024 * 1024;
+
+/// Smallest accepted `cache.max_bytes`. Below this the per-entry cutoff
+/// (1/10 of a shard's share) gets so small that ordinary answers stop
+/// being cached.
+pub const MIN_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// Map-side bytes charged per entry on top of the entry itself: the hash
+/// bucket (`(u64, Slot)`, 48 bytes) and the `Arc`'s two counters.
+const PER_ENTRY_OVERHEAD: usize = 64;
+
 /// High-performance sharded DNS cache using parking_lot RwLock.
 /// Optimized for read-heavy workloads (cache hits are ~99% of queries).
 ///
@@ -45,6 +57,12 @@ struct Config {
     seed: HashSeed,
     max_entries: usize,
     max_per_shard: usize,
+    max_bytes: usize,
+    /// Byte budget of one shard (`max_bytes / NUM_SHARDS`).
+    max_bytes_per_shard: usize,
+    /// Entries larger than this are not cached at all, so one answer can
+    /// never take more than a slice of its shard's budget.
+    max_entry_bytes: usize,
     min_ttl: u32,
     max_ttl: u32,
     negative_ttl: u32,
@@ -85,6 +103,14 @@ struct Item {
 }
 
 impl Item {
+    /// Bytes this item is charged to its shard.
+    #[inline]
+    fn bytes(&self) -> usize {
+        self.entry.charged_bytes as usize
+    }
+}
+
+impl Item {
     #[inline]
     fn matches(&self, name: &DnsName, rtype: RecordType, rclass: RecordClass) -> bool {
         self.key.rtype == rtype && self.key.rclass == rclass && self.key.name == *name
@@ -119,6 +145,8 @@ struct ShardMap {
     map: HashMap<u64, Slot, U64IdentityBuildHasher>,
     /// Number of items (`map.len()` counts slots).
     len: usize,
+    /// Sum of the items' [`Item::bytes`].
+    bytes: usize,
 }
 
 impl ShardMap {
@@ -126,6 +154,7 @@ impl ShardMap {
         Self {
             map: HashMap::with_capacity_and_hasher(n, U64IdentityBuildHasher::default()),
             len: 0,
+            bytes: 0,
         }
     }
 
@@ -137,14 +166,23 @@ impl ShardMap {
         rtype: RecordType,
         rclass: RecordClass,
     ) -> Option<&Arc<CacheEntry>> {
-        self.map
-            .get(&hash)?
-            .find(name, rtype, rclass)
-            .map(|i| &i.entry)
+        self.get_item(hash, name, rtype, rclass).map(|i| &i.entry)
+    }
+
+    #[inline]
+    fn get_item(
+        &self,
+        hash: u64,
+        name: &DnsName,
+        rtype: RecordType,
+        rclass: RecordClass,
+    ) -> Option<&Item> {
+        self.map.get(&hash)?.find(name, rtype, rclass)
     }
 
     /// Insert or replace; true if the key was not present.
     fn insert(&mut self, hash: u64, key: CacheKey, entry: Arc<CacheEntry>) -> bool {
+        let bytes = entry.charged_bytes as usize;
         match self.map.entry(hash) {
             Entry::Vacant(v) => {
                 v.insert(Slot::One(Item { key, entry }));
@@ -156,6 +194,7 @@ impl ShardMap {
                     Slot::Many(items) => items.iter_mut().find(|i| i.key == key),
                 };
                 if let Some(item) = existing {
+                    self.bytes = self.bytes - item.bytes() + bytes;
                     item.entry = entry;
                     return false;
                 }
@@ -168,6 +207,7 @@ impl ShardMap {
             }
         }
         self.len += 1;
+        self.bytes += bytes;
         true
     }
 
@@ -188,6 +228,7 @@ impl ShardMap {
                 if !item.matches(name, rtype, rclass) || !pred(&item.entry) {
                     return false;
                 }
+                self.bytes -= item.bytes();
                 o.remove();
             }
             Slot::Many(items) => {
@@ -197,7 +238,7 @@ impl ShardMap {
                 else {
                     return false;
                 };
-                items.swap_remove(pos);
+                self.bytes -= items.swap_remove(pos).bytes();
                 if items.is_empty() {
                     o.remove();
                 }
@@ -210,20 +251,24 @@ impl ShardMap {
     /// Keep only items for which `keep` holds; returns how many went.
     fn retain(&mut self, mut keep: impl FnMut(&Item) -> bool) -> usize {
         let mut removed = 0;
-        self.map.retain(|_, slot| match slot {
-            Slot::One(item) => {
-                let k = keep(item);
-                removed += usize::from(!k);
-                k
+        let mut freed_bytes = 0;
+        let mut keep_counted = |i: &Item| {
+            let k = keep(i);
+            if !k {
+                removed += 1;
+                freed_bytes += i.bytes();
             }
+            k
+        };
+        self.map.retain(|_, slot| match slot {
+            Slot::One(item) => keep_counted(item),
             Slot::Many(items) => {
-                let before = items.len();
-                items.retain(|i| keep(i));
-                removed += before - items.len();
+                items.retain(|i| keep_counted(i));
                 !items.is_empty()
             }
         });
         self.len -= removed;
+        self.bytes -= freed_bytes;
         removed
     }
 
@@ -231,38 +276,65 @@ impl ShardMap {
         let n = self.len;
         self.map.clear();
         self.len = 0;
+        self.bytes = 0;
         n
     }
 
     /// Free room in a full shard: drop every entry past its stale-serving
-    /// window, then — if that freed fewer than `target` — the oldest
-    /// entries by insertion until `target` are gone. Under memory pressure
-    /// we favor keeping recently-inserted entries over serve-stale
-    /// candidates, as before; freeing a batch keeps the scan amortised.
-    /// Returns the number evicted.
-    fn make_room(&mut self, target: usize, stale_window: u32, now: u32) -> usize {
+    /// window, then — if that freed fewer than `target` entries or
+    /// `target_bytes` bytes — the oldest entries by insertion until both
+    /// are met. Under memory pressure we favor keeping recently-inserted
+    /// entries over serve-stale candidates, as before; freeing a batch
+    /// keeps the scan amortised. Returns the number evicted.
+    fn make_room(
+        &mut self,
+        target: usize,
+        target_bytes: usize,
+        stale_window: u32,
+        now: u32,
+    ) -> usize {
+        let bytes_before = self.bytes;
         let mut freed = self.retain(|i| !i.entry.is_past_stale_window_at(stale_window, now));
         let need = target.saturating_sub(freed).min(self.len);
-        if need == 0 {
+        let need_bytes = target_bytes.saturating_sub(bytes_before - self.bytes);
+        if need == 0 && need_bytes == 0 {
             return freed;
         }
-        let mut ages: Vec<u32> = self
+        // Oldest first; take entries until both the count and the byte
+        // target are met.
+        let mut ages: Vec<(u32, usize)> = self
             .map
             .values()
             .flat_map(Slot::items)
-            .map(|i| i.entry.inserted_at)
+            .map(|i| (i.entry.inserted_at, i.bytes()))
             .collect();
-        let cutoff = *ages.select_nth_unstable(need - 1).1;
-        // Everything older than the cutoff goes, plus enough entries from
-        // the cutoff second itself to make exactly `need`.
-        let older = ages.iter().filter(|&&t| t < cutoff).count();
-        let mut at_cutoff = need - older;
+        ages.sort_unstable_by_key(|&(t, _)| t);
+        let (mut take, mut take_bytes) = (0, 0);
+        for &(_, b) in &ages {
+            if take >= need && take_bytes >= need_bytes {
+                break;
+            }
+            take += 1;
+            take_bytes += b;
+        }
+        if take == 0 {
+            return freed;
+        }
+        let cutoff = ages[take - 1].0;
+        // Everything older than the cutoff goes. Entries from the cutoff
+        // second itself go, in map order, until both targets are actually
+        // met: their sizes differ from the ones summed above, so a fixed
+        // count could free too few bytes.
+        let older = ages.partition_point(|&(t, _)| t < cutoff);
+        let older_bytes: usize = ages[..older].iter().map(|&(_, b)| b).sum();
+        let (mut removed, mut removed_bytes) = (older, older_bytes);
         freed += self.retain(|i| {
             let t = i.entry.inserted_at;
             if t < cutoff {
                 false
-            } else if t == cutoff && at_cutoff > 0 {
-                at_cutoff -= 1;
+            } else if t == cutoff && (removed < need || removed_bytes < need_bytes) {
+                removed += 1;
+                removed_bytes += i.bytes();
                 false
             } else {
                 true
@@ -273,8 +345,30 @@ impl ShardMap {
 }
 
 impl FastCacheStore {
+    /// A cache with the default byte budget ([`DEFAULT_MAX_BYTES`]).
+    #[cfg(test)]
     pub fn new(max_entries: usize, min_ttl: u32, max_ttl: u32, negative_ttl: u32) -> Self {
+        Self::with_limits(
+            max_entries,
+            DEFAULT_MAX_BYTES,
+            min_ttl,
+            max_ttl,
+            negative_ttl,
+        )
+    }
+
+    /// A cache bounded both by entry count and by total bytes
+    /// ([`CacheEntry::approx_bytes`]); whichever limit is hit first evicts.
+    pub fn with_limits(
+        max_entries: usize,
+        max_bytes: usize,
+        min_ttl: u32,
+        max_ttl: u32,
+        negative_ttl: u32,
+    ) -> Self {
         let max_per_shard = max_entries / NUM_SHARDS + 1;
+        let max_bytes_per_shard = max_bytes / NUM_SHARDS + 1;
+        let max_entry_bytes = max_bytes_per_shard / EVICT_DIVISOR;
         let shards = (0..NUM_SHARDS)
             .map(|_| Shard {
                 map: RwLock::new(ShardMap::with_capacity(max_per_shard / 4)),
@@ -291,6 +385,9 @@ impl FastCacheStore {
                     seed: HashSeed::random(),
                     max_entries,
                     max_per_shard,
+                    max_bytes,
+                    max_bytes_per_shard,
+                    max_entry_bytes,
                     min_ttl,
                     max_ttl,
                     negative_ttl,
@@ -449,17 +546,46 @@ impl FastCacheStore {
             return; // signatures already expired: nothing worth caching
         }
 
+        // The entry, plus what the map holds for it: the key's name and a
+        // fixed share for the hash bucket and the Arc header.
+        let bytes =
+            entry.approx_bytes() + crate::cache::entry::name_heap(&key.name) + PER_ENTRY_OVERHEAD;
+        if bytes > cfg.max_entry_bytes {
+            // Too big to cache without crowding out a slice of its shard:
+            // served to the client, never stored.
+            tracing::debug!(name = %key.name, rtype = %key.rtype, bytes, "Answer too large to cache");
+            return;
+        }
+
+        // Fits: max_entry_bytes is a slice of one shard's budget.
+        entry.charged_bytes = u32::try_from(bytes).unwrap_or(u32::MAX);
+
         let hash = self.hash_parts(&key.name, key.rtype, key.rclass);
         let shard = self.shard(hash);
         let entry = Arc::new(entry);
         let mut evicted = 0;
         {
             let mut map = shard.map.write();
-            if map.len >= cfg.max_per_shard
-                && map.get(hash, &key.name, key.rtype, key.rclass).is_none()
-            {
-                let target = cfg.max_per_shard / EVICT_DIVISOR + 1;
-                evicted = map.make_room(target, self.stale_window(), clock::now_secs());
+            let existing = map
+                .get_item(hash, &key.name, key.rtype, key.rclass)
+                .map(Item::bytes);
+            let replaced = existing.unwrap_or(0);
+            let over_count = existing.is_none() && map.len >= cfg.max_per_shard;
+            let over_bytes = map.bytes - replaced + bytes > cfg.max_bytes_per_shard;
+            if over_count || over_bytes {
+                let target = if over_count {
+                    cfg.max_per_shard / EVICT_DIVISOR + 1
+                } else {
+                    0
+                };
+                let target_bytes = if over_bytes {
+                    (map.bytes - replaced + bytes - cfg.max_bytes_per_shard)
+                        .max(cfg.max_bytes_per_shard / EVICT_DIVISOR)
+                } else {
+                    0
+                };
+                evicted =
+                    map.make_room(target, target_bytes, self.stale_window(), clock::now_secs());
             }
             map.insert(hash, key, entry);
         }
@@ -495,13 +621,19 @@ impl FastCacheStore {
         let mut stats = super::store::CacheStats {
             entries: 0,
             max_entries: self.inner.cfg.max_entries,
+            bytes: 0,
+            max_bytes: self.inner.cfg.max_bytes,
             hits: 0,
             misses: 0,
             insertions: 0,
             evictions: 0,
         };
         for shard in self.inner.shards.iter() {
-            stats.entries += shard.map.read().len;
+            {
+                let map = shard.map.read();
+                stats.entries += map.len;
+                stats.bytes += map.bytes;
+            }
             stats.hits += shard.hits.load(Ordering::Relaxed);
             stats.misses += shard.misses.load(Ordering::Relaxed);
             stats.insertions += shard.insertions.load(Ordering::Relaxed);
@@ -910,7 +1042,7 @@ mod tests {
         }
         assert_eq!(map.len, 10);
         // Target 2, but all 3 dead entries go and no fresh one does.
-        assert_eq!(map.make_room(2, 0, clock::now_secs()), 3);
+        assert_eq!(map.make_room(2, 0, 0, clock::now_secs()), 3);
         assert_eq!(map.len, 7);
         assert!(
             map.map
@@ -928,7 +1060,7 @@ mod tests {
             map.insert(h, k, e);
         }
         // Stale window keeps everything; the 3 oldest (n9, n8, n7) go.
-        assert_eq!(map.make_room(3, 3600, clock::now_secs()), 3);
+        assert_eq!(map.make_room(3, 0, 3600, clock::now_secs()), 3);
         let mut left: Vec<String> = map
             .map
             .values()
@@ -950,7 +1082,7 @@ mod tests {
             let (h, k, e) = item(&format!("t{i}.example"), 50, 86400);
             map.insert(h, k, e);
         }
-        assert_eq!(map.make_room(4, 0, clock::now_secs()), 4);
+        assert_eq!(map.make_room(4, 0, 0, clock::now_secs()), 4);
         assert_eq!(map.len, 6);
     }
 
@@ -989,5 +1121,153 @@ mod tests {
         assert_eq!(map.retain(|i| i.key.name.to_string().starts_with("one")), 1);
         assert_eq!(map.len, 1);
         assert_eq!(map.map.len(), 1);
+    }
+
+    /// An answer of `n` TXT records of 255 bytes each (~800 B per record
+    /// in the estimate).
+    fn big_entry(name: &str, n: usize) -> CacheEntry {
+        let rr = ResourceRecord {
+            name: DnsName::from_str(name).unwrap(),
+            rtype: RecordType::TXT,
+            rclass: RecordClass::IN,
+            ttl: 3600,
+            rdata: RData::TXT(vec![vec![b'x'; 255]]),
+        };
+        CacheEntry::new(
+            vec![rr; n],
+            vec![],
+            vec![],
+            3600,
+            false,
+            crate::protocol::rcode::Rcode::NoError,
+        )
+    }
+
+    /// What the store charges for `entry` under `key`.
+    fn charged(key: &CacheKey, entry: &CacheEntry) -> usize {
+        entry.approx_bytes() + crate::cache::entry::name_heap(&key.name) + PER_ENTRY_OVERHEAD
+    }
+
+    fn txt_key(name: &str) -> CacheKey {
+        CacheKey::new(
+            DnsName::from_str(name).unwrap(),
+            RecordType::TXT,
+            RecordClass::IN,
+        )
+    }
+
+    /// GHSA-6rjh-4cjj-wrmh: many large answers under a high entry limit
+    /// must stay inside the byte budget.
+    #[test]
+    fn byte_budget_bounds_memory_under_large_answers() {
+        let max_bytes = NUM_SHARDS * 200_000; // 200 KB per shard
+        let store = FastCacheStore::with_limits(1_000_000, max_bytes, 60, 86400, 300);
+        let per_entry = charged(&txt_key("n0.example"), &big_entry("x.example", 15));
+        assert!(per_entry > 10_000 && per_entry <= 20_000, "{per_entry}");
+        for i in 0..20_000 {
+            store.insert(
+                txt_key(&format!("n{i}.example")),
+                big_entry("x.example", 15),
+            );
+        }
+        let stats = store.stats();
+        assert!(
+            stats.bytes <= max_bytes + NUM_SHARDS,
+            "{} > {max_bytes}",
+            stats.bytes
+        );
+        assert!(stats.evictions > 0);
+        // The count limit alone would have kept all 20,000 (~300 MB).
+        assert!(stats.entries < 20_000);
+    }
+
+    #[test]
+    fn oversized_answer_is_not_cached() {
+        let max_bytes = NUM_SHARDS * 100_000; // max entry ~10 KB
+        let store = FastCacheStore::with_limits(1000, max_bytes, 60, 86400, 300);
+        store.insert(txt_key("big.example"), big_entry("big.example", 40));
+        assert!(store.lookup(&txt_key("big.example")).is_none());
+        assert_eq!(store.stats().bytes, 0);
+        store.insert(txt_key("ok.example"), big_entry("ok.example", 2));
+        assert!(store.lookup(&txt_key("ok.example")).is_some());
+    }
+
+    #[test]
+    fn byte_accounting_tracks_replace_flush_and_expiry() {
+        let store = FastCacheStore::new(1000, 0, 86400, 300);
+        store.insert(txt_key("a.example"), big_entry("a.example", 2));
+        let two = store.stats().bytes;
+        let key = txt_key("a.example");
+        assert_eq!(two, charged(&key, &big_entry("a.example", 2)));
+        // Replacing the same key re-charges, never double-counts.
+        store.insert(txt_key("a.example"), big_entry("a.example", 4));
+        assert_eq!(
+            store.stats().bytes,
+            charged(&key, &big_entry("a.example", 4))
+        );
+        store.insert(txt_key("a.example"), big_entry("a.example", 2));
+        assert_eq!(store.stats().bytes, two);
+
+        let mut expired = big_entry("old.example", 1);
+        expired.original_ttl = 1;
+        expired.backdate(10);
+        store.insert(txt_key("old.example"), expired);
+        store.evict_expired();
+        assert_eq!(store.stats().bytes, two);
+
+        store.flush();
+        assert_eq!(store.stats().bytes, 0);
+    }
+
+    /// Review follow-up: a TXT of many empty strings is tiny on the wire
+    /// but holds a 24-byte Vec header per string; the estimate must count
+    /// that, so such an answer is too big to cache at the default budget.
+    #[test]
+    fn adversarial_txt_is_charged_its_real_size() {
+        let strings = vec![Vec::new(); 65_000];
+        let rr = ResourceRecord {
+            name: DnsName::from_str("evil.example").unwrap(),
+            rtype: RecordType::TXT,
+            rclass: RecordClass::IN,
+            ttl: 3600,
+            rdata: RData::TXT(strings),
+        };
+        let entry = CacheEntry::new(
+            vec![rr],
+            vec![],
+            vec![],
+            3600,
+            false,
+            crate::protocol::rcode::Rcode::NoError,
+        );
+        let headers = 65_000 * std::mem::size_of::<Vec<u8>>();
+        assert!(entry.approx_bytes() >= headers, "{}", entry.approx_bytes());
+
+        let store = FastCacheStore::new(1_000_000, 60, 86400, 300);
+        store.insert(txt_key("evil.example"), entry);
+        assert!(store.lookup(&txt_key("evil.example")).is_none());
+        assert_eq!(store.stats().bytes, 0);
+    }
+
+    /// Review follow-up: with mixed entry sizes inserted over several
+    /// seconds, no insert may leave its shard over its byte budget.
+    #[test]
+    fn mixed_sizes_never_leave_a_shard_over_budget() {
+        let max_bytes = NUM_SHARDS * 200_000;
+        let store = FastCacheStore::with_limits(1_000_000, max_bytes, 60, 86400, 300);
+        let budget = store.inner.cfg.max_bytes_per_shard;
+        for i in 0..150_000u32 {
+            let n = if i % 4 == 0 { 15 } else { 1 };
+            let mut e = big_entry("x.example", n as usize);
+            e.backdate(i % 3);
+            let key = txt_key(&format!("m{i}.example"));
+            let hash = store.hash_parts(&key.name, key.rtype, key.rclass);
+            store.insert(key, e);
+            let shard_bytes = store.shard(hash).map.read().bytes;
+            assert!(
+                shard_bytes <= budget,
+                "insert {i}: {shard_bytes} > {budget}"
+            );
+        }
     }
 }

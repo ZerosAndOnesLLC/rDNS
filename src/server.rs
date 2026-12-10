@@ -63,8 +63,9 @@ pub(crate) async fn serve_until(
     ));
 
     // Initialize cache
-    let cache = CacheStore::new(
+    let cache = CacheStore::with_limits(
         cfg.cache.max_entries,
+        cfg.cache.max_bytes,
         cfg.cache.min_ttl,
         cfg.cache.max_ttl,
         cfg.cache.negative_ttl,

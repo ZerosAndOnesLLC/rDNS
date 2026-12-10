@@ -71,6 +71,7 @@ connection = "postgresql://rdns:password@localhost:5432/rdns"</code></pre>
     <h2><code>[cache]</code></h2>
     <pre><code>[cache]
 max_entries = 1_000_000
+max_bytes = 536_870_912   # 512 MiB budget (min 16 MiB); oldest evicted when either limit is hit; entries over max_bytes/2560 are not cached
 max_ttl = 86400
 min_ttl = 60
 negative_ttl = 300
@@ -136,7 +137,7 @@ rdns_cache_hits_total 982341
 rdns_dnssec_validations_total{status="secure"} 51230
 rdns_dnssec_validations_total{status="bogus"} 12</code></pre>
     <ul>
-      <li><strong>Cache:</strong> <code>rdns_cache_entries</code>, <code>rdns_cache_max_entries</code>, <code>rdns_cache_hits_total</code>, <code>rdns_cache_misses_total</code>, <code>rdns_cache_insertions_total</code>, <code>rdns_cache_evictions_total</code>, and <code>rdns_info{version}</code>.</li>
+      <li><strong>Cache:</strong> <code>rdns_cache_entries</code>, <code>rdns_cache_max_entries</code>, <code>rdns_cache_bytes</code>, <code>rdns_cache_max_bytes</code>, <code>rdns_cache_hits_total</code>, <code>rdns_cache_misses_total</code>, <code>rdns_cache_insertions_total</code>, <code>rdns_cache_evictions_total</code>, and <code>rdns_info{version}</code>.</li>
       <li><strong>Resolver</strong> (resolver and both modes): <code>rdns_resolver_budget_exhausted_total{budget}</code> — client queries that ran out of a per-query budget (<code>upstream_queries</code>, <code>deadline</code>, <code>verifications</code>, <code>nsec3_hashes</code>).</li>
       <li><strong>DNSSEC:</strong> <code>rdns_dnssec_enabled</code>, <code>rdns_dnssec_validations_total{status}</code>, <code>rdns_dnssec_bogus_total{ede}</code>, the <code>rdns_dnssec_validation_seconds</code> histogram, <code>rdns_dnssec_key_cache_entries</code>, <code>rdns_dnssec_key_cache_hits_total</code>, <code>rdns_dnssec_key_cache_misses_total</code>, and <code>rdns_dnssec_forward_zone_bogus_total</code>. See the <a href="{{ '/dnssec/' | relative_url }}">DNSSEC guide</a> for what each one means.</li>
     </ul>

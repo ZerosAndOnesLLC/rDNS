@@ -104,6 +104,14 @@ fn build_metrics(cache: &CacheStore) -> String {
          # TYPE rdns_cache_max_entries gauge\n\
          rdns_cache_max_entries {}\n\
          \n\
+         # HELP rdns_cache_bytes Approximate bytes held by cache entries\n\
+         # TYPE rdns_cache_bytes gauge\n\
+         rdns_cache_bytes {}\n\
+         \n\
+         # HELP rdns_cache_max_bytes Cache byte budget\n\
+         # TYPE rdns_cache_max_bytes gauge\n\
+         rdns_cache_max_bytes {}\n\
+         \n\
          # HELP rdns_cache_hits_total Total cache hits\n\
          # TYPE rdns_cache_hits_total counter\n\
          rdns_cache_hits_total {}\n\
@@ -125,6 +133,8 @@ fn build_metrics(cache: &CacheStore) -> String {
          rdns_info{{version=\"{}\"}} 1\n",
         stats.entries,
         stats.max_entries,
+        stats.bytes,
+        stats.max_bytes,
         stats.hits,
         stats.misses,
         stats.insertions,

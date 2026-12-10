@@ -160,6 +160,8 @@ impl ControlServer {
         format!(
             "cache.entries={}\n\
              cache.max_entries={}\n\
+             cache.bytes={}\n\
+             cache.max_bytes={}\n\
              cache.hits={}\n\
              cache.misses={}\n\
              cache.insertions={}\n\
@@ -168,6 +170,8 @@ impl ControlServer {
              OK",
             stats.entries,
             stats.max_entries,
+            stats.bytes,
+            stats.max_bytes,
             stats.hits,
             stats.misses,
             stats.insertions,
@@ -208,6 +212,8 @@ impl ControlServer {
             cache: CacheSnapshot {
                 entries: cache.entries as u64,
                 max_entries: cache.max_entries as u64,
+                bytes: cache.bytes as u64,
+                max_bytes: cache.max_bytes as u64,
                 hits: cache.hits,
                 misses: cache.misses,
                 insertions: cache.insertions,
@@ -419,6 +425,8 @@ struct StatsSnapshot {
 struct CacheSnapshot {
     entries: u64,
     max_entries: u64,
+    bytes: u64,
+    max_bytes: u64,
     hits: u64,
     misses: u64,
     insertions: u64,

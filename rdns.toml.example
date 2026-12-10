@@ -22,6 +22,13 @@ tcp = ["0.0.0.0:53", "[::]:53"]
 
 [cache]
 max_entries = 1_000_000
+# Total memory budget for cached answers, in bytes. Each entry is charged
+# its estimated in-memory size (roughly 3x its wire size plus ~150 bytes
+# per record). Oldest entries are evicted when either this or max_entries
+# is reached. An entry estimated above max_bytes / 2560 is not cached
+# (~200 KiB at the default, i.e. answers up to roughly 60 KB of wire).
+# Minimum 16 MiB.
+max_bytes = 536_870_912     # 512 MiB
 max_ttl = 86400
 min_ttl = 60
 negative_ttl = 300
