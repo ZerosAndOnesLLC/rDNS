@@ -151,6 +151,10 @@ impl Default for RpzEngine {
     }
 }
 
+/// Most CNAME hops [`RpzEngine::check_chain`] follows (the resolver's own
+/// chain limit); data past it is still caught by the owner check.
+const MAX_CHAIN_HOPS: usize = 16;
+
 impl RpzEngine {
     pub fn new() -> Self {
         Self {
@@ -318,27 +322,46 @@ impl RpzEngine {
 
     /// Apply QNAME policy to the other names an answer leads to (RPZ: a
     /// QNAME trigger matches any name in the CNAME / DNAME chain, not just
-    /// the query name). Checks, in order, every name on the chain the
-    /// resolver itself follows ([`chain_names`], DNAME-aware), then the
-    /// owner of every other answer record, so data for a listed name is
-    /// never served whatever the chain records claim. Returns the action of
-    /// the first listed name, counted and logged against the query name.
+    /// the query name). Checks every name on the chain the resolver itself
+    /// follows (DNAME-aware, see [`chain_names`]), including a final target
+    /// with no data of the queried type, then the owner of every other
+    /// answer record, so data for a listed name is never served whatever the
+    /// chain records claim. Returns the action of the first listed name,
+    /// counted and logged against the query name.
     ///
-    /// `None` when no rules are loaded, when every answer record is owned
-    /// by the query name, when nothing matches, or when `qname` itself is
-    /// PASSTHRU (exempt: its answer is never rewritten). A PASSTHRU name
-    /// later in the chain also ends the check. The caller has already
-    /// checked `qname` itself.
+    /// Not checked: the query name itself (the caller has), and the owners
+    /// of DNAMEs and their RRSIGs — a DNAME's owner sits above the names
+    /// the answer is for. For an explicit CNAME query the chain is not
+    /// followed: the answer is the alias record, no data of the target.
+    ///
+    /// `None` when no rules are loaded, when nothing matches, or when
+    /// `qname` itself is PASSTHRU (exempt: its answer is never rewritten).
+    /// A PASSTHRU name later in the chain also ends the check.
+    ///
+    /// Cost on a cache hit: nothing beyond one scan of the answer unless
+    /// rules are loaded and the answer has an alias or another owner; then
+    /// one rule lookup per distinct name, allocation-free for CNAME chains.
     ///
     /// [`chain_names`]: crate::resolver::recursive::chain_names
     pub fn check_chain(
         &self,
         qname: &DnsName,
+        qtype: crate::protocol::record::RecordType,
         answers: &[crate::protocol::record::ResourceRecord],
     ) -> Option<PolicyAction> {
         use crate::protocol::record::RecordType;
         let state = self.inner.load();
-        if state.rule_count() == 0 || answers.iter().all(|rr| rr.name == *qname) {
+        if state.rule_count() == 0 {
+            return None;
+        }
+        let follow = qtype != RecordType::CNAME;
+        let mut has_dname = false;
+        let mut leads_elsewhere = false;
+        for rr in answers {
+            has_dname |= rr.rtype == RecordType::DNAME;
+            leads_elsewhere |= rr.name != *qname || (follow && rr.rtype == RecordType::CNAME);
+        }
+        if !leads_elsewhere {
             return None;
         }
         if state
@@ -347,22 +370,72 @@ impl RpzEngine {
         {
             return None;
         }
-        let (chain, _) = crate::resolver::recursive::chain_names(answers, qname);
-        // A DNAME's owner sits above the query name; it is not a name the
-        // answer is for, so it is not checked.
-        let owners = answers
-            .iter()
-            .filter(|rr| rr.rtype != RecordType::DNAME && rr.name != *qname)
-            .map(|rr| &rr.name);
-        for name in chain.iter().skip(1).chain(owners) {
-            if let Some(entry) = state.lookup(name) {
-                entry.counter.fetch_add(1, Ordering::Relaxed);
-                tracing::debug!(%qname, matched = %name, "RPZ match on answer chain");
-                self.notify(qname, &entry.action, &entry.zone_name);
-                return Some(entry.action.clone());
+
+        // DNAMEs are rare: follow them exactly as the resolver does (this
+        // allocates). Plain CNAME chains are walked by reference.
+        let dname_walk = has_dname.then(|| crate::resolver::recursive::chain_names(answers, qname));
+        let dname_owners: &[DnsName] = dname_walk.as_ref().map_or(&[], |(_, o)| o.as_slice());
+        let mut seen: Vec<&DnsName> = Vec::new();
+        let check = |name: &DnsName| state.lookup(name).map(|e| (e, name.clone()));
+
+        let mut found = None;
+        if follow {
+            match &dname_walk {
+                Some((chain, _)) => {
+                    for name in chain.iter().skip(1) {
+                        if let Some(hit) = check(name) {
+                            found = Some(hit);
+                            break;
+                        }
+                    }
+                }
+                None => {
+                    let mut cur = qname;
+                    for _ in 0..MAX_CHAIN_HOPS {
+                        let Some(target) = answers.iter().find_map(|rr| match &rr.rdata {
+                            RData::CNAME(t) if rr.rtype == RecordType::CNAME && rr.name == *cur => {
+                                Some(t)
+                            }
+                            _ => None,
+                        }) else {
+                            break;
+                        };
+                        if target == qname || seen.contains(&target) {
+                            break; // a loop
+                        }
+                        if let Some(hit) = check(target) {
+                            found = Some(hit);
+                            break;
+                        }
+                        seen.push(target);
+                        cur = target;
+                    }
+                }
             }
         }
-        None
+        if found.is_none() {
+            let mut prev: Option<&DnsName> = None;
+            for rr in answers {
+                let name = &rr.name;
+                // Records of one RRset are adjacent: look each owner up once.
+                if name == qname || prev == Some(name) {
+                    continue;
+                }
+                prev = Some(name);
+                if seen.contains(&name) || dname_owners.contains(name) {
+                    continue;
+                }
+                if let Some(hit) = check(name) {
+                    found = Some(hit);
+                    break;
+                }
+            }
+        }
+        let (entry, matched) = found?;
+        entry.counter.fetch_add(1, Ordering::Relaxed);
+        tracing::debug!(%qname, %matched, "RPZ match on answer chain");
+        self.notify(qname, &entry.action, &entry.zone_name);
+        Some(entry.action.clone())
     }
 
     fn notify(&self, qname: &DnsName, action: &PolicyAction, zone: &Arc<str>) {
@@ -906,7 +979,7 @@ safe.tracking.com CNAME rpz-passthru.
 
         let direct = [cname("alias.test", "blocked.test"), a("blocked.test")];
         assert_eq!(
-            engine.check_chain(&n("alias.test"), &direct),
+            engine.check_chain(&n("alias.test"), A, &direct),
             Some(PolicyAction::NxDomain)
         );
 
@@ -916,22 +989,122 @@ safe.tracking.com CNAME rpz-passthru.
             a("x.ads.test"),
         ];
         assert_eq!(
-            engine.check_chain(&n("a.test"), &deep),
+            engine.check_chain(&n("a.test"), A, &deep),
             Some(PolicyAction::NoData)
         );
 
         // Unlisted chain, no CNAME at all, and a loop: no action.
         let clean = [cname("c.test", "d.test"), a("d.test")];
-        assert_eq!(engine.check_chain(&n("c.test"), &clean), None);
+        assert_eq!(engine.check_chain(&n("c.test"), A, &clean), None);
         assert_eq!(
-            engine.check_chain(&n("blocked.test"), &[a("blocked.test")]),
+            engine.check_chain(&n("blocked.test"), A, &[a("blocked.test")]),
             None
         );
         let looped = [cname("l1.test", "l2.test"), cname("l2.test", "l1.test")];
-        assert_eq!(engine.check_chain(&n("l1.test"), &looped), None);
+        assert_eq!(engine.check_chain(&n("l1.test"), A, &looped), None);
 
         // A PASSTHRU query name exempts its whole answer.
         let exempt = [cname("ok.test", "blocked.test"), a("blocked.test")];
-        assert_eq!(engine.check_chain(&n("ok.test"), &exempt), None);
+        assert_eq!(engine.check_chain(&n("ok.test"), A, &exempt), None);
+    }
+
+    const A: crate::protocol::record::RecordType = crate::protocol::record::RecordType::A;
+
+    fn rr(owner: &str, rtype: u16, rdata: RData) -> crate::protocol::record::ResourceRecord {
+        crate::protocol::record::ResourceRecord {
+            name: n(owner),
+            rtype: crate::protocol::record::RecordType::from(rtype),
+            rclass: crate::protocol::record::RecordClass::IN,
+            ttl: 300,
+            rdata,
+        }
+    }
+
+    fn engine_with(rules: &str) -> RpzEngine {
+        let engine = RpzEngine::new();
+        engine.load_zone_str(rules, &n("rpz.local")).unwrap();
+        engine
+    }
+
+    /// Second review: an exact rule on a DNAME's owner must not apply to
+    /// names below it, whether or not the DNAME's RRSIG is in the answer
+    /// (cached signed data keeps it; the fresh non-DO path strips it).
+    #[test]
+    fn dname_owner_is_not_checked_even_with_its_rrsig() {
+        let engine = engine_with("d.example.test CNAME .\n");
+        let unsigned = vec![
+            rr("d.example.test", 39, RData::DNAME(n("tgt.example.test"))),
+            cname("x.d.example.test", "x.tgt.example.test"),
+            a("x.tgt.example.test"),
+        ];
+        let mut signed = unsigned.clone();
+        signed.insert(
+            1,
+            rr(
+                "d.example.test",
+                46,
+                RData::Raw {
+                    type_code: 46,
+                    data: vec![0, 39, 8, 3],
+                },
+            ),
+        );
+        assert_eq!(
+            engine.check_chain(&n("x.d.example.test"), A, &unsigned),
+            None
+        );
+        assert_eq!(engine.check_chain(&n("x.d.example.test"), A, &signed), None);
+    }
+
+    /// Second review: a chain that reaches a listed name with no data of
+    /// the queried type still gets that name's action, like asking for the
+    /// listed name directly would. An explicit CNAME query does not: its
+    /// answer is the alias record, and no data of the target is served.
+    #[test]
+    fn chain_end_without_data_gets_the_action() {
+        let engine = engine_with("blocked.test A 192.0.2.53\n");
+        let nodata = vec![cname("alias.test", "blocked.test")];
+        let aaaa = crate::protocol::record::RecordType::AAAA;
+        let cname_q = crate::protocol::record::RecordType::CNAME;
+        assert_eq!(
+            engine.check_chain(&n("alias.test"), aaaa, &nodata),
+            Some(PolicyAction::RedirectA(std::net::Ipv4Addr::new(
+                192, 0, 2, 53
+            )))
+        );
+        assert_eq!(engine.check_chain(&n("alias.test"), cname_q, &nodata), None);
+    }
+
+    /// The owner check alone: a listed name's data served off the chain
+    /// (a record the chain doesn't reach) is still caught.
+    #[test]
+    fn listed_owner_off_the_chain_is_caught() {
+        let engine = engine_with("blocked.test CNAME .\n");
+        let stray = vec![
+            cname("alias.test", "other.test"),
+            a("other.test"),
+            a("blocked.test"),
+        ];
+        assert_eq!(
+            engine.check_chain(&n("alias.test"), A, &stray),
+            Some(PolicyAction::NxDomain)
+        );
+    }
+
+    /// The chain walk alone: a CNAME chain to a listed name whose data is
+    /// owned by a later, unlisted alias target is caught at the listed hop.
+    #[test]
+    fn listed_name_mid_chain_is_caught() {
+        let engine = engine_with("mid.test CNAME .\n");
+        // alias -> mid -> end; only "end" owns data, "mid" owns the CNAME.
+        let chain = vec![
+            cname("alias.test", "mid.test"),
+            cname("mid.test", "end.test"),
+            a("end.test"),
+        ];
+        assert_eq!(
+            engine.check_chain(&n("alias.test"), A, &chain),
+            Some(PolicyAction::NxDomain)
+        );
     }
 }

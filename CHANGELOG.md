@@ -45,15 +45,17 @@ All notable changes to rDNS are documented in this file. The format is based on
   In 1.20.0 and earlier, RPZ policy was checked only against the query
   name, so a blocked name was answered normally when reached through a
   CNAME from a name that wasn't listed (`alias.example CNAME
-  blocked.example`). QNAME policy now applies to every name in the answer's
-  CNAME / DNAME chain (followed the same way the resolver follows it) and
-  to the owner of every record served, on cache hits, fresh resolutions
-  and DNS64 answers. When one matches, its action is applied to the whole
-  response (NXDOMAIN, NODATA, redirect or drop) and the block event is
-  logged against the query name. A PASSTHRU rule on the query name exempts
-  its answer; a PASSTHRU name later in the chain ends the check there. An
-  explicit CNAME query still returns the alias record, since no data of
-  the target is served.
+  blocked.example`), or a DNAME with a decoy CNAME. QNAME policy now
+  applies to every name in the answer's CNAME / DNAME chain (followed the
+  same way the resolver follows it, including a final name with no data of
+  the queried type) and to the owner of every record served, on cache hits,
+  fresh resolutions and DNS64 answers. When one matches, its action is
+  applied to the whole response (NXDOMAIN, NODATA, redirect or drop) and
+  the block event is logged against the query name. Not checked: the
+  owners of DNAMEs (they sit above the names the answer is for), and the
+  target of an explicit CNAME query, whose answer is the alias record. A
+  PASSTHRU rule on the query name exempts its answer; a PASSTHRU name later
+  in the chain ends the check there.
 
 ### Added
 - `cache.max_bytes` setting, plus `rdns_cache_bytes` / `rdns_cache_max_bytes`

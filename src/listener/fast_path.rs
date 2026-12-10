@@ -180,7 +180,7 @@ pub(crate) fn rpz_chain_response(
     answers: &[crate::protocol::record::ResourceRecord],
     client_edns: Option<&EdnsOpt>,
 ) -> Option<Vec<u8>> {
-    let action = rpz.check_chain(&fq.name, answers)?;
+    let action = rpz.check_chain(&fq.name, fq.qtype, answers)?;
     if action == crate::rpz::policy::PolicyAction::Drop {
         return Some(Vec::new());
     }

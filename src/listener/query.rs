@@ -1791,4 +1791,44 @@ mod rpz_cname_chain_tests {
         assert_eq!(m.answers.len(), 1);
         assert_eq!(m.answers[0].rtype, RecordType::CNAME);
     }
+
+    /// Second review: an exact rule on a DNAME's owner gives the same
+    /// answer for a name below it — fresh or cached, with or without DO —
+    /// and doesn't block it (signed data keeps the DNAME's RRSIG).
+    #[tokio::test]
+    async fn exact_rule_on_dname_owner_is_consistent_and_not_applied() {
+        let mut b = crate::dnssec::lab::LabBuilder::new();
+        b.zone("test");
+        b.zone("example.test")
+            .dname("d.example.test", "tgt.example.test")
+            .a("x.tgt.example.test", 8);
+        let lab = b.build().await;
+        let rpz = rpz_blocking("d.example.test CNAME .\n");
+        for dnssec_ok in [false, true] {
+            let cache = CacheStore::new(1000, 0, 86_400, 300);
+            let r = lab.resolver_with_cache(cache.clone());
+            for pass in ["fresh", "cached"] {
+                let mut q = build_query(
+                    9,
+                    &n("x.d.example.test"),
+                    RecordType::A,
+                    QueryFlags {
+                        rd: true,
+                        dnssec_ok,
+                        cd: false,
+                    },
+                );
+                if !dnssec_ok {
+                    q.edns = None;
+                }
+                let m = ask(&q.encode(), &cache, &r, &rpz).await;
+                assert_eq!(m.header.rcode, Rcode::NoError, "do={dnssec_ok} {pass}");
+                assert!(
+                    m.answers.iter().any(|rr| rr.rtype == RecordType::A),
+                    "do={dnssec_ok} {pass}: {:?}",
+                    m.answers
+                );
+            }
+        }
+    }
 }
