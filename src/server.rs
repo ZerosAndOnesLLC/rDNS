@@ -30,7 +30,32 @@ pub(crate) fn recursion_acl(allow_recursion: &[String]) -> anyhow::Result<Recurs
     }
 }
 
+/// Run the server as the `rdns` daemon: until SIGINT / SIGTERM, with the
+/// SIGHUP RPZ reload, PID file, privilege drop and sandbox.
 pub async fn run(cfg: Config) -> anyhow::Result<()> {
+    serve_until(cfg, Hardening::Daemon, shutdown_signal()).await
+}
+
+/// Process-wide steps [`serve_until`] takes around the listeners.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Hardening {
+    /// The `rdns` daemon: SIGHUP handler, PID file, privilege drop, sandbox.
+    Daemon,
+    /// Inside another process (tests): none of those, which would outlive
+    /// the server and change the whole process (signal dispositions,
+    /// uid/gid, Capsicum / seccomp).
+    #[cfg(test)]
+    InProcess,
+}
+
+/// Start every listener and service from `cfg`, then serve until
+/// `shutdown` completes.
+pub(crate) async fn serve_until(
+    cfg: Config,
+    hardening: Hardening,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> anyhow::Result<()> {
+    let daemon = hardening == Hardening::Daemon;
     // Install EDNS runtime before any listener or resolver starts — they
     // read it lazily and the first read wins forever.
     crate::protocol::edns::install_runtime(crate::protocol::edns::EdnsRuntime::from_config(
@@ -270,7 +295,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
 
     // SIGHUP handler: rebuild RPZ state from disk without restarting.
     #[cfg(unix)]
-    {
+    if daemon {
         use tokio::signal::unix::{SignalKind, signal};
         let rpz_for_sighup = rpz_engine_arc.clone();
         if let Ok(mut hup) = signal(SignalKind::hangup()) {
@@ -298,31 +323,36 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         info!(addr = %cfg.metrics.address, "Prometheus metrics endpoint started");
     }
 
-    // Write PID file
-    crate::security::privilege::write_pidfile(&cfg.server.pidfile)?;
+    if daemon {
+        // Write PID file
+        crate::security::privilege::write_pidfile(&cfg.server.pidfile)?;
 
-    // Drop privileges after all ports are bound
-    // When running as root, failure is fatal to avoid running the server with full privileges
-    if let Err(e) = crate::security::privilege::drop_privileges(&cfg.server.user, &cfg.server.group)
-    {
-        #[cfg(unix)]
-        if nix::unistd::Uid::effective().is_root() {
-            anyhow::bail!("Running as root but failed to drop privileges: {}", e);
+        // Drop privileges after all ports are bound
+        // When running as root, failure is fatal to avoid running the server with full privileges
+        if let Err(e) =
+            crate::security::privilege::drop_privileges(&cfg.server.user, &cfg.server.group)
+        {
+            #[cfg(unix)]
+            if nix::unistd::Uid::effective().is_root() {
+                anyhow::bail!("Running as root but failed to drop privileges: {}", e);
+            }
+            tracing::warn!(error = %e, "Could not drop privileges (not running as root)");
         }
-        tracing::warn!(error = %e, "Could not drop privileges (not running as root)");
-    }
 
-    // Enter platform sandbox — fatal when explicitly enabled
-    if cfg.security.sandbox {
-        crate::security::sandbox::enter_sandbox()?;
+        // Enter platform sandbox — fatal when explicitly enabled
+        if cfg.security.sandbox {
+            crate::security::sandbox::enter_sandbox()?;
+        }
     }
 
     info!("rDNS ready");
 
-    shutdown_signal().await;
+    shutdown.await;
     info!("Shutting down");
 
-    crate::security::privilege::remove_pidfile(&cfg.server.pidfile);
+    if daemon {
+        crate::security::privilege::remove_pidfile(&cfg.server.pidfile);
+    }
 
     for handle in handles {
         handle.abort();
@@ -441,25 +471,46 @@ mod run_acl_tests {
         .encode()
     }
 
-    /// GHSA-7x96-93m8-j7wp: the server as started by `run` builds its
-    /// recursion ACL from the config and applies it on UDP and TCP — a
-    /// loopback client is REFUSED when the ACL lists only 10.0.0.0/8.
+    /// A temp directory removed when the test ends, pass or fail.
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A port free on 127.0.0.1 for both UDP and TCP right now.
+    fn free_udp_tcp_port() -> u16 {
+        for _ in 0..100 {
+            let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let port = udp.local_addr().unwrap().port();
+            if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                return port;
+            }
+        }
+        panic!("no port free for both UDP and TCP");
+    }
+
+    /// GHSA-7x96-93m8-j7wp: the server as started from the config builds
+    /// its recursion ACL from it and applies it on UDP and TCP — a loopback
+    /// client is REFUSED when the ACL lists only 10.0.0.0/8. Runs the real
+    /// startup path in-process, without the daemon-only steps (signal
+    /// handlers, privilege drop, sandbox, PID file).
     #[tokio::test]
     async fn run_applies_configured_acl() {
-        let dir = std::env::temp_dir().join(format!("rdns-run-acl-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "rdns-run-acl-{}-{}",
+            std::process::id(),
+            line!()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
         // A forwarder that never answers: nothing may need it.
         let blackhole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = free_udp_tcp_port();
         let toml = format!(
             r#"
 [server]
 mode = "resolver"
-pidfile = "{dir}/rdns.pid"
 [listeners]
 udp = ["127.0.0.1:{port}"]
 tcp = ["127.0.0.1:{port}"]
@@ -468,15 +519,21 @@ forwarders = ["{fwd}"]
 [control]
 socket = "{dir}/control.sock"
 [security]
-sandbox = false
 rate_limit = 0
 allow_recursion = ["10.0.0.0/8"]
 "#,
-            dir = dir.display(),
+            dir = dir.0.display(),
             fwd = blackhole.local_addr().unwrap(),
         );
         let cfg = crate::config::Config::parse(&toml).unwrap();
-        let server = tokio::spawn(super::run(cfg));
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(super::serve_until(
+            cfg,
+            super::Hardening::InProcess,
+            async move {
+                let _ = stopped.await;
+            },
+        ));
 
         // UDP, retried until the listener is up.
         let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -487,14 +544,16 @@ allow_recursion = ["10.0.0.0/8"]
                 .await
                 .unwrap();
             let mut buf = [0u8; 512];
-            if let Ok(Ok((n, _))) =
+            if let Ok(Ok((n, from))) =
                 tokio::time::timeout(Duration::from_millis(100), client.recv_from(&mut buf)).await
             {
+                assert_eq!(from.port(), port, "reply from our listener");
                 udp_reply = Some(Message::decode(&buf[..n]).unwrap());
                 break;
             }
         }
         let m = udp_reply.expect("UDP listener answered");
+        assert_eq!(m.header.id, 1);
         assert_eq!(m.header.rcode, Rcode::Refused, "UDP");
 
         // TCP.
@@ -511,13 +570,16 @@ allow_recursion = ["10.0.0.0/8"]
             .unwrap() as usize;
         let mut buf = vec![0u8; len];
         stream.read_exact(&mut buf).await.unwrap();
-        assert_eq!(
-            Message::decode(&buf).unwrap().header.rcode,
-            Rcode::Refused,
-            "TCP"
-        );
+        let m = Message::decode(&buf).unwrap();
+        assert_eq!(m.header.id, 2);
+        assert_eq!(m.header.rcode, Rcode::Refused, "TCP");
 
-        server.abort();
-        let _ = std::fs::remove_dir_all(&dir);
+        // Clean shutdown through the same path the daemon uses.
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server stopped")
+            .unwrap()
+            .unwrap();
     }
 }
