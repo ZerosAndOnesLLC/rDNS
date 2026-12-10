@@ -157,7 +157,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     }
 
     // Create recursion ACL
-    let acl = RecursionAcl::from_cidrs(&cfg.security.allow_recursion);
+    let acl = RecursionAcl::parse(&cfg.security.allow_recursion)?;
     if acl.is_configured() {
         info!(
             entries = cfg.security.allow_recursion.len(),

@@ -572,7 +572,7 @@ mod tests {
             auth: None,
             rpz: RpzEngine::new(),
             rate_limiter: RateLimiter::new(0),
-            acl: RecursionAcl::from_cidrs(&[]),
+            acl: RecursionAcl::default(),
             inflight: Arc::new(Semaphore::new(8)),
             rrl: ResponseRateLimiter::new(0),
         });

@@ -104,7 +104,7 @@ format = "json"     # json | text</code></pre>
     <pre><code>[security]
 sandbox = true       # Capsicum on FreeBSD; NO_NEW_PRIVS on Linux
 rate_limit = 1000    # max QPS per source IP
-allow_recursion = ["127.0.0.0/8", "::1/128", "10.0.0.0/8"]   # empty = anyone (open resolver)</code></pre>
+allow_recursion = ["127.0.0.0/8", "::1/128", "10.0.0.0/8"]   # addresses, CIDRs or IPv4 addr/netmask; a bad entry is a config error; empty = anyone (open resolver)</code></pre>
 
     <h2><code>[edns]</code></h2>
     <pre><code>[edns]

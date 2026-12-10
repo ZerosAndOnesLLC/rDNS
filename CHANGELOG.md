@@ -6,6 +6,18 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+### Security
+- **Unparseable `security.allow_recursion` entries opened recursion to everyone**
+  ([GHSA-wq5g-mvxf-48gr](https://github.com/ZerosAndOnesLLC/rDNS/security/advisories/GHSA-wq5g-mvxf-48gr)).
+  In 1.20.0 and earlier, ACL entries that did not parse as an address or
+  CIDR were skipped without an error. BIND-style names (`localhost`,
+  `localnets`), dotted netmasks (`10.0.0.0/255.0.0.0`) and comments inside
+  the string (`"10.0.0.0/8 # lan"`) were all skipped, and if no entries
+  were left the empty ACL allowed recursion from any source. Every entry
+  must now parse: a bad entry is a config error at startup and in
+  `--check-config`, and the error names it. IPv4 dotted netmasks are now
+  accepted.
+
 ## [1.20.0] - 2026-12-06
 
 ### Security

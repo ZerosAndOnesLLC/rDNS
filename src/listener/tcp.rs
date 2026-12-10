@@ -169,7 +169,7 @@ mod tests {
             auth: None,
             rpz: RpzEngine::new(),
             rate_limiter: RateLimiter::new(0),
-            acl: RecursionAcl::from_cidrs(&[]),
+            acl: RecursionAcl::default(),
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

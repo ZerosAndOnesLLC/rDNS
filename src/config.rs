@@ -302,7 +302,8 @@ pub struct SecurityConfig {
     #[serde(default = "default_rate_limit")]
     pub rate_limit: u32,
 
-    /// CIDR ranges allowed to make recursive queries.
+    /// CIDR ranges allowed to make recursive queries: addresses, CIDRs, or
+    /// IPv4 address/netmask. Any entry that fails to parse is a config error.
     /// If empty, all sources are allowed (open resolver — not recommended for public-facing servers).
     /// Example: ["127.0.0.0/8", "::1/128", "10.0.0.0/8", "192.168.0.0/16"]
     #[serde(default)]
@@ -498,7 +499,11 @@ impl Config {
 
     /// Parse a config from TOML text.
     pub fn parse(content: &str) -> anyhow::Result<Self> {
-        toml::from_str(content).map_err(|e| anyhow::anyhow!("Failed to parse config: {}", e))
+        let cfg: Self = toml::from_str(content)
+            .map_err(|e| anyhow::anyhow!("Failed to parse config: {}", e))?;
+        // Reject bad ACL entries here so `--check-config` catches them too.
+        crate::security::acl::RecursionAcl::parse(&cfg.security.allow_recursion)?;
+        Ok(cfg)
     }
 }
 
@@ -575,5 +580,15 @@ mod tests {
     fn example_config_loads() {
         let example = include_str!("../rdns.toml.example");
         Config::parse(example).unwrap();
+    }
+
+    #[test]
+    fn bad_allow_recursion_entry_fails_config_parse() {
+        let err = Config::parse(&format!(
+            "{MINIMAL}[security]\nallow_recursion = [\"10.0.0.0/8\", \"localnets\"]\n"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("localnets"), "{err}");
     }
 }
