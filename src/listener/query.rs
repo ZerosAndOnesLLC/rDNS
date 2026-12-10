@@ -303,6 +303,7 @@ pub(crate) async fn handle_query(
 /// its cache first.
 pub(crate) async fn resolve_encoded(
     resolver: &Resolver,
+    rpz: &RpzEngine,
     fq: &FastQuery,
     client_edns: Option<&EdnsOpt>,
 ) -> Vec<u8> {
@@ -310,6 +311,10 @@ pub(crate) async fn resolve_encoded(
     let mut response = resolver
         .resolve(&fq.name, fq.qtype, fq.qclass, client)
         .await;
+    // RPZ on the CNAME chain: the query name was checked before resolving.
+    if let Some(rewritten) = rpz_chain_response(rpz, fq, &response.answers, client_edns) {
+        return rewritten;
+    }
     response.header.id = fq.id;
     response.header.rd = fq.rd;
     // The resolver's OPT carries only options meant for the client (EDE);
@@ -415,11 +420,11 @@ async fn handle_query_inner(
                 // cache fast path: AAAA under DNS64 (a cached NODATA may
                 // need synthesis) and CD at a Bogus entry (cached_answer).
                 if !(qtype == RecordType::AAAA && resolver.dns64_enabled())
-                    && let Some(response) = cached_answer(cache, &fq, client_edns_ref, true)
+                    && let Some(response) = cached_answer(cache, rpz, &fq, client_edns_ref, true)
                 {
                     return response;
                 }
-                return resolve_encoded(resolver, &fq, client_edns_ref).await;
+                return resolve_encoded(resolver, rpz, &fq, client_edns_ref).await;
             } else {
                 // Client wants recursion but is not allowed — return REFUSED
                 return build_refused_fast(id, rd, name, qtype, qclass, client_edns_ref);
@@ -427,7 +432,7 @@ async fn handle_query_inner(
         }
 
         // Direct cache lookup (no resolver mode)
-        if let Some(response) = cached_answer(cache, &fq, client_edns_ref, false) {
+        if let Some(response) = cached_answer(cache, rpz, &fq, client_edns_ref, false) {
             return response;
         }
 
@@ -1480,11 +1485,11 @@ mod perf_path_tests {
                 let fq = parse_query_fast(&wire).unwrap();
                 let client_edns = parse_edns_from_query(&wire);
                 assert!(
-                    cached_answer(&cache, &fq, client_edns.as_ref(), true).is_some(),
+                    cached_answer(&cache, &rpz, &fq, client_edns.as_ref(), true).is_some(),
                     "{name} cached"
                 );
                 let wire_path = handle_query(&wire, &cache, &resolver, &None, &rpz, true).await;
-                let mut resolver_path = resolve_encoded(&r, &fq, client_edns.as_ref()).await;
+                let mut resolver_path = resolve_encoded(&r, &rpz, &fq, client_edns.as_ref()).await;
                 echo_cd(&wire, &mut resolver_path);
 
                 let mut a = Message::decode(&wire_path).unwrap();
@@ -1502,6 +1507,327 @@ mod perf_path_tests {
                 assert_eq!(a.answers, b.answers, "{ctx}");
                 assert_eq!(a.authority, b.authority, "{ctx}");
                 assert_eq!(a.edns, b.edns, "{ctx}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod rpz_cname_chain_tests {
+    //! GHSA-wg8q-mghj-jxj2: RPZ must apply to CNAME targets, not only to
+    //! the query name.
+    use super::*;
+    use crate::cache::entry::{CacheEntry, CacheKey};
+    use crate::protocol::rdata::RData;
+    use crate::protocol::record::ResourceRecord;
+    use crate::resolver::transport::{QueryFlags, build_query};
+    use crate::rpz::RpzEngine;
+
+    fn n(s: &str) -> DnsName {
+        DnsName::from_str(s).unwrap()
+    }
+
+    fn query(name: &str) -> Vec<u8> {
+        let mut q = build_query(
+            0x4242,
+            &n(name),
+            RecordType::A,
+            QueryFlags {
+                rd: true,
+                dnssec_ok: false,
+                cd: false,
+            },
+        );
+        q.edns = None;
+        q.encode()
+    }
+
+    /// Cache `alias.test CNAME blocked.test; blocked.test A 192.0.2.1`.
+    fn cache_with_chain() -> CacheStore {
+        let cache = CacheStore::new(1000, 60, 86400, 300);
+        let answers = vec![
+            ResourceRecord {
+                name: n("alias.test"),
+                rtype: RecordType::CNAME,
+                rclass: RecordClass::IN,
+                ttl: 300,
+                rdata: RData::CNAME(n("blocked.test")),
+            },
+            ResourceRecord {
+                name: n("blocked.test"),
+                rtype: RecordType::A,
+                rclass: RecordClass::IN,
+                ttl: 300,
+                rdata: RData::A(std::net::Ipv4Addr::new(192, 0, 2, 1)),
+            },
+        ];
+        cache.insert(
+            CacheKey::new(n("alias.test"), RecordType::A, RecordClass::IN),
+            CacheEntry::new(answers, vec![], vec![], 300, false, Rcode::NoError),
+        );
+        cache
+    }
+
+    #[tokio::test]
+    async fn cached_cname_to_blocked_name_is_rewritten() {
+        let cache = cache_with_chain();
+        let rpz = RpzEngine::new();
+        rpz.load_zone_str("blocked.test CNAME .\n", &n("rpz.local"))
+            .unwrap();
+
+        let resp = handle_query(&query("alias.test"), &cache, &None, &None, &rpz, true).await;
+        let msg = Message::decode(&resp).unwrap();
+        assert_eq!(msg.header.rcode, Rcode::NxDomain);
+        assert!(msg.answers.is_empty(), "blocked A must not leak");
+        assert_eq!(msg.header.id, 0x4242);
+    }
+
+    #[tokio::test]
+    async fn cached_cname_to_dropped_name_sends_nothing() {
+        let cache = cache_with_chain();
+        let rpz = RpzEngine::new();
+        rpz.load_zone_str("blocked.test CNAME rpz-drop.\n", &n("rpz.local"))
+            .unwrap();
+        let resp = handle_query(&query("alias.test"), &cache, &None, &None, &rpz, true).await;
+        assert!(resp.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unlisted_chain_is_served() {
+        let cache = cache_with_chain();
+        let rpz = RpzEngine::new();
+        rpz.load_zone_str("other.test CNAME .\n", &n("rpz.local"))
+            .unwrap();
+        let resp = handle_query(&query("alias.test"), &cache, &None, &None, &rpz, true).await;
+        let msg = Message::decode(&resp).unwrap();
+        assert_eq!(msg.header.rcode, Rcode::NoError);
+        assert_eq!(msg.answers.len(), 2);
+    }
+
+    fn query_type(name: &str, qtype: RecordType) -> Vec<u8> {
+        let mut q = build_query(
+            0x4243,
+            &n(name),
+            qtype,
+            QueryFlags {
+                rd: true,
+                dnssec_ok: false,
+                cd: false,
+            },
+        );
+        q.edns = None;
+        q.encode()
+    }
+
+    async fn ask(
+        wire: &[u8],
+        cache: &CacheStore,
+        resolver: &crate::resolver::recursive::Resolver,
+        rpz: &RpzEngine,
+    ) -> Message {
+        let resp = handle_query(wire, cache, &Some(resolver.clone()), &None, rpz, true).await;
+        Message::decode(&resp).unwrap()
+    }
+
+    fn rpz_blocking(names: &str) -> RpzEngine {
+        let rpz = RpzEngine::new();
+        rpz.load_zone_str(names, &n("rpz.local")).unwrap();
+        rpz
+    }
+
+    /// The fresh-resolution path (resolve_encoded), then the cache hit
+    /// the first answer left behind.
+    #[tokio::test]
+    async fn fresh_and_cached_cname_to_blocked_name_is_rewritten() {
+        let mut b = crate::dnssec::lab::LabBuilder::new();
+        b.zone("test");
+        b.zone("example.test")
+            .cname("alias.example.test", "blocked.example.test")
+            .a("blocked.example.test", 7)
+            .a("www.example.test", 8);
+        let lab = b.build().await;
+        let cache = CacheStore::new(1000, 0, 86_400, 300);
+        let r = lab.resolver_with_cache(cache.clone());
+        let rpz = rpz_blocking("blocked.example.test CNAME .\n");
+
+        for pass in ["fresh", "cached"] {
+            let m = ask(&query("alias.example.test"), &cache, &r, &rpz).await;
+            assert_eq!(m.header.rcode, Rcode::NxDomain, "{pass}");
+            assert!(m.answers.is_empty(), "{pass}");
+        }
+        // Unrelated names still resolve.
+        let m = ask(&query("www.example.test"), &cache, &r, &rpz).await;
+        assert_eq!(m.header.rcode, Rcode::NoError);
+        assert_eq!(m.answers.len(), 1);
+    }
+
+    /// AAAA under DNS64 always skips the listener's cache fast path; the
+    /// synthesized answer for a blocked chain target must be rewritten too.
+    #[tokio::test]
+    async fn dns64_answer_via_blocked_cname_is_rewritten() {
+        let mut b = crate::dnssec::lab::LabBuilder::new();
+        b.zone("test");
+        b.zone("example.test")
+            .cname("alias.example.test", "blocked.example.test")
+            .a("blocked.example.test", 7);
+        let lab = b.build().await;
+        let cache = CacheStore::new(1000, 0, 86_400, 300);
+        let r = lab
+            .resolver_with_cache(cache.clone())
+            .with_dns64("64:ff9b::".parse().unwrap());
+        let rpz = rpz_blocking("blocked.example.test CNAME .\n");
+        for pass in ["fresh", "cached"] {
+            let m = ask(
+                &query_type("alias.example.test", RecordType::AAAA),
+                &cache,
+                &r,
+                &rpz,
+            )
+            .await;
+            assert_eq!(m.header.rcode, Rcode::NxDomain, "{pass}");
+            assert!(m.answers.is_empty(), "{pass}");
+        }
+    }
+
+    /// A redirect action on a chain target rewrites the answer to the
+    /// policy's data.
+    #[tokio::test]
+    async fn redirect_on_chain_target_applies() {
+        let mut b = crate::dnssec::lab::LabBuilder::new();
+        b.zone("test");
+        b.zone("example.test")
+            .cname("alias.example.test", "blocked.example.test")
+            .a("blocked.example.test", 7);
+        let lab = b.build().await;
+        let cache = CacheStore::new(1000, 0, 86_400, 300);
+        let r = lab.resolver_with_cache(cache.clone());
+        let rpz = rpz_blocking("blocked.example.test A 192.0.2.53\n");
+        let m = ask(&query("alias.example.test"), &cache, &r, &rpz).await;
+        assert_eq!(m.header.rcode, Rcode::NoError);
+        assert_eq!(m.answers.len(), 1);
+        assert_eq!(
+            m.answers[0].rdata,
+            RData::A(std::net::Ipv4Addr::new(192, 0, 2, 53))
+        );
+    }
+
+    /// A PASSTHRU query name exempts its answer even if the chain leads to
+    /// a listed name.
+    #[tokio::test]
+    async fn passthru_query_name_is_not_rewritten() {
+        let mut b = crate::dnssec::lab::LabBuilder::new();
+        b.zone("test");
+        b.zone("example.test")
+            .cname("alias.example.test", "blocked.example.test")
+            .a("blocked.example.test", 7);
+        let lab = b.build().await;
+        let cache = CacheStore::new(1000, 0, 86_400, 300);
+        let r = lab.resolver_with_cache(cache.clone());
+        let rpz =
+            rpz_blocking("blocked.example.test CNAME .\nalias.example.test CNAME rpz-passthru.\n");
+        let m = ask(&query("alias.example.test"), &cache, &r, &rpz).await;
+        assert_eq!(m.header.rcode, Rcode::NoError);
+        assert_eq!(m.answers.len(), 2);
+    }
+
+    /// Review follow-up: with validation off, an upstream that sends a
+    /// DNAME with a decoy CNAME must not get the DNAME target's data past
+    /// RPZ (the resolver follows the DNAME, so RPZ must too).
+    #[tokio::test]
+    async fn dname_with_decoy_cname_is_still_rewritten() {
+        let mut b = crate::dnssec::lab::LabBuilder::new();
+        b.zone("test");
+        b.zone("example.test")
+            .dname("d.example.test", "tgt.example.test")
+            .a("x.tgt.example.test", 8);
+        let lab = b.build().await;
+        let fwd = lab
+            .forwarder(|m: &mut Message| {
+                for rr in m.answers.iter_mut() {
+                    if let RData::CNAME(t) = &mut rr.rdata {
+                        *t = DnsName::from_str("x.forged.invalid").unwrap();
+                    }
+                }
+            })
+            .await;
+        let cache = CacheStore::new(1000, 0, 86_400, 300);
+        let r = crate::resolver::recursive::Resolver::new(
+            cache.clone(),
+            vec![fwd.addr],
+            10,
+            crate::dnssec::DnssecValidator::new(false),
+            false,
+            30,
+        );
+        let rpz = rpz_blocking("tgt.example.test CNAME .\n*.tgt.example.test CNAME .\n");
+        for pass in ["fresh", "cached"] {
+            let m = ask(&query("x.d.example.test"), &cache, &r, &rpz).await;
+            assert_eq!(m.header.rcode, Rcode::NxDomain, "{pass}: {:?}", m.answers);
+            assert!(m.answers.is_empty(), "{pass}");
+        }
+    }
+
+    /// An explicit CNAME query is answered with the CNAME record: no data
+    /// of the target is served, so nothing is rewritten.
+    #[tokio::test]
+    async fn cname_query_returns_the_alias_record() {
+        let mut b = crate::dnssec::lab::LabBuilder::new();
+        b.zone("test");
+        b.zone("example.test")
+            .cname("alias.example.test", "blocked.example.test")
+            .a("blocked.example.test", 7);
+        let lab = b.build().await;
+        let cache = CacheStore::new(1000, 0, 86_400, 300);
+        let r = lab.resolver_with_cache(cache.clone());
+        let rpz = rpz_blocking("blocked.example.test CNAME .\n");
+        let m = ask(
+            &query_type("alias.example.test", RecordType::CNAME),
+            &cache,
+            &r,
+            &rpz,
+        )
+        .await;
+        assert_eq!(m.header.rcode, Rcode::NoError);
+        assert_eq!(m.answers.len(), 1);
+        assert_eq!(m.answers[0].rtype, RecordType::CNAME);
+    }
+
+    /// Second review: an exact rule on a DNAME's owner gives the same
+    /// answer for a name below it — fresh or cached, with or without DO —
+    /// and doesn't block it (signed data keeps the DNAME's RRSIG).
+    #[tokio::test]
+    async fn exact_rule_on_dname_owner_is_consistent_and_not_applied() {
+        let mut b = crate::dnssec::lab::LabBuilder::new();
+        b.zone("test");
+        b.zone("example.test")
+            .dname("d.example.test", "tgt.example.test")
+            .a("x.tgt.example.test", 8);
+        let lab = b.build().await;
+        let rpz = rpz_blocking("d.example.test CNAME .\n");
+        for dnssec_ok in [false, true] {
+            let cache = CacheStore::new(1000, 0, 86_400, 300);
+            let r = lab.resolver_with_cache(cache.clone());
+            for pass in ["fresh", "cached"] {
+                let mut q = build_query(
+                    9,
+                    &n("x.d.example.test"),
+                    RecordType::A,
+                    QueryFlags {
+                        rd: true,
+                        dnssec_ok,
+                        cd: false,
+                    },
+                );
+                if !dnssec_ok {
+                    q.edns = None;
+                }
+                let m = ask(&q.encode(), &cache, &r, &rpz).await;
+                assert_eq!(m.header.rcode, Rcode::NoError, "do={dnssec_ok} {pass}");
+                assert!(
+                    m.answers.iter().any(|rr| rr.rtype == RecordType::A),
+                    "do={dnssec_ok} {pass}: {:?}",
+                    m.answers
+                );
             }
         }
     }

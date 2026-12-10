@@ -87,7 +87,14 @@ fn ask_fast(cache: &CacheStore, name: &str, rtype: RecordType, a: Ask) -> Option
     let wire = query_wire(name, rtype, a);
     let fq = parse_query_fast(&wire).unwrap();
     let edns = parse_edns_from_query(&wire);
-    cached_answer(cache, &fq, edns.as_ref(), true).map(|r| Message::decode(&r).unwrap())
+    cached_answer(
+        cache,
+        &crate::rpz::RpzEngine::new(),
+        &fq,
+        edns.as_ref(),
+        true,
+    )
+    .map(|r| Message::decode(&r).unwrap())
 }
 
 fn has(m: &Message, rtype: RecordType) -> bool {

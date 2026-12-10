@@ -28,6 +28,9 @@ const BOGUS_TTL: u32 = 60;
 
 #[path = "answer.rs"]
 mod answer;
+/// The CNAME / DNAME chain walk the resolver follows, for RPZ to check the
+/// same names.
+pub(crate) use answer::chain_names;
 #[path = "chain.rs"]
 mod chain;
 

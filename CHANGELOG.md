@@ -6,6 +6,19 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+## [1.21.0] - 2026-12-10
+
+Security release: four vulnerabilities fixed (below). **Before upgrading:**
+
+- **Set `security.allow_recursion`** to your client networks. With it unset,
+  recursion is now limited to loopback, so LAN clients (and clients reaching a
+  Docker container through `-p`) get REFUSED until they are listed.
+- **Run `rdns --check-config`** on your config. Unknown or misplaced keys, and
+  `allow_recursion` entries that don't parse, are now errors instead of being
+  ignored; the error names the key or entry.
+- **Check `cache.max_bytes`** if you raised `cache.max_entries`: the cache is
+  now also limited to 512 MiB by default.
+
 ### Security
 - **Unparseable `security.allow_recursion` entries opened recursion to everyone**
   ([GHSA-wq5g-mvxf-48gr](https://github.com/ZerosAndOnesLLC/rDNS/security/advisories/GHSA-wq5g-mvxf-48gr)).
@@ -40,6 +53,24 @@ All notable changes to rDNS are documented in this file. The format is based on
   map overhead. An entry estimated above `max_bytes / 2560`, or 64 KiB if
   that is larger (~200 KiB at the default), is served but not cached, so
   queries for it always go upstream.
+- **RPZ could be bypassed through a CNAME**
+  ([GHSA-wg8q-mghj-jxj2](https://github.com/ZerosAndOnesLLC/rDNS/security/advisories/GHSA-wg8q-mghj-jxj2)).
+  In 1.20.0 and earlier, RPZ policy was checked only against the query
+  name, so a blocked name was answered normally when reached through a
+  CNAME from a name that wasn't listed (`alias.example CNAME
+  blocked.example`), or a DNAME with a decoy CNAME. QNAME policy now
+  applies to every name in the answer's CNAME / DNAME chain (followed the
+  same way the resolver follows it, including a final name with no data of
+  the queried type) and to the owner of every record served, on cache hits,
+  fresh resolutions and DNS64 answers. When one matches, its action is
+  applied to the whole response (NXDOMAIN, NODATA, redirect or drop) and
+  the block event is logged against the query name. Not checked: a DNAME
+  and its RRSIG at the DNAME's owner (which sits above the names the answer
+  is for; other data there is checked), and the target of a CNAME or ANY
+  query, whose answer is the alias record (target data it carries is still
+  caught). A
+  PASSTHRU rule on the query name exempts its answer; a PASSTHRU name later
+  in the chain ends the check there.
 
 ### Added
 - `cache.max_bytes` setting, plus `rdns_cache_bytes` / `rdns_cache_max_bytes`

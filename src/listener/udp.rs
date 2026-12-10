@@ -247,7 +247,8 @@ fn spawn_resolution(
         let work = async {
             match (&fq, &ctx.resolver) {
                 (Some(fq), Some(resolver)) => {
-                    let mut resp = super::resolve_encoded(resolver, fq, client_edns.as_ref()).await;
+                    let mut resp =
+                        super::resolve_encoded(resolver, &ctx.rpz, fq, client_edns.as_ref()).await;
                     super::echo_cd(&query_data, &mut resp);
                     resp
                 }
@@ -448,9 +449,13 @@ fn try_handle_sync_inner(
     }
 
     // Cache
-    if let Some(response) =
-        super::cached_answer(&ctx.cache, fq, client_edns, ctx.resolver.is_some())
-    {
+    if let Some(response) = super::cached_answer(
+        &ctx.cache,
+        &ctx.rpz,
+        fq,
+        client_edns,
+        ctx.resolver.is_some(),
+    ) {
         return Some(response);
     }
 
