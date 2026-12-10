@@ -77,9 +77,16 @@ fn parse_entry(s: &str) -> Result<CidrEntry, String> {
     let prefix_len: u32 = match prefix_str {
         None => max_prefix,
         Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
-            // Digits only (no "+8"); u32 so any too-large number gets the
-            // range message below rather than a parse error.
-            p.parse().unwrap_or(u32::MAX)
+            // Digits only (no "+8"); anything that doesn't fit is out of
+            // range, reported below with the number as written.
+            match p.parse::<u32>() {
+                Ok(n) if n <= max_prefix => n,
+                _ => {
+                    return Err(format!(
+                        "prefix length {p} exceeds {max_prefix} for this address family"
+                    ));
+                }
+            }
         }
         Some(p) => match (addr, p.parse::<std::net::Ipv4Addr>()) {
             (IpAddr::V4(_), Ok(mask)) => {
@@ -93,34 +100,32 @@ fn parse_entry(s: &str) -> Result<CidrEntry, String> {
             _ => return Err(format!("\"{p}\" is not a prefix length or netmask")),
         },
     };
-    if prefix_len > max_prefix {
-        return Err(format!(
-            "prefix length {prefix_len} exceeds {max_prefix} for this address family"
-        ));
-    }
+    // Sources are canonicalized from IPv4-mapped IPv6 to IPv4 before
+    // matching, so a mapped entry must be too or it can never match.
+    let mapped = match addr {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+        IpAddr::V4(_) => None,
+    };
+    let (addr, prefix_len) = match mapped {
+        Some(v4) => {
+            if prefix_len < 96 {
+                return Err(format!(
+                    "IPv4-mapped entry needs a prefix of at least 96; write the IPv4 form \"{v4}\" instead"
+                ));
+            }
+            (IpAddr::V4(v4), prefix_len - 96)
+        }
+        None => (addr, prefix_len),
+    };
     // A /0 matches every address of the family. Only accept it written as
-    // the unspecified address, so a typo like "10.0.0.0/0" (for /8) can't
-    // open recursion to everyone.
+    // the unspecified address, so a typo like "10.0.0.0/0" (for /8), or
+    // "::ffff:10.0.0.0/96" (for /104), can't open recursion to everyone.
+    // Checked on the effective entry, after the mapped conversion.
     if prefix_len == 0 && !addr.is_unspecified() {
         let any = if addr.is_ipv4() { "0.0.0.0/0" } else { "::/0" };
         return Err(format!(
-            "/0 matches every address; write \"{any}\" if that is intended"
+            "matches every address; write \"{any}\" if that is intended"
         ));
-    }
-    // Sources are canonicalized from IPv4-mapped IPv6 to IPv4 before
-    // matching, so a mapped entry must be too or it can never match.
-    if let IpAddr::V6(v6) = addr
-        && let Some(v4) = v6.to_ipv4_mapped()
-    {
-        if prefix_len < 96 {
-            return Err(format!(
-                "IPv4-mapped entry needs a prefix of at least 96; write the IPv4 form \"{v4}\" instead"
-            ));
-        }
-        return Ok(CidrEntry {
-            addr: IpAddr::V4(v4),
-            prefix_len: (prefix_len - 96) as u8,
-        });
     }
     Ok(CidrEntry {
         addr,
@@ -131,9 +136,8 @@ fn parse_entry(s: &str) -> Result<CidrEntry, String> {
 impl RecursionAcl {
     /// Parse an ACL from a list of entries (e.g., ["127.0.0.0/8", "::1/128", "10.0.0.0/8"]).
     ///
-    /// Every entry must parse. A rejected entry is an error, never skipped:
-    /// skipping could leave the list empty, and an empty ACL allows every
-    /// source.
+    /// Every entry must parse. A rejected entry is an error, never skipped,
+    /// so the ACL is always exactly the list the operator wrote.
     pub fn parse(cidrs: &[String]) -> anyhow::Result<Self> {
         let mut entries = Vec::with_capacity(cidrs.len());
         let mut errors = Vec::new();
@@ -243,6 +247,8 @@ mod tests {
             "10.1.2.3/0",
             "fd00::/0",
             "::ffff:10.0.0.0/64",
+            "::ffff:10.0.0.0/96",
+            "::ffff:10.1.2.3/96",
             "fd00::/255.0.0.0",
             "fd00::/ffff::",
             "not-an-ip",
@@ -330,5 +336,19 @@ mod tests {
             err.contains("localhost") && err.contains("10.0.0.0/33"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn huge_prefix_is_reported_as_written() {
+        let err = parse_one("10.0.0.0/99999999999999999999")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("99999999999999999999 exceeds 32"), "{err}");
+    }
+
+    #[test]
+    fn mapped_any_is_accepted_as_explicit_any() {
+        let acl = parse_one("::ffff:0.0.0.0/96").unwrap();
+        assert!(acl.is_allowed(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
     }
 }

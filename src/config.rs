@@ -609,18 +609,53 @@ mod tests {
     }
 
     /// A misspelled or misplaced key must be an error, not silently
-    /// ignored: an ignored `allow_recursion` leaves recursion open.
+    /// ignored: an ignored `allow_recursion` leaves recursion at its
+    /// default instead of the list the operator wrote.
     #[test]
     fn unknown_or_misplaced_keys_are_rejected() {
-        for bad in [
+        // Top level, before any table.
+        let top = "allow_recursion = [\"10.0.0.0/8\"]\n[server]\nmode = \"resolver\"\n";
+        // Misspelled table, BIND spelling, and a key in the wrong table.
+        let misplaced = [
+            "[securty]\nallow_recursion = [\"10.0.0.0/8\"]\n",
             "[security]\nallow-recursion = [\"10.0.0.0/8\"]\n",
-            "allow_recursion = [\"10.0.0.0/8\"]\n",
-        ] {
+            "allow_recursion = [\"10.0.0.0/8\"]\n", // lands in [server]
+        ];
+        assert!(Config::parse(top).is_err(), "top-level key accepted");
+        for bad in misplaced {
             assert!(Config::parse(&format!("{MINIMAL}{bad}")).is_err(), "{bad}");
         }
-        assert!(
-            Config::parse("[server]\nmode = \"resolver\"\nallow_recursion = [\"10.0.0.0/8\"]\n")
-                .is_err()
-        );
+    }
+
+    /// Every table, nested ones included, rejects a key it doesn't know,
+    /// so dropping `deny_unknown_fields` from any struct fails here.
+    #[test]
+    fn every_table_rejects_unknown_keys() {
+        let tables = [
+            "[server]\nmode = \"resolver\"\nbogus_key = 1\n",
+            "[listeners]\nbogus_key = 1\n",
+            "[listeners.tls]\naddresses = []\ncert = \"c\"\nkey = \"k\"\nbogus_key = 1\n",
+            "[cache]\nbogus_key = 1\n",
+            "[resolver]\nbogus_key = 1\n",
+            "[[resolver.forward_zones]]\nname = \"corp.test\"\nforwarders = [\"10.0.0.53\"]\nbogus_key = 1\n",
+            "[edns]\nbogus_key = 1\n",
+            "[authoritative]\nbogus_key = 1\n",
+            "[authoritative.database]\nconnection = \"postgres://x\"\nbogus_key = 1\n",
+            "[control]\nbogus_key = 1\n",
+            "[metrics]\nbogus_key = 1\n",
+            "[logging]\nbogus_key = 1\n",
+            "[security]\nbogus_key = 1\n",
+            "[rpz]\nbogus_key = 1\n",
+            "[[rpz.zones]]\nname = \"rpz.local\"\nfile = \"f\"\nbogus_key = 1\n",
+        ];
+        for t in tables {
+            let cfg = if t.starts_with("[server]") {
+                t.to_string()
+            } else {
+                format!("{MINIMAL}{t}")
+            };
+            let err = Config::parse(&cfg).expect_err(t).to_string();
+            assert!(err.contains("bogus_key"), "{t}: {err}");
+        }
     }
 }
