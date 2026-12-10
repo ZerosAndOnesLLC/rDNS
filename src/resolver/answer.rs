@@ -61,7 +61,7 @@ pub(super) fn dname_substitute(
 /// answer section (records in any order), and the owners of the DNAMEs
 /// used. One name per hop, at most [`MAX_CHAIN_LINKS`] hops, so the cost
 /// is linear in the answer size whatever the records say.
-pub(super) fn chain_names(
+pub(crate) fn chain_names(
     answers: &[ResourceRecord],
     qname: &DnsName,
 ) -> (Vec<DnsName>, Vec<DnsName>) {

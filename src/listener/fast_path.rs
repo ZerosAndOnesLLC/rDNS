@@ -170,11 +170,42 @@ fn build_cached_response_fast(
     buf
 }
 
+/// RPZ policy for the names an answer's CNAME chain leads to (see
+/// [`RpzEngine::check_chain`]). `Some(empty)` means drop (send nothing),
+/// `Some(response)` is the rewritten answer, `None` means serve the
+/// answer as is. The query name itself must already have been checked.
+pub(crate) fn rpz_chain_response(
+    rpz: &crate::rpz::RpzEngine,
+    fq: &FastQuery,
+    answers: &[crate::protocol::record::ResourceRecord],
+    client_edns: Option<&EdnsOpt>,
+) -> Option<Vec<u8>> {
+    let action = rpz.check_chain(&fq.name, answers)?;
+    if action == crate::rpz::policy::PolicyAction::Drop {
+        return Some(Vec::new());
+    }
+    // Rewritten answers are never AD (the builder's own records).
+    let server_opt = client_edns
+        .is_some()
+        .then(|| server_edns_opt(client_do(client_edns)));
+    crate::rpz::build_response_wire(
+        &action,
+        fq.id,
+        fq.rd,
+        &fq.name,
+        fq.qtype,
+        fq.qclass,
+        server_opt.as_ref(),
+    )
+}
+
 /// Answer from the cache, if the entry may serve this client. A CD=1
 /// client gets past a Bogus SERVFAIL entry to the data, which only the
 /// resolver can fetch (plan H3) — so with a resolver, such a hit is a miss.
+/// RPZ policy is applied to the entry's CNAME chain.
 pub(crate) fn cached_answer(
     cache: &CacheStore,
+    rpz: &crate::rpz::RpzEngine,
     fq: &FastQuery,
     client_edns: Option<&EdnsOpt>,
     have_resolver: bool,
@@ -183,6 +214,9 @@ pub(crate) fn cached_answer(
     let entry = cache.lookup_parts(&fq.name, fq.qtype, fq.qclass)?;
     if fq.cd && entry.is_bogus() && have_resolver {
         return None;
+    }
+    if let Some(response) = rpz_chain_response(rpz, fq, &entry.answers, client_edns) {
+        return Some(response);
     }
     Some(build_cached_response_fast(
         &entry,

@@ -316,6 +316,55 @@ impl RpzEngine {
         Some(entry.action.clone())
     }
 
+    /// Apply QNAME policy to the other names an answer leads to (RPZ: a
+    /// QNAME trigger matches any name in the CNAME / DNAME chain, not just
+    /// the query name). Checks, in order, every name on the chain the
+    /// resolver itself follows ([`chain_names`], DNAME-aware), then the
+    /// owner of every other answer record, so data for a listed name is
+    /// never served whatever the chain records claim. Returns the action of
+    /// the first listed name, counted and logged against the query name.
+    ///
+    /// `None` when no rules are loaded, when every answer record is owned
+    /// by the query name, when nothing matches, or when `qname` itself is
+    /// PASSTHRU (exempt: its answer is never rewritten). A PASSTHRU name
+    /// later in the chain also ends the check. The caller has already
+    /// checked `qname` itself.
+    ///
+    /// [`chain_names`]: crate::resolver::recursive::chain_names
+    pub fn check_chain(
+        &self,
+        qname: &DnsName,
+        answers: &[crate::protocol::record::ResourceRecord],
+    ) -> Option<PolicyAction> {
+        use crate::protocol::record::RecordType;
+        let state = self.inner.load();
+        if state.rule_count() == 0 || answers.iter().all(|rr| rr.name == *qname) {
+            return None;
+        }
+        if state
+            .lookup(qname)
+            .is_some_and(|e| e.action == PolicyAction::Passthru)
+        {
+            return None;
+        }
+        let (chain, _) = crate::resolver::recursive::chain_names(answers, qname);
+        // A DNAME's owner sits above the query name; it is not a name the
+        // answer is for, so it is not checked.
+        let owners = answers
+            .iter()
+            .filter(|rr| rr.rtype != RecordType::DNAME && rr.name != *qname)
+            .map(|rr| &rr.name);
+        for name in chain.iter().skip(1).chain(owners) {
+            if let Some(entry) = state.lookup(name) {
+                entry.counter.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(%qname, matched = %name, "RPZ match on answer chain");
+                self.notify(qname, &entry.action, &entry.zone_name);
+                return Some(entry.action.clone());
+            }
+        }
+        None
+    }
+
     fn notify(&self, qname: &DnsName, action: &PolicyAction, zone: &Arc<str>) {
         let guard = self.events.load();
         let Some(events) = guard.as_ref() else { return };
@@ -821,5 +870,68 @@ safe.tracking.com CNAME rpz-passthru.
         assert_eq!(recent[0].qname(), "blocked.com.");
         assert_eq!(recent[0].action, "nxdomain");
         assert_eq!(&*recent[0].zone, "z.local.");
+    }
+
+    fn cname(owner: &str, target: &str) -> crate::protocol::record::ResourceRecord {
+        crate::protocol::record::ResourceRecord {
+            name: n(owner),
+            rtype: crate::protocol::record::RecordType::CNAME,
+            rclass: crate::protocol::record::RecordClass::IN,
+            ttl: 300,
+            rdata: RData::CNAME(n(target)),
+        }
+    }
+
+    fn a(owner: &str) -> crate::protocol::record::ResourceRecord {
+        crate::protocol::record::ResourceRecord {
+            name: n(owner),
+            rtype: crate::protocol::record::RecordType::A,
+            rclass: crate::protocol::record::RecordClass::IN,
+            ttl: 300,
+            rdata: RData::A(std::net::Ipv4Addr::new(192, 0, 2, 1)),
+        }
+    }
+
+    /// GHSA-wg8q-mghj-jxj2: a blocked name must not be reachable through a
+    /// CNAME from an unlisted one, at any depth of the chain.
+    #[test]
+    fn check_chain_matches_cname_targets() {
+        let engine = RpzEngine::new();
+        engine
+            .load_zone_str(
+                "blocked.test CNAME .\n*.ads.test CNAME *.\nok.test CNAME rpz-passthru.\n",
+                &n("rpz.local"),
+            )
+            .unwrap();
+
+        let direct = [cname("alias.test", "blocked.test"), a("blocked.test")];
+        assert_eq!(
+            engine.check_chain(&n("alias.test"), &direct),
+            Some(PolicyAction::NxDomain)
+        );
+
+        let deep = [
+            cname("a.test", "b.test"),
+            cname("b.test", "x.ads.test"),
+            a("x.ads.test"),
+        ];
+        assert_eq!(
+            engine.check_chain(&n("a.test"), &deep),
+            Some(PolicyAction::NoData)
+        );
+
+        // Unlisted chain, no CNAME at all, and a loop: no action.
+        let clean = [cname("c.test", "d.test"), a("d.test")];
+        assert_eq!(engine.check_chain(&n("c.test"), &clean), None);
+        assert_eq!(
+            engine.check_chain(&n("blocked.test"), &[a("blocked.test")]),
+            None
+        );
+        let looped = [cname("l1.test", "l2.test"), cname("l2.test", "l1.test")];
+        assert_eq!(engine.check_chain(&n("l1.test"), &looped), None);
+
+        // A PASSTHRU query name exempts its whole answer.
+        let exempt = [cname("ok.test", "blocked.test"), a("blocked.test")];
+        assert_eq!(engine.check_chain(&n("ok.test"), &exempt), None);
     }
 }

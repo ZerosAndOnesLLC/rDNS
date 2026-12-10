@@ -40,6 +40,20 @@ All notable changes to rDNS are documented in this file. The format is based on
   map overhead. An entry estimated above `max_bytes / 2560`, or 64 KiB if
   that is larger (~200 KiB at the default), is served but not cached, so
   queries for it always go upstream.
+- **RPZ could be bypassed through a CNAME**
+  ([GHSA-wg8q-mghj-jxj2](https://github.com/ZerosAndOnesLLC/rDNS/security/advisories/GHSA-wg8q-mghj-jxj2)).
+  In 1.20.0 and earlier, RPZ policy was checked only against the query
+  name, so a blocked name was answered normally when reached through a
+  CNAME from a name that wasn't listed (`alias.example CNAME
+  blocked.example`). QNAME policy now applies to every name in the answer's
+  CNAME / DNAME chain (followed the same way the resolver follows it) and
+  to the owner of every record served, on cache hits, fresh resolutions
+  and DNS64 answers. When one matches, its action is applied to the whole
+  response (NXDOMAIN, NODATA, redirect or drop) and the block event is
+  logged against the query name. A PASSTHRU rule on the query name exempts
+  its answer; a PASSTHRU name later in the chain ends the check there. An
+  explicit CNAME query still returns the alias record, since no data of
+  the target is served.
 
 ### Added
 - `cache.max_bytes` setting, plus `rdns_cache_bytes` / `rdns_cache_max_bytes`
