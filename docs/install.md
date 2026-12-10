@@ -79,7 +79,7 @@ docker run -d \
         <p>Recursion is limited to loopback unless <code>security.allow_recursion</code> says otherwise, and queries reaching the container through <code>-p</code> do not come from loopback. Set <code>allow_recursion</code> in the mounted <code>/etc/rdns/rdns.toml</code> to your client networks. Docker Desktop, rootless Docker and some proxy setups make every client appear to come from the bridge range (e.g. <code>172.16.0.0/12</code>), so only allow that range when the published port is bound to a private address (<code>-p 127.0.0.1:53:53/udp</code>); otherwise use <code>--network host</code> and list real client networks.</p>
 
         <h4>Verify</h4>
-        <pre><code># From inside the container (loopback is always allowed)
+        <pre><code># Check the server is up (control socket)
 docker exec rdns rdns-control stats
 # From the host, once allow_recursion covers it
 dig @127.0.0.1 example.com

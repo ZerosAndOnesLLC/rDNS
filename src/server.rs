@@ -416,3 +416,108 @@ mod recursion_acl_tests {
         assert!(!acl.is_allowed(ip("127.0.0.1")));
     }
 }
+
+#[cfg(test)]
+mod run_acl_tests {
+    use crate::protocol::message::Message;
+    use crate::protocol::name::DnsName;
+    use crate::protocol::rcode::Rcode;
+    use crate::protocol::record::RecordType;
+    use crate::resolver::transport::{QueryFlags, build_query};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn query(id: u16) -> Vec<u8> {
+        build_query(
+            id,
+            &DnsName::from_str("www.example.test").unwrap(),
+            RecordType::A,
+            QueryFlags {
+                rd: true,
+                dnssec_ok: false,
+                cd: false,
+            },
+        )
+        .encode()
+    }
+
+    /// GHSA-7x96-93m8-j7wp: the server as started by `run` builds its
+    /// recursion ACL from the config and applies it on UDP and TCP — a
+    /// loopback client is REFUSED when the ACL lists only 10.0.0.0/8.
+    #[tokio::test]
+    async fn run_applies_configured_acl() {
+        let dir = std::env::temp_dir().join(format!("rdns-run-acl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A forwarder that never answers: nothing may need it.
+        let blackhole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let toml = format!(
+            r#"
+[server]
+mode = "resolver"
+pidfile = "{dir}/rdns.pid"
+[listeners]
+udp = ["127.0.0.1:{port}"]
+tcp = ["127.0.0.1:{port}"]
+[resolver]
+forwarders = ["{fwd}"]
+[control]
+socket = "{dir}/control.sock"
+[security]
+sandbox = false
+rate_limit = 0
+allow_recursion = ["10.0.0.0/8"]
+"#,
+            dir = dir.display(),
+            fwd = blackhole.local_addr().unwrap(),
+        );
+        let cfg = crate::config::Config::parse(&toml).unwrap();
+        let server = tokio::spawn(super::run(cfg));
+
+        // UDP, retried until the listener is up.
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut udp_reply = None;
+        for _ in 0..50 {
+            client
+                .send_to(&query(1), ("127.0.0.1", port))
+                .await
+                .unwrap();
+            let mut buf = [0u8; 512];
+            if let Ok(Ok((n, _))) =
+                tokio::time::timeout(Duration::from_millis(100), client.recv_from(&mut buf)).await
+            {
+                udp_reply = Some(Message::decode(&buf[..n]).unwrap());
+                break;
+            }
+        }
+        let m = udp_reply.expect("UDP listener answered");
+        assert_eq!(m.header.rcode, Rcode::Refused, "UDP");
+
+        // TCP.
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let q = query(2);
+        let mut framed = (q.len() as u16).to_be_bytes().to_vec();
+        framed.extend_from_slice(&q);
+        stream.write_all(&framed).await.unwrap();
+        let len = tokio::time::timeout(Duration::from_secs(5), stream.read_u16())
+            .await
+            .unwrap()
+            .unwrap() as usize;
+        let mut buf = vec![0u8; len];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(
+            Message::decode(&buf).unwrap().header.rcode,
+            Rcode::Refused,
+            "TCP"
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

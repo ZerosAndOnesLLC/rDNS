@@ -35,9 +35,11 @@ All notable changes to rDNS are documented in this file. The format is based on
 - **Breaking:** an unset or empty `security.allow_recursion` now allows
   recursion from loopback only (`127.0.0.0/8`, `::1/128`). Other clients get
   REFUSED until their networks are listed. To run an open resolver on
-  purpose, set `allow_recursion = ["0.0.0.0/0", "::/0"]`. An ACL left with
-  no usable entries now denies every source instead of allowing all of
-  them. The example config now sets `allow_recursion` explicitly, and the
+  purpose, set `allow_recursion = ["0.0.0.0/0", "::/0"]`. Internally an
+  empty ACL now denies every source (defence in depth; config can't produce
+  one, since an unset list means loopback and a bad entry is an error).
+  Config examples in the README and docs now set `allow_recursion`. The
+  example config now sets `allow_recursion` explicitly, and the
   README and install guide explain what Docker users need to add (and why
   allowing the Docker bridge range can be unsafe).
 
