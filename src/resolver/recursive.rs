@@ -1688,6 +1688,7 @@ mod tests {
             ttl_ceiling: None,
             wire: std::sync::OnceLock::new(),
             wire_do: std::sync::OnceLock::new(),
+            charged_bytes: 0,
         };
 
         let msg = resolver.build_cached_response(&qname, RecordType::A, RecordClass::IN, &entry);
@@ -1743,6 +1744,7 @@ mod tests {
             ttl_ceiling: None,
             wire: std::sync::OnceLock::new(),
             wire_do: std::sync::OnceLock::new(),
+            charged_bytes: 0,
         };
 
         let msg = resolver.build_cached_response(&qname, RecordType::A, RecordClass::IN, &entry);

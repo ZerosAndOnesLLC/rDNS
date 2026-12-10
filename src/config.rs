@@ -115,6 +115,16 @@ pub struct CacheConfig {
     #[serde(default = "default_max_entries")]
     pub max_entries: usize,
 
+    /// Total byte budget for cached answers: the estimated in-memory size
+    /// of each entry (parsed records, the two cached wire forms, key and
+    /// map overhead; typically 0.5-3 KB per entry). Evicts oldest entries
+    /// when exceeded, like `max_entries`. An entry estimated above
+    /// `max_bytes / 2560`, or 64 KiB if that is larger, is served but not
+    /// cached, so queries for it always go upstream (~200 KiB at the
+    /// default). Minimum 64 MiB.
+    #[serde(default = "default_max_bytes")]
+    pub max_bytes: usize,
+
     #[serde(default = "default_max_ttl")]
     pub max_ttl: u32,
 
@@ -345,6 +355,9 @@ fn default_tcp_addrs() -> Vec<SocketAddr> {
 fn default_max_entries() -> usize {
     1_000_000
 }
+fn default_max_bytes() -> usize {
+    crate::cache::fast_store::DEFAULT_MAX_BYTES
+}
 fn default_max_ttl() -> u32 {
     86400
 }
@@ -411,6 +424,7 @@ impl Default for CacheConfig {
     fn default() -> Self {
         Self {
             max_entries: default_max_entries(),
+            max_bytes: default_max_bytes(),
             max_ttl: default_max_ttl(),
             min_ttl: default_min_ttl(),
             negative_ttl: default_negative_ttl(),
@@ -520,6 +534,14 @@ impl Config {
             .map_err(|e| anyhow::anyhow!("Failed to parse config: {}", e))?;
         // Reject bad ACL entries here so `--check-config` catches them too.
         crate::security::acl::RecursionAcl::parse(&cfg.security.allow_recursion)?;
+        let min = crate::cache::fast_store::MIN_MAX_BYTES;
+        if cfg.cache.max_bytes < min {
+            anyhow::bail!(
+                "cache.max_bytes = {} is below the minimum of {} bytes (64 MiB); it is a byte count, e.g. 536_870_912 for 512 MiB",
+                cfg.cache.max_bytes,
+                min
+            );
+        }
         Ok(cfg)
     }
 }
@@ -658,5 +680,21 @@ mod tests {
             let err = Config::parse(&cfg).expect_err(t).to_string();
             assert!(err.contains("bogus_key"), "{t}: {err}");
         }
+    }
+
+    #[test]
+    fn small_cache_max_bytes_is_rejected() {
+        for small in ["512", "1048576", "0", "16_777_216"] {
+            let err = Config::parse(&format!("{MINIMAL}[cache]\nmax_bytes = {small}\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("max_bytes"), "{small}: {err}");
+        }
+        let ok = Config::parse(&format!("{MINIMAL}[cache]\nmax_bytes = 67_108_864\n")).unwrap();
+        assert_eq!(ok.cache.max_bytes, 64 * 1024 * 1024);
+        assert_eq!(
+            Config::parse(MINIMAL).unwrap().cache.max_bytes,
+            crate::cache::fast_store::DEFAULT_MAX_BYTES
+        );
     }
 }

@@ -25,8 +25,33 @@ All notable changes to rDNS are documented in this file. The format is based on
   recursive queries from any source, and the example config, the Docker
   image (which ships it) and the README quick start all left it unset while
   listening on `0.0.0.0:53` and `[::]:53`.
+- **Cache memory was bounded by entry count only**
+  ([GHSA-6rjh-4cjj-wrmh](https://github.com/ZerosAndOnesLLC/rDNS/security/advisories/GHSA-6rjh-4cjj-wrmh)).
+  In 1.20.0 and earlier the cache limited the number of entries
+  (`max_entries`, default 1,000,000) but not their size, and accepted
+  answers of any size. Anyone able to make the resolver look up names in a
+  zone they control could fill it with large answers and use many GB of
+  memory. The cache now also has a byte budget, `cache.max_bytes` (default
+  512 MiB, minimum 64 MiB), and evicts the oldest entries when either limit
+  is reached. Each entry is charged its estimated in-memory size: parsed
+  records counted allocation by allocation, so crafted answers (e.g. a TXT
+  record of thousands of empty strings) can't hide their real cost; the
+  cached wire forms at their real, compressed size; and the cache key and
+  map overhead. An entry estimated above `max_bytes / 2560`, or 64 KiB if
+  that is larger (~200 KiB at the default), is served but not cached, so
+  queries for it always go upstream.
+
+### Added
+- `cache.max_bytes` setting, plus `rdns_cache_bytes` / `rdns_cache_max_bytes`
+  metrics and `cache.bytes` / `cache.max_bytes` in `rdns-control stats`.
 
 ### Changed
+- The answer cache is now also limited to 512 MiB by default
+  (`cache.max_bytes`), which most caches reach before `max_entries`
+  (typical entries take 0.5-3 KB, so roughly 200,000-1,000,000 entries).
+  If you raised `max_entries`, raise `max_bytes` too;
+  `rdns_cache_bytes` against `rdns_cache_max_bytes` shows which limit
+  applies.
 - **Breaking:** unknown or misplaced keys in the config file are now an
   error instead of being ignored. A misspelled key such as BIND's
   `allow-recursion`, or `allow_recursion` outside `[security]`, used to be
