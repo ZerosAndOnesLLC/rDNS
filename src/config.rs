@@ -5,6 +5,7 @@ use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::{EnvFilter, fmt};
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     pub server: ServerConfig,
 
@@ -40,6 +41,7 @@ pub struct Config {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EdnsConfig {
     /// UDP payload size we advertise on OPT records — both on responses
     /// (telling clients how big an answer they can send us over UDP) and on
@@ -64,6 +66,7 @@ fn default_edns_udp_payload_size() -> u16 {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     pub mode: ServerMode,
 
@@ -86,6 +89,7 @@ pub enum ServerMode {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListenersConfig {
     #[serde(default = "default_udp_addrs")]
     pub udp: Vec<SocketAddr>,
@@ -98,6 +102,7 @@ pub struct ListenersConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TlsListenerConfig {
     pub addresses: Vec<SocketAddr>,
     pub cert: PathBuf,
@@ -105,6 +110,7 @@ pub struct TlsListenerConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CacheConfig {
     #[serde(default = "default_max_entries")]
     pub max_entries: usize,
@@ -136,6 +142,7 @@ pub struct CacheConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResolverConfig {
     #[serde(default)]
     pub forwarders: Vec<String>,
@@ -218,6 +225,7 @@ pub struct ResolverConfig {
 
 /// Per-domain forwarding configuration.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ForwardZoneConfig {
     /// Domain name to match (e.g. "corp.example.com").
     pub name: String,
@@ -233,6 +241,7 @@ pub struct ForwardZoneConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthoritativeConfig {
     #[serde(default = "default_auth_source")]
     pub source: AuthSource,
@@ -253,17 +262,20 @@ pub enum AuthSource {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DatabaseConfig {
     pub connection: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ControlConfig {
     #[serde(default = "default_control_socket")]
     pub socket: PathBuf,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MetricsConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -273,6 +285,7 @@ pub struct MetricsConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LoggingConfig {
     #[serde(default = "default_log_level")]
     pub level: String,
@@ -295,6 +308,7 @@ pub enum LogFormat {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SecurityConfig {
     #[serde(default = "default_true")]
     pub sandbox: bool,
@@ -302,7 +316,8 @@ pub struct SecurityConfig {
     #[serde(default = "default_rate_limit")]
     pub rate_limit: u32,
 
-    /// CIDR ranges allowed to make recursive queries.
+    /// CIDR ranges allowed to make recursive queries: addresses, CIDRs, or
+    /// IPv4 address/netmask. Any entry that fails to parse is a config error.
     /// If empty, all sources are allowed (open resolver — not recommended for public-facing servers).
     /// Example: ["127.0.0.0/8", "::1/128", "10.0.0.0/8", "192.168.0.0/16"]
     #[serde(default)]
@@ -474,6 +489,7 @@ impl Default for SecurityConfig {
 
 /// Response Policy Zone configuration.
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct RpzConfig {
     /// RPZ zone files to load at startup.
     #[serde(default)]
@@ -482,6 +498,7 @@ pub struct RpzConfig {
 
 /// A single RPZ zone file reference.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RpzZoneConfig {
     /// Policy zone name (e.g. "rpz.local").
     pub name: String,
@@ -498,7 +515,11 @@ impl Config {
 
     /// Parse a config from TOML text.
     pub fn parse(content: &str) -> anyhow::Result<Self> {
-        toml::from_str(content).map_err(|e| anyhow::anyhow!("Failed to parse config: {}", e))
+        let cfg: Self = toml::from_str(content)
+            .map_err(|e| anyhow::anyhow!("Failed to parse config: {}", e))?;
+        // Reject bad ACL entries here so `--check-config` catches them too.
+        crate::security::acl::RecursionAcl::parse(&cfg.security.allow_recursion)?;
+        Ok(cfg)
     }
 }
 
@@ -575,5 +596,66 @@ mod tests {
     fn example_config_loads() {
         let example = include_str!("../rdns.toml.example");
         Config::parse(example).unwrap();
+    }
+
+    #[test]
+    fn bad_allow_recursion_entry_fails_config_parse() {
+        let err = Config::parse(&format!(
+            "{MINIMAL}[security]\nallow_recursion = [\"10.0.0.0/8\", \"localnets\"]\n"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("localnets"), "{err}");
+    }
+
+    /// A misspelled or misplaced key must be an error, not silently
+    /// ignored: an ignored `allow_recursion` leaves recursion at its
+    /// default instead of the list the operator wrote.
+    #[test]
+    fn unknown_or_misplaced_keys_are_rejected() {
+        // Top level, before any table.
+        let top = "allow_recursion = [\"10.0.0.0/8\"]\n[server]\nmode = \"resolver\"\n";
+        // Misspelled table, BIND spelling, and a key in the wrong table.
+        let misplaced = [
+            "[securty]\nallow_recursion = [\"10.0.0.0/8\"]\n",
+            "[security]\nallow-recursion = [\"10.0.0.0/8\"]\n",
+            "allow_recursion = [\"10.0.0.0/8\"]\n", // lands in [server]
+        ];
+        assert!(Config::parse(top).is_err(), "top-level key accepted");
+        for bad in misplaced {
+            assert!(Config::parse(&format!("{MINIMAL}{bad}")).is_err(), "{bad}");
+        }
+    }
+
+    /// Every table, nested ones included, rejects a key it doesn't know,
+    /// so dropping `deny_unknown_fields` from any struct fails here.
+    #[test]
+    fn every_table_rejects_unknown_keys() {
+        let tables = [
+            "[server]\nmode = \"resolver\"\nbogus_key = 1\n",
+            "[listeners]\nbogus_key = 1\n",
+            "[listeners.tls]\naddresses = []\ncert = \"c\"\nkey = \"k\"\nbogus_key = 1\n",
+            "[cache]\nbogus_key = 1\n",
+            "[resolver]\nbogus_key = 1\n",
+            "[[resolver.forward_zones]]\nname = \"corp.test\"\nforwarders = [\"10.0.0.53\"]\nbogus_key = 1\n",
+            "[edns]\nbogus_key = 1\n",
+            "[authoritative]\nbogus_key = 1\n",
+            "[authoritative.database]\nconnection = \"postgres://x\"\nbogus_key = 1\n",
+            "[control]\nbogus_key = 1\n",
+            "[metrics]\nbogus_key = 1\n",
+            "[logging]\nbogus_key = 1\n",
+            "[security]\nbogus_key = 1\n",
+            "[rpz]\nbogus_key = 1\n",
+            "[[rpz.zones]]\nname = \"rpz.local\"\nfile = \"f\"\nbogus_key = 1\n",
+        ];
+        for t in tables {
+            let cfg = if t.starts_with("[server]") {
+                t.to_string()
+            } else {
+                format!("{MINIMAL}{t}")
+            };
+            let err = Config::parse(&cfg).expect_err(t).to_string();
+            assert!(err.contains("bogus_key"), "{t}: {err}");
+        }
     }
 }
