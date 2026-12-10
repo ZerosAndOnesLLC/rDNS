@@ -12,6 +12,24 @@ use std::time::Duration;
 use tokio::signal;
 use tracing::info;
 
+/// Sources allowed to recurse when `security.allow_recursion` is unset.
+const DEFAULT_ALLOW_RECURSION: &[&str] = &["127.0.0.0/8", "::1/128"];
+
+/// Build the recursion ACL. No `allow_recursion` means loopback only, never
+/// open: an open resolver must be asked for explicitly (0.0.0.0/0, ::/0).
+/// Every entry must parse (see [`RecursionAcl::parse`]).
+pub(crate) fn recursion_acl(allow_recursion: &[String]) -> anyhow::Result<RecursionAcl> {
+    if allow_recursion.is_empty() {
+        let loopback: Vec<String> = DEFAULT_ALLOW_RECURSION
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        RecursionAcl::parse(&loopback)
+    } else {
+        RecursionAcl::parse(allow_recursion)
+    }
+}
+
 pub async fn run(cfg: Config) -> anyhow::Result<()> {
     // Install EDNS runtime before any listener or resolver starts — they
     // read it lazily and the first read wins forever.
@@ -156,15 +174,19 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         );
     }
 
-    // Create recursion ACL
-    let acl = RecursionAcl::parse(&cfg.security.allow_recursion)?;
-    if acl.is_configured() {
-        info!(
-            entries = cfg.security.allow_recursion.len(),
-            "Recursion ACL enforced"
-        );
-    } else {
-        tracing::warn!("No allow_recursion ACL configured — recursion is open to all sources");
+    let acl = recursion_acl(&cfg.security.allow_recursion)?;
+    // The ACL only matters when there is a resolver to recurse with.
+    if resolver.is_some() {
+        if cfg.security.allow_recursion.is_empty() {
+            info!(
+                "No allow_recursion configured — recursion limited to loopback; set security.allow_recursion to serve other clients"
+            );
+        } else {
+            info!(
+                entries = cfg.security.allow_recursion.len(),
+                "Recursion ACL enforced"
+            );
+        }
     }
 
     let mut handles = Vec::new();
@@ -355,5 +377,42 @@ mod dns64_config_tests {
         assert_eq!(parse_dns64_prefix("64:ff9b::/64"), None);
         assert_eq!(parse_dns64_prefix("not-an-ip"), None);
         assert_eq!(parse_dns64_prefix("10.0.0.1/96"), None);
+    }
+}
+
+#[cfg(test)]
+mod recursion_acl_tests {
+    use super::recursion_acl;
+    use std::net::IpAddr;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    /// GHSA-7x96-93m8-j7wp: an unset allow_recursion must not be an open
+    /// resolver.
+    #[test]
+    fn unset_allow_recursion_is_loopback_only() {
+        let acl = recursion_acl(&[]).unwrap();
+        assert!(acl.is_allowed(ip("127.0.0.1")));
+        assert!(acl.is_allowed(ip("::1")));
+        assert!(acl.is_allowed(ip("::ffff:127.0.0.1")));
+        assert!(!acl.is_allowed(ip("8.8.8.8")));
+        assert!(!acl.is_allowed(ip("192.168.1.10")));
+        assert!(!acl.is_allowed(ip("2001:db8::1")));
+    }
+
+    #[test]
+    fn explicit_open_acl_still_works() {
+        let acl = recursion_acl(&["0.0.0.0/0".to_string(), "::/0".to_string()]).unwrap();
+        assert!(acl.is_allowed(ip("8.8.8.8")));
+        assert!(acl.is_allowed(ip("2001:db8::1")));
+    }
+
+    #[test]
+    fn configured_acl_replaces_the_default() {
+        let acl = recursion_acl(&["10.0.0.0/8".to_string()]).unwrap();
+        assert!(acl.is_allowed(ip("10.1.2.3")));
+        assert!(!acl.is_allowed(ip("127.0.0.1")));
     }
 }

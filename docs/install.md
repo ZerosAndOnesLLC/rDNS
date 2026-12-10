@@ -76,8 +76,13 @@ docker run -d \
   --name rdns \
   rdns</code></pre>
 
+        <p>Recursion is limited to loopback unless <code>security.allow_recursion</code> says otherwise, and queries reaching the container through <code>-p</code> do not come from loopback. Set <code>allow_recursion</code> in the mounted <code>/etc/rdns/rdns.toml</code> to your client networks. Docker Desktop, rootless Docker and some proxy setups make every client appear to come from the bridge range (e.g. <code>172.16.0.0/12</code>), so only allow that range when the published port is bound to a private address (<code>-p 127.0.0.1:53:53/udp</code>); otherwise use <code>--network host</code> and list real client networks.</p>
+
         <h4>Verify</h4>
-        <pre><code>dig @127.0.0.1 example.com
+        <pre><code># From inside the container (loopback is always allowed)
+docker exec rdns rdns-control stats
+# From the host, once allow_recursion covers it
+dig @127.0.0.1 example.com
 docker logs rdns</code></pre>
       </div>
 
@@ -118,7 +123,11 @@ udp = ["0.0.0.0:53", "[::]:53"]
 tcp = ["0.0.0.0:53", "[::]:53"]
 
 [resolver]
-forwarders = ["1.1.1.1", "8.8.8.8"]</code></pre>
+forwarders = ["1.1.1.1", "8.8.8.8"]
+
+[security]
+# Who may use recursion. Unset means loopback only.
+allow_recursion = ["127.0.0.0/8", "::1/128", "10.0.0.0/8", "192.168.0.0/16"]</code></pre>
 
     <p>See the <a href="{{ '/docs/' | relative_url }}">configuration reference</a> for every option, or the <a href="{{ '/use-cases/' | relative_url }}">use cases</a> page for ready-made configs.</p>
   </div>

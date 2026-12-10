@@ -197,6 +197,19 @@ docker build -t rdns .
 docker run -p 53:53/udp -p 53:53/tcp -v /etc/rdns:/etc/rdns rdns
 ```
 
+Recursion is limited to loopback unless `security.allow_recursion` says
+otherwise, and queries reaching a container through `-p` do not come from
+loopback. Set `allow_recursion` in the mounted `/etc/rdns/rdns.toml` to the
+networks your clients use. Do not open it to the internet.
+
+Be careful with the Docker bridge range (e.g. `172.16.0.0/12`). Docker
+Desktop, rootless Docker and some userland-proxy setups rewrite the source
+address of published-port traffic to the bridge gateway, so every client,
+including ones on the internet, appears to come from that range. Allowing
+it is only safe when the published port is bound to a private address
+(`-p 127.0.0.1:53:53/udp` or a LAN IP). Otherwise use `--network host` and
+list your real client networks.
+
 ## Architecture
 
 ```

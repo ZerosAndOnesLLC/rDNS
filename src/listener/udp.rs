@@ -572,7 +572,7 @@ mod tests {
             auth: None,
             rpz: RpzEngine::new(),
             rate_limiter: RateLimiter::new(0),
-            acl: RecursionAcl::default(),
+            acl: RecursionAcl::allow_all(),
             inflight: Arc::new(Semaphore::new(8)),
             rrl: ResponseRateLimiter::new(0),
         });
@@ -627,5 +627,56 @@ mod tests {
             // Now cached: answered synchronously.
             assert!(process_datagram(&wire, src, &ctx, &server).is_some());
         }
+    }
+
+    /// GHSA-7x96-93m8-j7wp: with a default config (no allow_recursion) a
+    /// non-loopback client gets REFUSED; loopback still recurses.
+    #[tokio::test]
+    async fn default_config_refuses_non_loopback_recursion() {
+        let mut b = LabBuilder::new();
+        b.zone("test");
+        b.zone("example.test").a("www.example.test", 1);
+        let lab = b.build().await;
+
+        let cfg = crate::config::Config::parse("[server]\nmode = \"resolver\"\n").unwrap();
+        let cache = CacheStore::new(1000, 0, 86_400, 300);
+        let ctx = Arc::new(QueryContext {
+            cache: cache.clone(),
+            resolver: Some(lab.resolver_with_cache(cache)),
+            auth: None,
+            rpz: RpzEngine::new(),
+            rate_limiter: RateLimiter::new(0),
+            acl: crate::server::recursion_acl(&cfg.security.allow_recursion).unwrap(),
+            inflight: Arc::new(Semaphore::new(8)),
+            rrl: ResponseRateLimiter::new(0),
+        });
+        let server = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let wire = build_query(
+            0x99,
+            &DnsName::from_str("www.example.test").unwrap(),
+            RecordType::A,
+            QueryFlags {
+                rd: true,
+                dnssec_ok: false,
+                cd: false,
+            },
+        )
+        .encode();
+
+        for remote in ["203.0.113.5:5353", "[2001:db8::5]:5353", "10.0.0.5:5353"] {
+            let resp = process_datagram(&wire, remote.parse().unwrap(), &ctx, &server)
+                .expect("refused synchronously");
+            let msg = Message::decode(&resp).unwrap();
+            assert_eq!(
+                msg.header.rcode,
+                crate::protocol::rcode::Rcode::Refused,
+                "{remote}"
+            );
+            assert!(msg.answers.is_empty());
+        }
+        // Loopback is allowed: a cache miss goes to the resolution task.
+        assert!(
+            process_datagram(&wire, "127.0.0.1:5353".parse().unwrap(), &ctx, &server).is_none()
+        );
     }
 }

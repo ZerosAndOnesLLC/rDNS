@@ -68,11 +68,12 @@ Key security properties and the settings that matter:
 
 ### Network exposure
 
-- **Open resolver risk:** `security.allow_recursion` is empty by default,
-  which allows recursion from **any** source. On any server reachable from the
-  internet, set it to your client networks, for example
-  `allow_recursion = ["127.0.0.0/8", "::1/128", "10.0.0.0/8"]`. Otherwise
-  the server can be abused for DNS amplification attacks.
+- **Open resolver risk:** when `security.allow_recursion` is unset or empty,
+  only loopback may make recursive queries (1.20.0 and earlier allowed **any**
+  source). Set it to your client networks, for example
+  `allow_recursion = ["127.0.0.0/8", "::1/128", "10.0.0.0/8"]`. Never allow
+  `0.0.0.0/0` or `::/0` on a server reachable from the internet: an open
+  resolver can be abused for DNS amplification attacks.
 - **Rate limiting:** `security.rate_limit` (default 1000 queries/second per
   source IP) is a per-IP token bucket. Memory is bounded by capping tracked
   IPs per shard. Set it to `0` only behind another rate limiter.
