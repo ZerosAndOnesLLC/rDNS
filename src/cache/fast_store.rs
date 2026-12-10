@@ -29,10 +29,13 @@ const EVICT_DIVISOR: usize = 10;
 /// Default total byte budget for cached entries (`cache.max_bytes`).
 pub const DEFAULT_MAX_BYTES: usize = 512 * 1024 * 1024;
 
-/// Smallest accepted `cache.max_bytes`. Below this the per-entry cutoff
-/// (1/10 of a shard's share) gets so small that ordinary answers stop
-/// being cached.
-pub const MIN_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Smallest accepted `cache.max_bytes` (each shard gets 256 KiB).
+pub const MIN_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Entries up to this estimated size are always cacheable (if it fits in
+/// half a shard), however small `max_bytes` is: ordinary large answers —
+/// a dozen NS with glue, a DNSKEY set — must not miss on every query.
+const MIN_ENTRY_CUTOFF: usize = 64 * 1024;
 
 /// Map-side bytes charged per entry on top of the entry itself: the hash
 /// bucket (`(u64, Slot)`, 48 bytes) and the `Arc`'s two counters.
@@ -368,7 +371,11 @@ impl FastCacheStore {
     ) -> Self {
         let max_per_shard = max_entries / NUM_SHARDS + 1;
         let max_bytes_per_shard = max_bytes / NUM_SHARDS + 1;
-        let max_entry_bytes = max_bytes_per_shard / EVICT_DIVISOR;
+        // An entry may take 1/10 of its shard, or MIN_ENTRY_CUTOFF if that is
+        // more (at most half a shard). Larger answers are served but never
+        // cached, so every query for them is resolved upstream again.
+        let max_entry_bytes = (max_bytes_per_shard / EVICT_DIVISOR)
+            .max(MIN_ENTRY_CUTOFF.min(max_bytes_per_shard / 2));
         let shards = (0..NUM_SHARDS)
             .map(|_| Shard {
                 map: RwLock::new(ShardMap::with_capacity(max_per_shard / 4)),
@@ -548,8 +555,9 @@ impl FastCacheStore {
 
         // The entry, plus what the map holds for it: the key's name and a
         // fixed share for the hash bucket and the Arc header.
-        let bytes =
-            entry.approx_bytes() + crate::cache::entry::name_heap(&key.name) + PER_ENTRY_OVERHEAD;
+        let bytes = entry.approx_bytes(&key.name)
+            + crate::cache::entry::name_heap(&key.name)
+            + PER_ENTRY_OVERHEAD;
         if bytes > cfg.max_entry_bytes {
             // Too big to cache without crowding out a slice of its shard:
             // served to the client, never stored.
@@ -896,9 +904,11 @@ mod tests {
         store.insert(key.clone(), entry);
         // stale disabled by default
         assert!(store.lookup_stale(&key).is_none());
+        assert!(store.stats().bytes > 0);
         // ...and the expired entry is opportunistically removed.
         assert!(store.lookup(&key).is_none());
         assert_eq!(store.stats().entries, 0);
+        assert_eq!(store.stats().bytes, 0, "remove_if releases its bytes");
     }
 
     #[test]
@@ -1025,6 +1035,7 @@ mod tests {
     fn item(name: &str, backdate: u32, ttl: u32) -> (u64, CacheKey, Arc<CacheEntry>) {
         let mut e = make_entry(name, Ipv4Addr::new(1, 2, 3, 4), ttl);
         e.backdate(backdate);
+        e.charged_bytes = 100;
         let seed = HashSeed::random();
         (seed.hash_one(name), make_key(name), Arc::new(e))
     }
@@ -1115,12 +1126,18 @@ mod tests {
         assert!(!map.insert(42, k, e));
         assert_eq!(map.len, 3);
         let two = DnsName::from_str("two.example").unwrap();
+        assert_eq!(map.bytes, 300);
         assert!(map.remove_if(42, &two, RecordType::A, RecordClass::IN, |_| true));
+        assert_eq!(
+            map.bytes, 200,
+            "remove_if (collision list) releases its bytes"
+        );
         assert!(!map.remove_if(42, &two, RecordType::A, RecordClass::IN, |_| true));
         assert!(map.get(42, &two, RecordType::A, RecordClass::IN).is_none());
         assert_eq!(map.retain(|i| i.key.name.to_string().starts_with("one")), 1);
         assert_eq!(map.len, 1);
         assert_eq!(map.map.len(), 1);
+        assert_eq!(map.bytes, 100);
     }
 
     /// An answer of `n` TXT records of 255 bytes each (~800 B per record
@@ -1145,7 +1162,9 @@ mod tests {
 
     /// What the store charges for `entry` under `key`.
     fn charged(key: &CacheKey, entry: &CacheEntry) -> usize {
-        entry.approx_bytes() + crate::cache::entry::name_heap(&key.name) + PER_ENTRY_OVERHEAD
+        entry.approx_bytes(&key.name)
+            + crate::cache::entry::name_heap(&key.name)
+            + PER_ENTRY_OVERHEAD
     }
 
     fn txt_key(name: &str) -> CacheKey {
@@ -1183,9 +1202,12 @@ mod tests {
 
     #[test]
     fn oversized_answer_is_not_cached() {
-        let max_bytes = NUM_SHARDS * 100_000; // max entry ~10 KB
+        // 100 KB per shard: the cutoff is the 64 KiB floor, capped at half
+        // a shard (50 KB).
+        let max_bytes = NUM_SHARDS * 100_000;
         let store = FastCacheStore::with_limits(1000, max_bytes, 60, 86400, 300);
-        store.insert(txt_key("big.example"), big_entry("big.example", 40));
+        assert_eq!(store.inner.cfg.max_entry_bytes, 50_000);
+        store.insert(txt_key("big.example"), big_entry("big.example", 80));
         assert!(store.lookup(&txt_key("big.example")).is_none());
         assert_eq!(store.stats().bytes, 0);
         store.insert(txt_key("ok.example"), big_entry("ok.example", 2));
@@ -1241,7 +1263,8 @@ mod tests {
             crate::protocol::rcode::Rcode::NoError,
         );
         let headers = 65_000 * std::mem::size_of::<Vec<u8>>();
-        assert!(entry.approx_bytes() >= headers, "{}", entry.approx_bytes());
+        let charge = entry.approx_bytes(&DnsName::from_str("evil.example").unwrap());
+        assert!(charge >= headers, "{charge}");
 
         let store = FastCacheStore::new(1_000_000, 60, 86400, 300);
         store.insert(txt_key("evil.example"), entry);
@@ -1269,5 +1292,22 @@ mod tests {
                 "insert {i}: {shard_bytes} > {budget}"
             );
         }
+    }
+
+    /// At the minimum budget an answer bigger than 1/10 of a shard but
+    /// under the 64 KiB floor is still cached.
+    #[test]
+    fn cutoff_floor_keeps_large_answers_cacheable_at_min_budget() {
+        let store = FastCacheStore::with_limits(1_000_000, MIN_MAX_BYTES, 60, 86400, 300);
+        let shard_tenth = store.inner.cfg.max_bytes_per_shard / EVICT_DIVISOR;
+        let key = txt_key("big.example");
+        let entry = big_entry("big.example", 40);
+        let charge = charged(&key, &entry);
+        assert!(
+            charge > shard_tenth && charge < 64 * 1024,
+            "{charge} vs {shard_tenth}"
+        );
+        store.insert(key.clone(), entry);
+        assert!(store.lookup(&key).is_some());
     }
 }

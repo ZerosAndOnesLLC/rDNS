@@ -116,12 +116,12 @@ pub struct CacheConfig {
     pub max_entries: usize,
 
     /// Total byte budget for cached answers: the estimated in-memory size
-    /// of each entry (parsed records, two cached wire forms, key and map
-    /// overhead — roughly 3x the answer's wire size plus ~150 bytes per
-    /// record). Evicts oldest entries when exceeded, like `max_entries`.
-    /// An entry estimated above `max_bytes / 2560` is not cached (~200 KiB
-    /// at the default, i.e. answers up to roughly 60 KB of wire). Minimum
-    /// 16 MiB.
+    /// of each entry (parsed records, the two cached wire forms, key and
+    /// map overhead; typically 0.5-3 KB per entry). Evicts oldest entries
+    /// when exceeded, like `max_entries`. An entry estimated above
+    /// `max_bytes / 2560`, or 64 KiB if that is larger, is served but not
+    /// cached, so queries for it always go upstream (~200 KiB at the
+    /// default). Minimum 64 MiB.
     #[serde(default = "default_max_bytes")]
     pub max_bytes: usize,
 
@@ -537,7 +537,7 @@ impl Config {
         let min = crate::cache::fast_store::MIN_MAX_BYTES;
         if cfg.cache.max_bytes < min {
             anyhow::bail!(
-                "cache.max_bytes = {} is below the minimum of {} bytes (16 MiB); it is a byte count, e.g. 536_870_912 for 512 MiB",
+                "cache.max_bytes = {} is below the minimum of {} bytes (64 MiB); it is a byte count, e.g. 536_870_912 for 512 MiB",
                 cfg.cache.max_bytes,
                 min
             );
@@ -684,14 +684,14 @@ mod tests {
 
     #[test]
     fn small_cache_max_bytes_is_rejected() {
-        for small in ["512", "1048576", "0"] {
+        for small in ["512", "1048576", "0", "16_777_216"] {
             let err = Config::parse(&format!("{MINIMAL}[cache]\nmax_bytes = {small}\n"))
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("max_bytes"), "{small}: {err}");
         }
-        let ok = Config::parse(&format!("{MINIMAL}[cache]\nmax_bytes = 16_777_216\n")).unwrap();
-        assert_eq!(ok.cache.max_bytes, 16 * 1024 * 1024);
+        let ok = Config::parse(&format!("{MINIMAL}[cache]\nmax_bytes = 67_108_864\n")).unwrap();
+        assert_eq!(ok.cache.max_bytes, 64 * 1024 * 1024);
         assert_eq!(
             Config::parse(MINIMAL).unwrap().cache.max_bytes,
             crate::cache::fast_store::DEFAULT_MAX_BYTES

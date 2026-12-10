@@ -1,6 +1,6 @@
 use super::clock;
 use crate::dnssec::ValidationStatus;
-use crate::protocol::name::DnsName;
+use crate::protocol::name::{CompressionMap, DnsName};
 use crate::protocol::rcode::Rcode;
 use crate::protocol::rdata::RData;
 use crate::protocol::record::{RecordClass, RecordType, ResourceRecord};
@@ -120,34 +120,45 @@ impl CacheEntry {
         }
     }
 
-    /// Approximate heap + inline bytes this entry holds once cached, for
-    /// the cache's byte budget: the entry itself, each record's parsed
-    /// form counted allocation by allocation (so adversarial rdata such as
-    /// a TXT of thousands of empty strings is charged what it really
-    /// holds), and the two lazily-built wire forms ([`CacheEntry::wire`],
-    /// [`CacheEntry::wire_do`]) a hit can fill in, counted at wire size.
-    pub fn approx_bytes(&self) -> usize {
-        let mut scratch = Vec::new();
+    /// Approximate heap + inline bytes this entry holds once cached under
+    /// `qname`, for the cache's byte budget: the entry itself, each
+    /// record's parsed form counted allocation by allocation (so
+    /// adversarial rdata such as a TXT of thousands of empty strings is
+    /// charged what it really holds), and the two lazily-built wire forms
+    /// ([`CacheEntry::wire`], [`CacheEntry::wire_do`]) a hit can fill in.
+    /// The wire forms are measured by encoding the question and records the
+    /// way they are built (label compression included), so names that
+    /// compress well on the wire aren't over-charged, and long query names
+    /// on record-less entries aren't under-charged.
+    pub fn approx_bytes(&self, qname: &DnsName) -> usize {
         let sections = [&self.answers, &self.authority, &self.additional];
         let vec_slots: usize = sections
             .iter()
             .map(|v| heap(v.capacity() * std::mem::size_of::<ResourceRecord>()))
             .sum();
-        let records: usize = sections
+        let parsed: usize = sections
             .iter()
             .flat_map(|v| v.iter())
-            .map(|rr| {
-                scratch.clear();
-                rr.rdata.encode(&mut scratch);
-                // owner name + type/class/ttl/rdlength + rdata
-                let wire = rr.name.wire_len() + 10 + scratch.len();
-                name_heap(&rr.name) + rdata_heap(&rr.rdata) + 2 * wire
-            })
+            .map(|rr| name_heap(&rr.name) + rdata_heap(&rr.rdata))
             .sum();
+        // Each wire form holds the question plus (at most) every answer and
+        // authority record, and a u32 TTL offset per record.
+        let mut buf = vec![0u8; WIRE_HEADER_LEN];
+        let mut map = CompressionMap::default();
+        qname.encode_compressed(&mut buf, &mut map);
+        buf.extend_from_slice(&[0; 4]); // qtype + qclass
+        let mut wire_records = 0;
+        for rr in self.answers.iter().chain(&self.authority) {
+            rr.encode_compressed(&mut buf, &mut map);
+            wire_records += 1;
+        }
+        let one_form = heap(buf.len() - WIRE_HEADER_LEN) + heap(wire_records * 4);
+        // `wire` sits inline in the entry; `wire_do` is boxed.
         std::mem::size_of::<CacheEntry>()
-            + std::mem::size_of::<CachedWire>() * 2
+            + heap(std::mem::size_of::<CachedWire>())
+            + 2 * one_form
             + vec_slots
-            + records
+            + parsed
     }
 
     /// Record the validation status of the data.
@@ -321,6 +332,10 @@ impl CacheEntry {
             .collect()
     }
 }
+
+/// DNS header length: wire forms are compressed against a message whose
+/// question starts after it.
+const WIRE_HEADER_LEN: usize = 12;
 
 /// Bookkeeping charged per heap allocation on top of its payload (a
 /// conservative figure for the allocator's header and rounding).
@@ -528,5 +543,206 @@ mod tests {
     fn entry_stays_compact() {
         assert!(std::mem::size_of::<CacheEntry>() <= 168);
         assert!(std::mem::size_of::<CachedWire>() <= 40);
+    }
+
+    fn one(rdata: RData, rtype: RecordType) -> CacheEntry {
+        let rr = ResourceRecord {
+            name: DnsName::from_str("www.example.test").unwrap(),
+            rtype,
+            rclass: RecordClass::IN,
+            ttl: 300,
+            rdata,
+        };
+        CacheEntry::new(vec![rr], vec![], vec![], 300, false, Rcode::NoError)
+    }
+
+    fn long_name(tag: &str) -> DnsName {
+        // ~200 octets sharing no suffix but the root with the query name
+        // or with each other (distinct tags), so nothing compresses.
+        let label = tag.repeat(60);
+        DnsName::from_str(&format!("{label}.{label}.{label}.{tag}")).unwrap()
+    }
+
+    /// Every rdata variant is charged its payload in the parsed form and
+    /// in both wire forms: dropping a variant's term from the estimate
+    /// fails here.
+    #[test]
+    fn every_rdata_variant_is_charged_its_payload() {
+        use crate::protocol::rdata::{CaaData, SoaData, SrvData, SvcbData};
+        let q = DnsName::from_str("www.example.test").unwrap();
+        let base = one(RData::A(Ipv4Addr::new(192, 0, 2, 1)), RecordType::A).approx_bytes(&q);
+        let blob = vec![7u8; 1000];
+        let n = long_name("n");
+        let cases: Vec<(&str, CacheEntry, usize)> = vec![
+            (
+                "NS",
+                one(RData::NS(n.clone()), RecordType::NS),
+                n.wire_len(),
+            ),
+            (
+                "CNAME",
+                one(RData::CNAME(n.clone()), RecordType::CNAME),
+                n.wire_len(),
+            ),
+            (
+                "DNAME",
+                one(RData::DNAME(n.clone()), RecordType::DNAME),
+                n.wire_len(),
+            ),
+            (
+                "PTR",
+                one(RData::PTR(n.clone()), RecordType::PTR),
+                n.wire_len(),
+            ),
+            (
+                "MX",
+                one(
+                    RData::MX {
+                        preference: 10,
+                        exchange: n.clone(),
+                    },
+                    RecordType::MX,
+                ),
+                n.wire_len(),
+            ),
+            (
+                "SOA",
+                one(
+                    RData::SOA(SoaData {
+                        mname: long_name("m"),
+                        rname: long_name("r"),
+                        serial: 1,
+                        refresh: 1,
+                        retry: 1,
+                        expire: 1,
+                        minimum: 1,
+                    }),
+                    RecordType::SOA,
+                ),
+                long_name("m").wire_len() + long_name("r").wire_len(),
+            ),
+            (
+                "TXT",
+                one(RData::TXT(vec![blob[..250].to_vec(); 4]), RecordType::TXT),
+                1000,
+            ),
+            (
+                "SRV",
+                one(
+                    RData::SRV(SrvData {
+                        priority: 1,
+                        weight: 1,
+                        port: 53,
+                        target: n.clone(),
+                    }),
+                    RecordType::SRV,
+                ),
+                n.wire_len(),
+            ),
+            (
+                "CAA",
+                one(
+                    RData::CAA(CaaData {
+                        flags: 0,
+                        tag: "issue".into(),
+                        value: blob.clone(),
+                    }),
+                    RecordType::CAA,
+                ),
+                1000,
+            ),
+            (
+                "HINFO",
+                one(
+                    RData::HINFO {
+                        cpu: blob[..200].to_vec(),
+                        os: blob[..200].to_vec(),
+                    },
+                    RecordType::HINFO,
+                ),
+                400,
+            ),
+            (
+                "SVCB",
+                one(
+                    RData::SVCB(SvcbData {
+                        priority: 1,
+                        target: n.clone(),
+                        params: blob.clone(),
+                    }),
+                    RecordType::SVCB,
+                ),
+                n.wire_len() + 1000,
+            ),
+            (
+                "Raw (RRSIG/DNSKEY/NSEC...)",
+                one(
+                    RData::Raw {
+                        type_code: 48,
+                        data: blob.clone(),
+                    },
+                    RecordType::from(48),
+                ),
+                1000,
+            ),
+        ];
+        for (what, entry, payload) in cases {
+            let extra = entry.approx_bytes(&q).saturating_sub(base);
+            assert!(
+                extra >= 3 * payload,
+                "{what}: charged {extra} over base for {payload} payload"
+            );
+        }
+    }
+
+    /// The cached wire forms hold the question: a record-less entry for a
+    /// long query name is charged that name twice.
+    #[test]
+    fn record_less_entry_charges_the_question() {
+        let short = DnsName::from_str("a.test").unwrap();
+        let long = long_name("q");
+        let entry = CacheEntry::new(vec![], vec![], vec![], 300, true, Rcode::NoError);
+        let extra = entry.approx_bytes(&long) - entry.approx_bytes(&short);
+        assert!(extra >= 2 * (long.wire_len() - short.wire_len()), "{extra}");
+    }
+
+    /// Names that compress on the wire are charged at their compressed
+    /// size, not once per record: 150 NS pointing at one long name.
+    #[test]
+    fn wire_forms_are_charged_compressed() {
+        let q = DnsName::from_str("www.example.test").unwrap();
+        let target = long_name("t");
+        let rr = ResourceRecord {
+            name: q.clone(),
+            rtype: RecordType::NS,
+            rclass: RecordClass::IN,
+            ttl: 300,
+            rdata: RData::NS(target.clone()),
+        };
+        let entry = CacheEntry::new(vec![rr; 150], vec![], vec![], 300, false, Rcode::NoError);
+        let parsed_names = 150 * (target.wire_len() + ALLOC_OVERHEAD);
+        let charge = entry.approx_bytes(&q);
+        // Parsed names are real memory; the wire forms add only a little.
+        assert!(charge >= parsed_names);
+        assert!(
+            charge < parsed_names + 150 * 120 + 150 * 2 * 40 + 4096,
+            "{charge}"
+        );
+    }
+
+    /// Record vectors are charged at capacity, not length: a decoder that
+    /// over-allocates holds that memory.
+    #[test]
+    fn record_vectors_are_charged_at_capacity() {
+        let q = DnsName::from_str("www.example.test").unwrap();
+        let tight = one(RData::A(Ipv4Addr::new(192, 0, 2, 1)), RecordType::A);
+        let mut answers = Vec::with_capacity(256);
+        answers.extend(tight.answers.iter().cloned());
+        let roomy = CacheEntry::new(answers, vec![], vec![], 300, false, Rcode::NoError);
+        let extra = roomy.approx_bytes(&q) - tight.approx_bytes(&q);
+        assert!(
+            extra >= 255 * std::mem::size_of::<ResourceRecord>(),
+            "{extra}"
+        );
     }
 }

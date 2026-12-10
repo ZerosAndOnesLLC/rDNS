@@ -71,7 +71,7 @@ connection = "postgresql://rdns:password@localhost:5432/rdns"</code></pre>
     <h2><code>[cache]</code></h2>
     <pre><code>[cache]
 max_entries = 1_000_000
-max_bytes = 536_870_912   # 512 MiB budget (min 16 MiB); oldest evicted when either limit is hit; entries over max_bytes/2560 are not cached
+max_bytes = 536_870_912   # 512 MiB budget (min 64 MiB); oldest evicted when either limit is hit; entries over max_bytes/2560 (min 64 KiB) are not cached
 max_ttl = 86400
 min_ttl = 60
 negative_ttl = 300
