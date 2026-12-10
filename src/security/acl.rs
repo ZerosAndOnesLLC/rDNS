@@ -58,42 +58,74 @@ pub struct RecursionAcl {
 
 /// Parse one ACL entry: an address (`10.0.0.1`, `::1`), CIDR
 /// (`10.0.0.0/8`, `fd00::/8`) or IPv4 address with a dotted netmask
-/// (`10.0.0.0/255.0.0.0`).
+/// (`10.0.0.0/255.0.0.0`). IPv4-mapped IPv6 entries (`::ffff:10.0.0.0/104`)
+/// are stored as their IPv4 equivalent, since sources are compared in that
+/// form.
 fn parse_entry(s: &str) -> Result<CidrEntry, String> {
-    let Some((addr_str, prefix_str)) = s.split_once('/') else {
-        let addr: IpAddr = s.parse().map_err(|_| match s.to_ascii_lowercase().as_str() {
-            "localhost" | "localnets" | "any" | "none" => format!(
-                "named ACLs like \"{s}\" are not supported; list addresses or CIDRs (e.g. \"127.0.0.0/8\", \"::1/128\")"
-            ),
-            _ => "not an IP address or CIDR".to_string(),
-        })?;
-        let prefix_len = if addr.is_ipv4() { 32 } else { 128 };
-        return Ok(CidrEntry { addr, prefix_len });
+    let (addr_str, prefix_str) = match s.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (s, None),
     };
-    let addr: IpAddr = addr_str
-        .parse()
-        .map_err(|_| format!("\"{addr_str}\" is not an IP address"))?;
-    let max_prefix: u8 = if addr.is_ipv4() { 32 } else { 128 };
-    let prefix_len = if let Ok(p) = prefix_str.parse::<u8>() {
-        p
-    } else if let (IpAddr::V4(_), Ok(mask)) = (addr, prefix_str.parse::<std::net::Ipv4Addr>()) {
-        let bits = u32::from(mask);
-        // A netmask must be contiguous ones followed by zeros.
-        if bits.leading_ones() + bits.trailing_zeros() != 32 {
-            return Err(format!("\"{prefix_str}\" is not a contiguous netmask"));
+    let addr: IpAddr = addr_str.parse().map_err(|_| match s.to_ascii_lowercase().as_str() {
+        "localhost" | "localnets" | "any" | "none" => format!(
+            "named ACLs like \"{s}\" are not supported; list addresses or CIDRs (e.g. \"127.0.0.0/8\", \"::1/128\")"
+        ),
+        _ if prefix_str.is_some() => format!("\"{addr_str}\" is not an IP address"),
+        _ => "not an IP address or CIDR".to_string(),
+    })?;
+    let max_prefix: u32 = if addr.is_ipv4() { 32 } else { 128 };
+    let prefix_len: u32 = match prefix_str {
+        None => max_prefix,
+        Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+            // Digits only (no "+8"); u32 so any too-large number gets the
+            // range message below rather than a parse error.
+            p.parse().unwrap_or(u32::MAX)
         }
-        bits.leading_ones() as u8
-    } else {
-        return Err(format!(
-            "\"{prefix_str}\" is not a prefix length or netmask"
-        ));
+        Some(p) => match (addr, p.parse::<std::net::Ipv4Addr>()) {
+            (IpAddr::V4(_), Ok(mask)) => {
+                let bits = u32::from(mask);
+                // A netmask must be contiguous ones followed by zeros.
+                if bits.leading_ones() + bits.trailing_zeros() != 32 {
+                    return Err(format!("\"{p}\" is not a contiguous netmask"));
+                }
+                bits.leading_ones()
+            }
+            _ => return Err(format!("\"{p}\" is not a prefix length or netmask")),
+        },
     };
     if prefix_len > max_prefix {
         return Err(format!(
             "prefix length {prefix_len} exceeds {max_prefix} for this address family"
         ));
     }
-    Ok(CidrEntry { addr, prefix_len })
+    // A /0 matches every address of the family. Only accept it written as
+    // the unspecified address, so a typo like "10.0.0.0/0" (for /8) can't
+    // open recursion to everyone.
+    if prefix_len == 0 && !addr.is_unspecified() {
+        let any = if addr.is_ipv4() { "0.0.0.0/0" } else { "::/0" };
+        return Err(format!(
+            "/0 matches every address; write \"{any}\" if that is intended"
+        ));
+    }
+    // Sources are canonicalized from IPv4-mapped IPv6 to IPv4 before
+    // matching, so a mapped entry must be too or it can never match.
+    if let IpAddr::V6(v6) = addr
+        && let Some(v4) = v6.to_ipv4_mapped()
+    {
+        if prefix_len < 96 {
+            return Err(format!(
+                "IPv4-mapped entry needs a prefix of at least 96; write the IPv4 form \"{v4}\" instead"
+            ));
+        }
+        return Ok(CidrEntry {
+            addr: IpAddr::V4(v4),
+            prefix_len: (prefix_len - 96) as u8,
+        });
+    }
+    Ok(CidrEntry {
+        addr,
+        prefix_len: prefix_len as u8,
+    })
 }
 
 impl RecursionAcl {
@@ -201,7 +233,17 @@ mod tests {
             "10.0.0.0/8;",
             "10.0.0.0/255.0.255.0",
             "10.0.0.0/33",
+            "10.0.0.0/256",
             "::/129",
+            "fd00::/300",
+            "10.0.0.0/+8",
+            "10.0.0.0/",
+            "10.0.0.0/0",
+            "10.0.0.0/0.0.0.0",
+            "10.1.2.3/0",
+            "fd00::/0",
+            "::ffff:10.0.0.0/64",
+            "fd00::/255.0.0.0",
             "fd00::/ffff::",
             "not-an-ip",
             "",
@@ -229,5 +271,64 @@ mod tests {
     fn surrounding_whitespace_is_ignored() {
         let acl = parse_one("  192.168.1.0/24 ").unwrap();
         assert!(acl.is_allowed(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 7))));
+    }
+
+    #[test]
+    fn prefix_errors_name_the_range() {
+        for bad in ["10.0.0.0/256", "fd00::/300"] {
+            let err = parse_one(bad).unwrap_err().to_string();
+            assert!(err.contains("exceeds"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn explicit_any_is_accepted() {
+        let acl = RecursionAcl::parse(&["0.0.0.0/0".to_string(), "::/0".to_string()]).unwrap();
+        assert!(acl.is_allowed(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+        assert!(acl.is_allowed("2001:db8::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn netmask_boundaries() {
+        assert!(parse_one("0.0.0.0/0.0.0.0").is_ok());
+        let host = parse_one("10.1.2.3/255.255.255.255").unwrap();
+        assert!(host.is_allowed(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))));
+        assert!(!host.is_allowed(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 4))));
+        // Leading zeros are digits: "08" is /8.
+        assert!(parse_one("10.0.0.0/08").is_ok());
+    }
+
+    #[test]
+    fn ipv4_mapped_entries_match_v4_and_mapped_sources() {
+        for entry in ["::ffff:10.0.0.0/104", "::ffff:10.0.0.1"] {
+            let acl = parse_one(entry).unwrap();
+            assert!(
+                acl.is_allowed(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+                "{entry}"
+            );
+            assert!(
+                acl.is_allowed("::ffff:10.0.0.1".parse().unwrap()),
+                "{entry}"
+            );
+            assert!(
+                !acl.is_allowed(IpAddr::V4(Ipv4Addr::new(11, 0, 0, 1))),
+                "{entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_bad_entry_is_reported() {
+        let err = RecursionAcl::parse(&[
+            "localhost".to_string(),
+            "10.0.0.0/8".to_string(),
+            "10.0.0.0/33".to_string(),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("localhost") && err.contains("10.0.0.0/33"),
+            "{err}"
+        );
     }
 }

@@ -5,6 +5,7 @@ use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::{EnvFilter, fmt};
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     pub server: ServerConfig,
 
@@ -40,6 +41,7 @@ pub struct Config {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EdnsConfig {
     /// UDP payload size we advertise on OPT records — both on responses
     /// (telling clients how big an answer they can send us over UDP) and on
@@ -64,6 +66,7 @@ fn default_edns_udp_payload_size() -> u16 {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     pub mode: ServerMode,
 
@@ -86,6 +89,7 @@ pub enum ServerMode {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListenersConfig {
     #[serde(default = "default_udp_addrs")]
     pub udp: Vec<SocketAddr>,
@@ -98,6 +102,7 @@ pub struct ListenersConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TlsListenerConfig {
     pub addresses: Vec<SocketAddr>,
     pub cert: PathBuf,
@@ -105,6 +110,7 @@ pub struct TlsListenerConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CacheConfig {
     #[serde(default = "default_max_entries")]
     pub max_entries: usize,
@@ -136,6 +142,7 @@ pub struct CacheConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResolverConfig {
     #[serde(default)]
     pub forwarders: Vec<String>,
@@ -218,6 +225,7 @@ pub struct ResolverConfig {
 
 /// Per-domain forwarding configuration.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ForwardZoneConfig {
     /// Domain name to match (e.g. "corp.example.com").
     pub name: String,
@@ -233,6 +241,7 @@ pub struct ForwardZoneConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthoritativeConfig {
     #[serde(default = "default_auth_source")]
     pub source: AuthSource,
@@ -253,17 +262,20 @@ pub enum AuthSource {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DatabaseConfig {
     pub connection: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ControlConfig {
     #[serde(default = "default_control_socket")]
     pub socket: PathBuf,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MetricsConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -273,6 +285,7 @@ pub struct MetricsConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LoggingConfig {
     #[serde(default = "default_log_level")]
     pub level: String,
@@ -295,6 +308,7 @@ pub enum LogFormat {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SecurityConfig {
     #[serde(default = "default_true")]
     pub sandbox: bool,
@@ -475,6 +489,7 @@ impl Default for SecurityConfig {
 
 /// Response Policy Zone configuration.
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct RpzConfig {
     /// RPZ zone files to load at startup.
     #[serde(default)]
@@ -483,6 +498,7 @@ pub struct RpzConfig {
 
 /// A single RPZ zone file reference.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RpzZoneConfig {
     /// Policy zone name (e.g. "rpz.local").
     pub name: String,
@@ -590,5 +606,21 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("localnets"), "{err}");
+    }
+
+    /// A misspelled or misplaced key must be an error, not silently
+    /// ignored: an ignored `allow_recursion` leaves recursion open.
+    #[test]
+    fn unknown_or_misplaced_keys_are_rejected() {
+        for bad in [
+            "[security]\nallow-recursion = [\"10.0.0.0/8\"]\n",
+            "allow_recursion = [\"10.0.0.0/8\"]\n",
+        ] {
+            assert!(Config::parse(&format!("{MINIMAL}{bad}")).is_err(), "{bad}");
+        }
+        assert!(
+            Config::parse("[server]\nmode = \"resolver\"\nallow_recursion = [\"10.0.0.0/8\"]\n")
+                .is_err()
+        );
     }
 }
