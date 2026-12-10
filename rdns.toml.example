@@ -104,6 +104,12 @@ format = "json"
 [security]
 sandbox = true
 rate_limit = 1000
+# Sources allowed to make recursive queries. Unset or empty means loopback
+# only. Add your client networks to serve them, for example
+#   allow_recursion = ["127.0.0.0/8", "::1/128", "10.0.0.0/8", "192.168.0.0/16"]
+# Never use ["0.0.0.0/0", "::/0"] on an internet-facing server: an open
+# resolver gets abused for DNS amplification attacks.
+allow_recursion = ["127.0.0.0/8", "::1/128"]
 
 [edns]
 # UDP payload size we advertise on OPT records. 1232 follows DNS Flag Day

@@ -131,7 +131,6 @@ pub async fn serve(
 
         let acceptor = acceptor.clone();
         let ctx = ctx.clone();
-        let recursion_allowed = ctx.acl.is_allowed(src.ip());
 
         tokio::spawn(async move {
             let _permit = permit; // held until task completes
@@ -159,7 +158,7 @@ pub async fn serve(
                 write_timeout: DOT_WRITE_TIMEOUT,
                 query_timeout: super::effective_query_timeout(DOT_QUERY_TIMEOUT),
             };
-            if let Err(e) = serve_connection(rd, wr, ctx, recursion_allowed, src, &cfg).await {
+            if let Err(e) = serve_connection(rd, wr, ctx, src, &cfg).await {
                 tracing::debug!(%src, error = %e, "DoT connection error");
             }
         });

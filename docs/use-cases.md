@@ -23,7 +23,10 @@ qname_minimization = true
 
 [cache]
 max_entries = 1_000_000
-serve_stale = true</code></pre>
+serve_stale = true
+
+[security]
+allow_recursion = ["127.0.0.0/8", "::1/128", "192.168.0.0/16"]   # your LAN; unset = loopback only</code></pre>
       </div>
 
       <div class="use-case">
@@ -52,7 +55,10 @@ file = "/etc/rdns/rpz/blocklist.rpz"
 
 [[rpz.zones]]
 name = "rpz.malware"
-file = "/etc/rdns/rpz/malware.rpz"</code></pre>
+file = "/etc/rdns/rpz/malware.rpz"
+
+[security]
+allow_recursion = ["127.0.0.0/8", "::1/128", "192.168.0.0/16"]   # clients to filter</code></pre>
       </div>
 
       <div class="use-case">
@@ -78,6 +84,9 @@ tcp = ["0.0.0.0:53", "[::]:53"]</code></pre>
         <pre><code>[listeners]
 udp = ["192.168.1.1:53", "192.168.1.254:53"]
 tcp = ["192.168.1.1:53", "192.168.1.254:53"]</code></pre>
+        <p>Either way, let LAN clients recurse on every node (unset means loopback only):</p>
+        <pre><code>[security]
+allow_recursion = ["127.0.0.0/8", "::1/128", "192.168.1.0/24"]</code></pre>
       </div>
 
     </div>

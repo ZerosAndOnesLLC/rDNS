@@ -48,9 +48,9 @@ impl CidrEntry {
     }
 }
 
-/// Access control list for recursion.
-/// If the ACL is empty, all sources are allowed (open resolver — not recommended).
-/// If populated, only matching source IPs may use recursion.
+/// Access control list for recursion: only matching source IPs may use
+/// recursion. An empty ACL allows nobody — an open resolver must be asked
+/// for explicitly with `0.0.0.0/0` and `::/0`, never reached by accident.
 #[derive(Debug, Clone, Default)]
 pub struct RecursionAcl {
     entries: Vec<CidrEntry>,
@@ -157,20 +157,19 @@ impl RecursionAcl {
         Ok(Self { entries })
     }
 
-    /// Check if a source IP is allowed to use recursion.
-    /// Returns `true` if the ACL is empty (allow all) or if the IP matches any entry.
-    #[inline]
-    pub fn is_allowed(&self, ip: IpAddr) -> bool {
-        if self.entries.is_empty() {
-            return true;
-        }
-        let ip = canonicalize_ip(ip);
-        self.entries.iter().any(|e| e.contains(ip))
+    /// Allow every source (`0.0.0.0/0`, `::/0`): for tests that exercise
+    /// recursion without an ACL in the way.
+    #[cfg(test)]
+    pub fn allow_all() -> Self {
+        Self::parse(&["0.0.0.0/0".to_string(), "::/0".to_string()]).expect("valid CIDRs")
     }
 
-    /// Whether the ACL has any entries configured.
-    pub fn is_configured(&self) -> bool {
-        !self.entries.is_empty()
+    /// Check if a source IP is allowed to use recursion: only if it
+    /// matches an entry. An empty ACL denies everyone.
+    #[inline]
+    pub fn is_allowed(&self, ip: IpAddr) -> bool {
+        let ip = canonicalize_ip(ip);
+        self.entries.iter().any(|e| e.contains(ip))
     }
 }
 
@@ -180,10 +179,10 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     #[test]
-    fn test_empty_acl_allows_all() {
+    fn test_empty_acl_denies_all() {
         let acl = RecursionAcl::default();
-        assert!(acl.is_allowed(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))));
-        assert!(acl.is_allowed(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(!acl.is_allowed(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))));
+        assert!(!acl.is_allowed(IpAddr::V6(Ipv6Addr::LOCALHOST)));
     }
 
     #[test]

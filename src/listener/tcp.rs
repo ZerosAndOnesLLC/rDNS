@@ -96,7 +96,6 @@ pub(crate) async fn serve_listener(
         }
 
         let ctx = ctx.clone();
-        let recursion_allowed = ctx.acl.is_allowed(src.ip());
         tokio::spawn(async move {
             let _permit = permit; // held until task completes
             let _source_slot = source_slot;
@@ -108,7 +107,7 @@ pub(crate) async fn serve_listener(
                 write_timeout: TCP_WRITE_TIMEOUT,
                 query_timeout: super::effective_query_timeout(TCP_QUERY_TIMEOUT),
             };
-            if let Err(e) = serve_connection(rd, wr, ctx, recursion_allowed, src, &cfg).await {
+            if let Err(e) = serve_connection(rd, wr, ctx, src, &cfg).await {
                 tracing::debug!(%src, error = %e, "TCP connection error");
             }
         });
@@ -141,6 +140,13 @@ mod tests {
     /// A listener whose resolver forwards to a server that never answers
     /// (so misses are slow), with `fast.test A` cached.
     async fn start(limits: ConnectionLimits) -> (SocketAddr, std::net::UdpSocket) {
+        start_with_acl(limits, RecursionAcl::allow_all()).await
+    }
+
+    async fn start_with_acl(
+        limits: ConnectionLimits,
+        acl: RecursionAcl,
+    ) -> (SocketAddr, std::net::UdpSocket) {
         // Bound but never read: queries to it go unanswered.
         let blackhole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let cache = CacheStore::new(1000, 0, 86_400, 300);
@@ -169,7 +175,7 @@ mod tests {
             auth: None,
             rpz: RpzEngine::new(),
             rate_limiter: RateLimiter::new(0),
-            acl: RecursionAcl::default(),
+            acl,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -270,5 +276,33 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(third.expect("slot released").header.id, 7);
+    }
+
+    /// GHSA-7x96-93m8-j7wp: the stream path (shared by TCP and DoT)
+    /// applies the recursion ACL — even a cached answer is REFUSED to a
+    /// source the ACL doesn't list, and the default ACL serves loopback.
+    #[tokio::test]
+    async fn stream_path_applies_recursion_acl() {
+        let limits = || ConnectionLimits {
+            total: 16,
+            per_source: 4,
+        };
+        // Loopback client, ACL without loopback: refused.
+        let acl = crate::server::recursion_acl(&["10.0.0.0/8".to_string()]).unwrap();
+        let (addr, _bh) = start_with_acl(limits(), acl).await;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(&frame(7, "fast.test")).await.unwrap();
+        let m = read_response(&mut stream).await;
+        assert_eq!(m.header.rcode, Rcode::Refused);
+        assert!(m.answers.is_empty());
+
+        // Default (unset) ACL: loopback is allowed.
+        let acl = crate::server::recursion_acl(&[]).unwrap();
+        let (addr, _bh) = start_with_acl(limits(), acl).await;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(&frame(8, "fast.test")).await.unwrap();
+        let m = read_response(&mut stream).await;
+        assert_eq!(m.header.rcode, Rcode::NoError);
+        assert_eq!(m.answers.len(), 1);
     }
 }

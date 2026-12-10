@@ -153,7 +153,6 @@ pub(crate) async fn serve_connection<R, W>(
     rd: R,
     wr: W,
     ctx: Arc<StreamContext>,
-    recursion_allowed: bool,
     src: SocketAddr,
     cfg: &StreamConfig,
 ) -> anyhow::Result<()>
@@ -161,6 +160,9 @@ where
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send,
 {
+    // The recursion ACL is applied here, once per connection, for every
+    // stream transport (TCP and DoT) alike.
+    let recursion_allowed = ctx.acl.is_allowed(src.ip());
     let (tx, rx) = mpsc::channel::<Reply>(MAX_INFLIGHT_PER_CONNECTION + 1);
     // Resolution tasks live as long as the connection: dropping the set
     // (the connection ended early) aborts them.

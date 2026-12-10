@@ -318,7 +318,8 @@ pub struct SecurityConfig {
 
     /// CIDR ranges allowed to make recursive queries: addresses, CIDRs, or
     /// IPv4 address/netmask. Any entry that fails to parse is a config error.
-    /// If empty, all sources are allowed (open resolver — not recommended for public-facing servers).
+    /// If empty, only loopback may recurse. An open resolver must be
+    /// configured explicitly with ["0.0.0.0/0", "::/0"].
     /// Example: ["127.0.0.0/8", "::1/128", "10.0.0.0/8", "192.168.0.0/16"]
     #[serde(default)]
     pub allow_recursion: Vec<String>,

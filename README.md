@@ -78,6 +78,9 @@ cargo build --release --features postgres
 
 rDNS uses TOML for server configuration. See `rdns.toml.example` for all options.
 
+Recursion is limited to loopback unless `security.allow_recursion` lists your
+client networks, so every resolver config that serves other machines needs it.
+
 ### Resolver / Forwarder
 
 ```toml
@@ -86,6 +89,9 @@ mode = "resolver"
 
 [resolver]
 forwarders = ["1.1.1.1", "8.8.8.8"]
+
+[security]
+allow_recursion = ["127.0.0.0/8", "::1/128", "192.168.0.0/16"]   # your clients
 ```
 
 ### Authoritative (Zone Files)
@@ -108,6 +114,9 @@ mode = "both"
 [authoritative]
 source = "zone-files"
 directory = "/etc/rdns/zones"
+
+[security]
+allow_recursion = ["127.0.0.0/8", "::1/128", "10.0.0.0/8"]   # who may recurse; zones answer everyone
 ```
 
 ### PostgreSQL Backend (ISP/Enterprise)
@@ -121,6 +130,9 @@ source = "database"
 
 [authoritative.database]
 connection = "postgresql://rdns:password@localhost:5432/rdns"
+
+[security]
+allow_recursion = ["127.0.0.0/8", "::1/128", "10.0.0.0/8"]   # who may recurse; zones answer everyone
 ```
 
 ### DNSSEC
@@ -197,6 +209,19 @@ docker build -t rdns .
 docker run -p 53:53/udp -p 53:53/tcp -v /etc/rdns:/etc/rdns rdns
 ```
 
+Recursion is limited to loopback unless `security.allow_recursion` says
+otherwise, and queries reaching a container through `-p` do not come from
+loopback. Set `allow_recursion` in the mounted `/etc/rdns/rdns.toml` to the
+networks your clients use. Do not open it to the internet.
+
+Be careful with the Docker bridge range (e.g. `172.16.0.0/12`). Docker
+Desktop, rootless Docker and some userland-proxy setups rewrite the source
+address of published-port traffic to the bridge gateway, so every client,
+including ones on the internet, appears to come from that range. Allowing
+it is only safe when the published port is bound to a private address
+(`-p 127.0.0.1:53:53/udp` or a LAN IP). Otherwise use `--network host` and
+list your real client networks.
+
 ## Architecture
 
 ```
@@ -231,6 +256,15 @@ tcp = ["0.0.0.0:53", "[::]:53"]
 
 With this configuration, rDNS on the new CARP master accepts queries arriving at the
 VIP immediately after failover — no rDNS configuration change is required.
+
+LAN clients also need permission to recurse. Recursion is limited to loopback
+unless `security.allow_recursion` lists them, so set it on every node (an upgrade
+from 1.20.0 or earlier without it leaves LAN clients REFUSED):
+
+```toml
+[security]
+allow_recursion = ["127.0.0.0/8", "::1/128", "192.168.1.0/24"]   # your LAN
+```
 
 **Verify your deployment uses wildcard listeners.** If your config specifies a
 physical interface IP (e.g. `udp = ["192.168.1.1:53"]`), rDNS on the new master

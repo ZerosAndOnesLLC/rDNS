@@ -19,6 +19,12 @@ All notable changes to rDNS are documented in this file. The format is based on
   accepted, IPv4-mapped IPv6 entries (`::ffff:10.0.0.0/104`) now match,
   and a `/0` is accepted only as `0.0.0.0/0` or `::/0`, so a typo like
   `10.0.0.0/0` can't open recursion to everyone.
+- **Open resolver by default**
+  ([GHSA-7x96-93m8-j7wp](https://github.com/ZerosAndOnesLLC/rDNS/security/advisories/GHSA-7x96-93m8-j7wp)).
+  In 1.20.0 and earlier, an unset `security.allow_recursion` allowed
+  recursive queries from any source, and the example config, the Docker
+  image (which ships it) and the README quick start all left it unset while
+  listening on `0.0.0.0:53` and `[::]:53`.
 
 ### Changed
 - **Breaking:** unknown or misplaced keys in the config file are now an
@@ -26,6 +32,16 @@ All notable changes to rDNS are documented in this file. The format is based on
   `allow-recursion`, or `allow_recursion` outside `[security]`, used to be
   dropped silently, which left recursion open. Remove or fix any stale keys
   before upgrading; `rdns --check-config` names them.
+- **Breaking:** an unset or empty `security.allow_recursion` now allows
+  recursion from loopback only (`127.0.0.0/8`, `::1/128`). Other clients get
+  REFUSED until their networks are listed. To run an open resolver on
+  purpose, set `allow_recursion = ["0.0.0.0/0", "::/0"]`. Internally an
+  empty ACL now denies every source (defence in depth; config can't produce
+  one, since an unset list means loopback and a bad entry is an error).
+  Config examples in the README and docs now set `allow_recursion`. The
+  example config now sets `allow_recursion` explicitly, and the
+  README and install guide explain what Docker users need to add (and why
+  allowing the Docker bridge range can be unsafe).
 
 ## [1.20.0] - 2026-12-06
 
