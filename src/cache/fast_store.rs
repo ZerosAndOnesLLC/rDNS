@@ -574,12 +574,12 @@ impl FastCacheStore {
         let mut evicted = 0;
         {
             let mut map = shard.map.write();
-            let existing = map
-                .get_item(hash, &key.name, key.rtype, key.rclass)
-                .map(Item::bytes);
-            let replaced = existing.unwrap_or(0);
-            let over_count = existing.is_none() && map.len >= cfg.max_per_shard;
-            let over_bytes = map.bytes - replaced + bytes > cfg.max_bytes_per_shard;
+            // A replaced entry goes first, so the eviction below is sized on
+            // what the shard really holds. (Crediting its bytes instead let
+            // make_room evict that same entry and count it twice.)
+            let replaced = map.remove_if(hash, &key.name, key.rtype, key.rclass, |_| true);
+            let over_count = !replaced && map.len >= cfg.max_per_shard;
+            let over_bytes = map.bytes + bytes > cfg.max_bytes_per_shard;
             if over_count || over_bytes {
                 let target = if over_count {
                     cfg.max_per_shard / EVICT_DIVISOR + 1
@@ -587,7 +587,7 @@ impl FastCacheStore {
                     0
                 };
                 let target_bytes = if over_bytes {
-                    (map.bytes - replaced + bytes - cfg.max_bytes_per_shard)
+                    (map.bytes + bytes - cfg.max_bytes_per_shard)
                         .max(cfg.max_bytes_per_shard / EVICT_DIVISOR)
                 } else {
                     0
@@ -1309,5 +1309,43 @@ mod tests {
         );
         store.insert(key.clone(), entry);
         assert!(store.lookup(&key).is_some());
+    }
+
+    /// Third review: at the minimum budget an entry can exceed 1/10 of its
+    /// shard (the 64 KiB cutoff floor). Re-inserting a key whose old entry
+    /// is the oldest in its shard (so eviction removes it) must still leave
+    /// the shard within budget.
+    #[test]
+    fn replacing_the_oldest_entry_never_leaves_a_shard_over_budget() {
+        let store = FastCacheStore::with_limits(1_000_000, MIN_MAX_BYTES, 60, 86400, 300);
+        let budget = store.inner.cfg.max_bytes_per_shard;
+        let shard_of = |k: &CacheKey| {
+            (store.hash_parts(&k.name, k.rtype, k.rclass) >> SHARD_SHIFT) as usize
+                & (NUM_SHARDS - 1)
+        };
+        let target = txt_key("k.example");
+        let shard = shard_of(&target);
+        let same_shard = (0..)
+            .map(|i| txt_key(&format!("f{i}.example")))
+            .filter(|k| shard_of(k) == shard);
+
+        // K: a mid-size entry, the oldest in its shard.
+        let mut old = big_entry("k.example", 30);
+        old.backdate(100);
+        store.insert(target.clone(), old);
+        // Fill the shard with small fresh entries to just under budget.
+        let bytes = || store.inner.shards[shard].map.read().bytes;
+        for key in same_shard {
+            if bytes() + 2_000 > budget {
+                break;
+            }
+            store.insert(key, big_entry("f.example", 1));
+        }
+        // Re-insert K, now bigger than 1/10 of the shard but under the cutoff.
+        let new = big_entry("k.example", 60);
+        assert!(charged(&target, &new) > budget / EVICT_DIVISOR);
+        store.insert(target.clone(), new);
+        assert!(store.lookup(&target).is_some());
+        assert!(bytes() <= budget, "{} > {budget}", bytes());
     }
 }

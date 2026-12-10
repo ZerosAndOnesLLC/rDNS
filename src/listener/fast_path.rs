@@ -407,6 +407,136 @@ mod cached_wire_tests {
         );
     }
 
+    /// Third review (GHSA-6rjh-4cjj-wrmh): the cache's charge for the two
+    /// wire forms covers what building them really holds — for positive,
+    /// CNAME-chain, signed and negative entries (whose authority section,
+    /// SOA + NSEC + RRSIGs, the DO form keeps).
+    #[test]
+    fn wire_charge_covers_both_built_forms() {
+        use crate::dnssec::response::ClientDnssec;
+        let qname = DnsName::from_str("www.example.com").unwrap();
+        let raw = |t: u16, n: usize| RData::Raw {
+            type_code: t,
+            data: vec![0xab; n],
+        };
+        let soa = RData::SOA(crate::protocol::rdata::SoaData {
+            mname: DnsName::from_str("ns1.example.com").unwrap(),
+            rname: DnsName::from_str("hostmaster.example.com").unwrap(),
+            serial: 1,
+            refresh: 3600,
+            retry: 600,
+            expire: 604800,
+            minimum: 300,
+        });
+        let a = |n: &str| rr(n, RecordType::A, RData::A(Ipv4Addr::new(192, 0, 2, 1)));
+        let entries = [
+            (
+                "positive",
+                CacheEntry::new(
+                    vec![a("www.example.com")],
+                    vec![],
+                    vec![],
+                    300,
+                    false,
+                    Rcode::NoError,
+                ),
+            ),
+            (
+                "cname chain",
+                CacheEntry::new(
+                    vec![
+                        rr(
+                            "www.example.com",
+                            RecordType::CNAME,
+                            RData::CNAME(DnsName::from_str("edge.cdn.example.net").unwrap()),
+                        ),
+                        a("edge.cdn.example.net"),
+                    ],
+                    vec![],
+                    vec![],
+                    300,
+                    false,
+                    Rcode::NoError,
+                ),
+            ),
+            (
+                "signed positive",
+                CacheEntry::new(
+                    vec![
+                        a("www.example.com"),
+                        rr("www.example.com", RecordType::RRSIG, raw(46, 300)),
+                    ],
+                    vec![],
+                    vec![],
+                    300,
+                    false,
+                    Rcode::NoError,
+                ),
+            ),
+            (
+                "negative with denial",
+                CacheEntry::new(
+                    vec![],
+                    vec![
+                        rr("example.com", RecordType::SOA, soa),
+                        rr("example.com", RecordType::RRSIG, raw(46, 300)),
+                        rr("example.com", RecordType::NSEC, raw(47, 60)),
+                        rr("example.com", RecordType::RRSIG, raw(46, 300)),
+                    ],
+                    vec![],
+                    300,
+                    true,
+                    Rcode::NxDomain,
+                ),
+            ),
+        ];
+        let do_opt = EdnsOpt {
+            udp_payload_size: 1232,
+            extended_rcode: 0,
+            version: 0,
+            dnssec_ok: true,
+            z: 0,
+            options: Vec::new(),
+        };
+        let do_client = ClientFlags {
+            cd: false,
+            dnssec: ClientDnssec {
+                dnssec_ok: true,
+                ad: false,
+            },
+        };
+        let heap = |n: usize| {
+            if n == 0 {
+                0
+            } else {
+                n + crate::cache::entry::ALLOC_OVERHEAD
+            }
+        };
+        for (what, entry) in entries {
+            for (edns, client) in [(None, ClientFlags::default()), (Some(&do_opt), do_client)] {
+                build_cached_response_fast(
+                    &entry,
+                    1,
+                    true,
+                    &qname,
+                    RecordType::A,
+                    RecordClass::IN,
+                    edns,
+                    client,
+                );
+            }
+            let wire = entry.wire.get().expect("non-DO form built");
+            let wire_do = entry.wire_do.get().expect("DO form built");
+            let real = heap(wire.body.len())
+                + heap(wire.ttl_offsets.len() * 4)
+                + heap(std::mem::size_of::<crate::cache::entry::CachedWire>())
+                + heap(wire_do.body.len())
+                + heap(wire_do.ttl_offsets.len() * 4);
+            let charged = entry.wire_charge(&qname);
+            assert!(charged >= real, "{what}: charged {charged} < real {real}");
+        }
+    }
+
     /// The blob is memoized on first hit; a second hit at the same instant is
     /// byte-identical, and aging the entry patches a smaller TTL.
     #[test]

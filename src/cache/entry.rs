@@ -141,8 +141,21 @@ impl CacheEntry {
             .flat_map(|v| v.iter())
             .map(|rr| name_heap(&rr.name) + rdata_heap(&rr.rdata))
             .sum();
-        // Each wire form holds the question plus (at most) every answer and
-        // authority record, and a u32 TTL offset per record.
+        std::mem::size_of::<CacheEntry>() + vec_slots + parsed + self.wire_charge(qname)
+    }
+
+    /// The part of [`approx_bytes`](Self::approx_bytes) for the two
+    /// lazily-built wire forms. Each holds the question plus (at most) every
+    /// answer and authority record, and a u32 TTL offset per record;
+    /// `wire` sits inline in the entry, `wire_do` is boxed.
+    ///
+    /// Not a strict upper bound in one pathological shape: when a record
+    /// only the DO form keeps (an RRSIG) wrote a long name below the 16 KiB
+    /// compression-pointer limit, the non-DO form may have to repeat that
+    /// name uncompressed past it. Measured worst case is ~1.5x under the
+    /// real total, which stays inside the budget's design margin (parsed
+    /// names are always charged in full).
+    pub(crate) fn wire_charge(&self, qname: &DnsName) -> usize {
         let mut buf = vec![0u8; WIRE_HEADER_LEN];
         let mut map = CompressionMap::default();
         qname.encode_compressed(&mut buf, &mut map);
@@ -153,12 +166,7 @@ impl CacheEntry {
             wire_records += 1;
         }
         let one_form = heap(buf.len() - WIRE_HEADER_LEN) + heap(wire_records * 4);
-        // `wire` sits inline in the entry; `wire_do` is boxed.
-        std::mem::size_of::<CacheEntry>()
-            + heap(std::mem::size_of::<CachedWire>())
-            + 2 * one_form
-            + vec_slots
-            + parsed
+        heap(std::mem::size_of::<CachedWire>()) + 2 * one_form
     }
 
     /// Record the validation status of the data.
