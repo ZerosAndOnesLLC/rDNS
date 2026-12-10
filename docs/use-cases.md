@@ -31,7 +31,7 @@ allow_recursion = ["127.0.0.0/8", "::1/128", "192.168.0.0/16"]   # your LAN; uns
 
       <div class="use-case">
         <h3>{% include icons/lock.svg %} Validating resolver for an office network</h3>
-        <p>Opt-in DNSSEC validation (off by default in 1.20.0): forged or tampered answers for signed zones become SERVFAIL. The internal zone under the company's signed public domain is exempted, so it keeps resolving.</p>
+        <p>Opt-in DNSSEC validation (off by default): forged or tampered answers for signed zones become SERVFAIL. The internal zone under the company's signed public domain is exempted, so it keeps resolving.</p>
         <pre><code>[resolver]
 forwarders = []          # full recursion from the root
 dnssec = true

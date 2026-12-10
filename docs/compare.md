@@ -36,7 +36,7 @@ jsonld: faqpage
 <section class="section">
   <div class="container">
     <h2>vs Unbound</h2>
-    <p>Unbound is the gold standard for recursive resolution. It's mature, fast, and battle-tested. rDNS measures on par with a fully multi-threaded Unbound on cached query throughput in identical hardware tests (ahead at low concurrency), and adds an authoritative mode that Unbound doesn't have. Both validate DNSSEC; in rDNS 1.20.0 validation is new, opt-in (<code>resolver.dnssec = true</code>) and off by default, while Unbound has had validation on by default for years. See the <a href="{{ '/dnssec/' | relative_url }}">DNSSEC guide</a>.</p>
+    <p>Unbound is the gold standard for recursive resolution. It's mature, fast, and battle-tested. rDNS measures on par with a fully multi-threaded Unbound on cached query throughput in identical hardware tests (ahead at low concurrency), and adds an authoritative mode that Unbound doesn't have. Both validate DNSSEC; in rDNS validation (new in 1.20.0) is opt-in (<code>resolver.dnssec = true</code>) and off by default, while Unbound has had validation on by default for years. See the <a href="{{ '/dnssec/' | relative_url }}">DNSSEC guide</a>.</p>
     <p><strong>Choose Unbound</strong> if you want the most-deployed recursive resolver on the internet, with long-proven DNSSEC validation on by default, and your team already operates it.</p>
     <p><strong>Choose rDNS</strong> if you want higher performance per core, a memory-safe codebase, and the option to serve authoritative zones too.</p>
 

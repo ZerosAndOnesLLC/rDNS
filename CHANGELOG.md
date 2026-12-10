@@ -6,6 +6,19 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+## [1.21.0] - 2026-12-10
+
+Security release: four vulnerabilities fixed (below). **Before upgrading:**
+
+- **Set `security.allow_recursion`** to your client networks. With it unset,
+  recursion is now limited to loopback, so LAN clients (and clients reaching a
+  Docker container through `-p`) get REFUSED until they are listed.
+- **Run `rdns --check-config`** on your config. Unknown or misplaced keys, and
+  `allow_recursion` entries that don't parse, are now errors instead of being
+  ignored; the error names the key or entry.
+- **Check `cache.max_bytes`** if you raised `cache.max_entries`: the cache is
+  now also limited to 512 MiB by default.
+
 ### Security
 - **Unparseable `security.allow_recursion` entries opened recursion to everyone**
   ([GHSA-wq5g-mvxf-48gr](https://github.com/ZerosAndOnesLLC/rDNS/security/advisories/GHSA-wq5g-mvxf-48gr)).

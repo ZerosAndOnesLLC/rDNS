@@ -92,7 +92,7 @@ Key security properties and the settings that matter:
 ### DNSSEC validation
 
 DNSSEC validation is available from 1.20.0 and is **opt-in**: it is **off by
-default in 1.20.0** (`resolver.dnssec = false`) and is planned to become the
+default** (`resolver.dnssec = false`) and is planned to become the
 default in a later release. With it off, answers for signed zones get no more
 protection than unsigned ones, rDNS does not request DNSSEC records upstream,
 and it never sets the AD bit.

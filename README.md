@@ -19,7 +19,7 @@ A high-performance, security-focused DNS server written in Rust. Supports recurs
 - **Authoritative Server** — Serve zones from RFC 1035 zone files or PostgreSQL
 - **DNS-over-TLS** — RFC 7858 encrypted DNS on port 853 via rustls, with TLS session resumption (tickets + 64k-entry session cache)
 - **Pipelined TCP / DoT** — Queries on one connection are answered as they complete (RFC 7766 out-of-order responses), so a slow lookup never holds up cached answers; up to 32 in flight per connection, 4096 TCP / 2048 DoT connections, 64 per source (IPv4 address or IPv6 /64)
-- **DNSSEC Validation (opt-in)** — Chain of trust from the IANA root anchors, NSEC/NSEC3 denial proofs, Bogus answers as SERVFAIL with Extended DNS Errors, AD for Secure answers. Off by default in 1.20.0 (`resolver.dnssec = true` to enable); planned to become the default in a later release. See [DNSSEC](#dnssec)
+- **DNSSEC Validation (opt-in)** — Chain of trust from the IANA root anchors, NSEC/NSEC3 denial proofs, Bogus answers as SERVFAIL with Extended DNS Errors, AD for Secure answers. Off by default (`resolver.dnssec = true` to enable); planned to become the default in a later release. See [DNSSEC](#dnssec)
 - **RPZ Filtering** — Block/redirect domains via Response Policy Zones (QNAME triggers apply to the query name and every name its CNAME / DNAME chain leads to; exact QNAME triggers take precedence over `*.domain` wildcards; among wildcards the most specific match wins; lookups are hash-indexed, so cost does not grow with feed size)
 - **Sharded Cache** — Concurrent cache with TTL eviction, negative caching, configurable bounds
 - **Control Interface** — Unix socket control with `rdns-control` CLI
@@ -137,7 +137,7 @@ allow_recursion = ["127.0.0.0/8", "::1/128", "10.0.0.0/8"]   # who may recurse; 
 
 ### DNSSEC
 
-DNSSEC validation is **opt-in** and **off by default in 1.20.0**; it is planned to become the default in a later release. To turn it on:
+DNSSEC validation is **opt-in** and **off by default**; it is planned to become the default in a later release. To turn it on:
 
 ```toml
 [resolver]
