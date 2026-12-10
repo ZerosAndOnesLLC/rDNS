@@ -151,6 +151,19 @@ impl Default for RpzEngine {
     }
 }
 
+/// A DNAME record, or an RRSIG covering a DNAME (type covered is the first
+/// two octets of RRSIG rdata).
+fn is_dname_or_its_rrsig(rr: &crate::protocol::record::ResourceRecord) -> bool {
+    use crate::protocol::record::RecordType;
+    match (&rr.rtype, &rr.rdata) {
+        (RecordType::DNAME, _) => true,
+        (RecordType::RRSIG, RData::Raw { data, .. }) if data.len() >= 2 => {
+            RecordType::from(u16::from_be_bytes([data[0], data[1]])) == RecordType::DNAME
+        }
+        _ => false,
+    }
+}
+
 /// Most CNAME hops [`RpzEngine::check_chain`] follows (the resolver's own
 /// chain limit); data past it is still caught by the owner check.
 const MAX_CHAIN_HOPS: usize = 16;
@@ -329,10 +342,12 @@ impl RpzEngine {
     /// chain records claim. Returns the action of the first listed name,
     /// counted and logged against the query name.
     ///
-    /// Not checked: the query name itself (the caller has), and the owners
-    /// of DNAMEs and their RRSIGs — a DNAME's owner sits above the names
-    /// the answer is for. For an explicit CNAME query the chain is not
-    /// followed: the answer is the alias record, no data of the target.
+    /// Not checked: the query name itself (the caller has), and a DNAME and
+    /// the RRSIG covering it at their owner — a DNAME's owner sits above the
+    /// names the answer is for (other data at that owner is checked). For
+    /// CNAME and ANY queries the chain is not followed, as the resolver
+    /// doesn't chase them: the answer is the alias record; any target data
+    /// it does carry is still caught by the owner check.
     ///
     /// `None` when no rules are loaded, when nothing matches, or when
     /// `qname` itself is PASSTHRU (exempt: its answer is never rewritten).
@@ -354,7 +369,9 @@ impl RpzEngine {
         if state.rule_count() == 0 {
             return None;
         }
-        let follow = qtype != RecordType::CNAME;
+        // Like the resolver, which never chases CNAME or ANY: their answer
+        // is the alias record, not the target's data.
+        let follow = !matches!(qtype, RecordType::CNAME | RecordType::ANY);
         let mut has_dname = false;
         let mut leads_elsewhere = false;
         for rr in answers {
@@ -417,12 +434,20 @@ impl RpzEngine {
             let mut prev: Option<&DnsName> = None;
             for rr in answers {
                 let name = &rr.name;
+                if name == qname {
+                    continue;
+                }
+                // At a DNAME owner only the DNAME and its RRSIG are exempt;
+                // any other record there is data and is checked.
+                if dname_owners.contains(name) && is_dname_or_its_rrsig(rr) {
+                    continue;
+                }
                 // Records of one RRset are adjacent: look each owner up once.
-                if name == qname || prev == Some(name) {
+                if prev == Some(name) {
                     continue;
                 }
                 prev = Some(name);
-                if seen.contains(&name) || dname_owners.contains(name) {
+                if seen.contains(&name) {
                     continue;
                 }
                 if let Some(hit) = check(name) {
@@ -1104,6 +1129,65 @@ safe.tracking.com CNAME rpz-passthru.
         ];
         assert_eq!(
             engine.check_chain(&n("alias.test"), A, &chain),
+            Some(PolicyAction::NxDomain)
+        );
+    }
+
+    /// Third review: ANY is not chased by the resolver, like CNAME, so an
+    /// ANY answer holding only the alias record is not rewritten; target
+    /// data in an ANY answer is still caught by the owner check.
+    #[test]
+    fn any_query_is_not_followed_but_target_data_is_caught() {
+        let engine = engine_with("blocked.test CNAME .\n");
+        let any = crate::protocol::record::RecordType::ANY;
+        let alias_only = vec![cname("alias.test", "blocked.test")];
+        assert_eq!(engine.check_chain(&n("alias.test"), any, &alias_only), None);
+        let with_data = vec![cname("alias.test", "blocked.test"), a("blocked.test")];
+        assert_eq!(
+            engine.check_chain(&n("alias.test"), any, &with_data),
+            Some(PolicyAction::NxDomain)
+        );
+    }
+
+    /// Third review: only the DNAME (and an RRSIG covering it) is exempt at
+    /// a DNAME owner; other data owned by a listed DNAME owner is caught.
+    #[test]
+    fn other_data_at_a_listed_dname_owner_is_caught() {
+        let engine = engine_with("d.example.test CNAME .\n");
+        let answers = vec![
+            rr("d.example.test", 39, RData::DNAME(n("tgt.example.test"))),
+            rr(
+                "d.example.test",
+                46,
+                RData::Raw {
+                    type_code: 46,
+                    data: vec![0, 39, 8, 3],
+                },
+            ),
+            cname("x.d.example.test", "x.tgt.example.test"),
+            a("x.tgt.example.test"),
+            a("d.example.test"),
+        ];
+        assert_eq!(
+            engine.check_chain(&n("x.d.example.test"), A, &answers),
+            Some(PolicyAction::NxDomain)
+        );
+        // An RRSIG at the owner covering something else is data too.
+        let other_sig = vec![
+            rr("d.example.test", 39, RData::DNAME(n("tgt.example.test"))),
+            cname("x.d.example.test", "x.tgt.example.test"),
+            a("x.tgt.example.test"),
+            rr(
+                "d.example.test",
+                46,
+                RData::Raw {
+                    type_code: 46,
+                    data: vec![0, 1, 8, 3],
+                },
+            ),
+        ];
+        assert_eq!(
+            engine.check_chain(&n("x.d.example.test"), A, &other_sig),
             Some(PolicyAction::NxDomain)
         );
     }

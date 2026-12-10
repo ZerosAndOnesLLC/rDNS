@@ -51,9 +51,11 @@ All notable changes to rDNS are documented in this file. The format is based on
   the queried type) and to the owner of every record served, on cache hits,
   fresh resolutions and DNS64 answers. When one matches, its action is
   applied to the whole response (NXDOMAIN, NODATA, redirect or drop) and
-  the block event is logged against the query name. Not checked: the
-  owners of DNAMEs (they sit above the names the answer is for), and the
-  target of an explicit CNAME query, whose answer is the alias record. A
+  the block event is logged against the query name. Not checked: a DNAME
+  and its RRSIG at the DNAME's owner (which sits above the names the answer
+  is for; other data there is checked), and the target of a CNAME or ANY
+  query, whose answer is the alias record (target data it carries is still
+  caught). A
   PASSTHRU rule on the query name exempts its answer; a PASSTHRU name later
   in the chain ends the check there.
 
