@@ -45,8 +45,15 @@ jobs:
             os: ubuntu-latest
           - name: linux-aarch64
             os: ubuntu-24.04-arm
+          # Our own Mac: GitHub's macOS runners are often unavailable. Pull
+          # requests from forks stay on GitHub's, so outside code doesn't
+          # run on our hardware.
           - name: macos-aarch64
-            os: macos-latest
+            os: >-
+              ${{ github.event_name == 'pull_request'
+              && github.event.pull_request.head.repo.full_name != github.repository
+              && 'macos-latest'
+              || fromJSON('["self-hosted", "macOS", "ARM64"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust
@@ -54,7 +61,10 @@ jobs:
           rustup toolchain install stable --profile minimal --component clippy
           rustup default stable
           rustc --version
+      # Not on a self-hosted runner: it keeps ~/.cargo between jobs, and the
+      # action prunes that directory.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment == 'github-hosted'
       - name: clippy (default features)
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: clippy (postgres)

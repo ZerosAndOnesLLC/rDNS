@@ -77,12 +77,14 @@ jobs:
             os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
             extra: dist/rdns.service
+          # Both macOS builds run on our own Mac (Apple silicon; the x86_64
+          # one is a cross-build).
           - label: macos-aarch64
-            os: macos-latest
+            os: [self-hosted, macOS, ARM64]
             target: aarch64-apple-darwin
             extra: ""
           - label: macos-x86_64
-            os: macos-latest
+            os: [self-hosted, macOS, ARM64]
             target: x86_64-apple-darwin
             extra: ""
     steps:

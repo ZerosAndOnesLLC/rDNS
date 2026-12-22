@@ -307,7 +307,7 @@ RDNS_LIVE_OUT=live.tsv RDNS_LIVE_LIST=names.txt cargo test live_differential_rep
 
 ## CI and Releases
 
-GitHub Actions (all on GitHub-hosted runners):
+GitHub Actions (on GitHub-hosted runners, except the macOS jobs, which use a self-hosted Apple silicon runner; pull requests from forks stay on GitHub-hosted runners):
 
 - **`ci.yml`** — every PR and push to `main`: `rustfmt`, `clippy -D warnings` (default and `postgres` features), tests on Linux x86_64/aarch64, macOS and FreeBSD 15 (VM), MSRV check (`rust-version` in `Cargo.toml`), `cargo-deny` (advisories, licenses, sources — see `deny.toml`), `sqlx migrate run` against PostgreSQL, a Docker build smoke test, and `cargo publish --dry-run`.
 - **`release.yml`** — on a `v*` tag: verifies the tag matches `Cargo.toml`, builds tarballs for every platform, attests them, and creates the GitHub release as a **pre-release** (notes from `CHANGELOG.md`), or uploads to the release if it already exists.
