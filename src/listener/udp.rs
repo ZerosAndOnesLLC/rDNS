@@ -1,5 +1,6 @@
 use crate::auth::engine::AuthEngine;
 use crate::cache::CacheStore;
+use crate::protocol::header::HEADER_SIZE;
 use crate::resolver::Resolver;
 use crate::rpz::RpzEngine;
 use crate::security::acl::RecursionAcl;
@@ -175,18 +176,19 @@ fn process_datagram(
         return None;
     }
 
-    // A response, not a request: never answered.
-    if super::is_response(buf) {
+    // Too short to be DNS, or a response rather than a request: never
+    // answered.
+    if buf.len() < HEADER_SIZE || super::is_response(buf) {
         return None;
     }
 
     // Not a standard query: NOTIMP, before RPZ, cache and resolver.
     if let Some(response) = super::build_notimp(buf) {
-        if !ctx.rrl.check(&src, buf, &response) {
-            return None;
-        }
-        super::log_query(src, buf, &response, "udp");
-        return Some(response);
+        // Header only: one RRL bucket per source, whatever the body says.
+        return ctx
+            .rrl
+            .check(&src, &buf[..HEADER_SIZE], &response)
+            .then_some(response);
     }
 
     let recursion_allowed = ctx.acl.is_allowed(src.ip());
@@ -756,12 +758,55 @@ mod tests {
                 assert_eq!(ctx.inflight.available_permits(), 8, "no task spawned");
             }
         }
+        // The first datagram to arrive is a marker sent afterwards.
+        server.send_to(b"marker", src).await.unwrap();
         let mut buf = [0u8; 512];
-        let reply = tokio::time::timeout(
-            std::time::Duration::from_millis(100),
-            client.recv_from(&mut buf),
-        )
-        .await;
-        assert!(reply.is_err(), "nothing sent");
+        let (n, _) = client.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"marker", "no reply was sent");
+    }
+
+    fn context(rrl_limit: u32) -> Arc<QueryContext> {
+        Arc::new(QueryContext {
+            cache: CacheStore::new(100, 0, 86_400, 300),
+            resolver: None,
+            auth: None,
+            rpz: RpzEngine::new(),
+            rate_limiter: RateLimiter::new(0),
+            acl: RecursionAcl::allow_all(),
+            inflight: Arc::new(Semaphore::new(8)),
+            rrl: ResponseRateLimiter::new(rrl_limit),
+        })
+    }
+
+    /// Too short to be DNS: a reply would be larger than the datagram.
+    #[tokio::test]
+    async fn datagrams_shorter_than_a_header_are_dropped() {
+        let ctx = context(0);
+        let server = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let src = "127.0.0.1:5353".parse().unwrap();
+        for len in 0..crate::protocol::header::HEADER_SIZE {
+            assert!(process_datagram(&vec![0u8; len], src, &ctx, &server).is_none());
+            assert_eq!(ctx.inflight.available_permits(), 8, "{len} bytes: no task");
+        }
+    }
+
+    /// The response rate limit counts NOTIMP per source, so changing the
+    /// message body doesn't get around it.
+    #[tokio::test]
+    async fn notimp_rate_limit_ignores_the_body() {
+        use super::super::query::opcode_tests::message;
+
+        let ctx = context(3);
+        let server = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let src = "203.0.113.5:5353".parse().unwrap();
+        let sent = (0..100u8)
+            .filter(|i| {
+                let mut msg = message(5 << 11, 1);
+                msg[13] = *i; // first octet of the zone name
+                process_datagram(&msg, src, &ctx, &server).is_some()
+            })
+            .count();
+        // One-second windows: at most two are touched.
+        assert!((3..=6).contains(&sent), "{sent} replies");
     }
 }

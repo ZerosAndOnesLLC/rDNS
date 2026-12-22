@@ -5,7 +5,7 @@
 use super::algorithms::{
     Algorithm, DNSKEY_FLAG_REVOKE, DNSKEY_FLAG_SEP, DNSKEY_FLAG_ZONE_KEY, DigestType,
 };
-use crate::protocol::name::DnsName;
+use crate::protocol::name::{DnsName, NameError};
 use crate::protocol::record::RecordType;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -38,7 +38,10 @@ fn rdata_name(
     } else {
         DnsName::decode(data, pos)
     };
-    let (name, used) = decoded.map_err(|_| ParseError::Name(what))?;
+    let (name, used) = decoded.map_err(|e| match e {
+        NameError::PointerLoop | NameError::PointerIntoHeader(_) => ParseError::Compressed(what),
+        _ => ParseError::Name(what),
+    })?;
     if used != name.wire_len() {
         return Err(ParseError::Compressed(what));
     }
@@ -507,9 +510,16 @@ mod tests {
             Rrsig::parse(&rdata),
             Err(ParseError::TooShort("RRSIG signature"))
         );
-        let mut compressed = vec![0u8; 18];
-        compressed.extend_from_slice(&[0xC0, 0x0C, 0xAA]);
-        assert!(Rrsig::parse(&compressed).is_err());
+        // Any pointer: into the slice, below a message header, or forward.
+        for target in [0x0C, 0x00, 0x20] {
+            let mut compressed = vec![0u8; 18];
+            compressed.extend_from_slice(&[0xC0, target, 0xAA]);
+            assert_eq!(
+                Rrsig::parse(&compressed),
+                Err(ParseError::Compressed("RRSIG signer")),
+                "pointer to {target}"
+            );
+        }
     }
 
     #[test]
