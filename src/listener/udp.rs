@@ -175,6 +175,15 @@ fn process_datagram(
         return None;
     }
 
+    // Not a standard query: NOTIMP, before RPZ, cache and resolver.
+    if let Some(response) = super::build_notimp(buf) {
+        if !ctx.rrl.check(&src, buf, &response) {
+            return None;
+        }
+        super::log_query(src, buf, &response, "udp");
+        return Some(response);
+    }
+
     let recursion_allowed = ctx.acl.is_allowed(src.ip());
 
     // EDNS / buffer-size negotiation — parsed once and reused for the
@@ -683,5 +692,38 @@ mod tests {
         assert!(
             process_datagram(&wire, "127.0.0.1:5353".parse().unwrap(), &ctx, &server).is_none()
         );
+    }
+
+    /// #119: NOTIFY / UPDATE for a cached name are answered NOTIMP on the
+    /// synchronous path, not from the cache.
+    #[tokio::test]
+    async fn non_query_opcode_gets_notimp_synchronously() {
+        use super::super::query::opcode_tests::{message, primed_cache};
+        use crate::protocol::rcode::Rcode;
+
+        let ctx = Arc::new(QueryContext {
+            cache: primed_cache(),
+            resolver: None,
+            auth: None,
+            rpz: RpzEngine::new(),
+            rate_limiter: RateLimiter::new(0),
+            acl: RecursionAcl::allow_all(),
+            inflight: Arc::new(Semaphore::new(8)),
+            rrl: ResponseRateLimiter::new(0),
+        });
+        let server = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let src = "127.0.0.1:5353".parse().unwrap();
+        for opcode in [1u16, 2, 4, 5, 15] {
+            for qd_count in [0, 1, 2] {
+                let resp = process_datagram(&message(opcode << 11, qd_count), src, &ctx, &server)
+                    .expect("answered synchronously");
+                let msg = Message::decode(&resp).unwrap();
+                assert_eq!(msg.header.rcode, Rcode::NotImp, "opcode {opcode}");
+                assert_eq!(u16::from(u8::from(msg.header.opcode)), opcode);
+                assert!(msg.answers.is_empty());
+            }
+        }
+        let resp = process_datagram(&message(0, 1), src, &ctx, &server).unwrap();
+        assert_eq!(Message::decode(&resp).unwrap().answers.len(), 1);
     }
 }

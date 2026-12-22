@@ -1,3 +1,5 @@
+use super::header::HEADER_SIZE;
+
 /// DNS domain name with support for wire-format encoding/decoding
 /// including label compression (RFC 1035 Section 4.1.4).
 ///
@@ -156,6 +158,9 @@ pub enum NameError {
 
     #[error("compression pointer loop detected")]
     PointerLoop,
+
+    #[error("compression pointer into the message header (offset {0})")]
+    PointerIntoHeader(usize),
 
     #[error("invalid label type: 0x{0:02x}")]
     InvalidLabelType(u8),
@@ -346,6 +351,8 @@ impl DnsName {
 
     /// Decode a domain name from DNS wire format, handling compression pointers.
     /// Returns the name and the number of bytes consumed from the current position.
+    /// Pointers are offsets into a whole message, so `buf` must start at the
+    /// message header unless the name is known to be uncompressed.
     pub fn decode(buf: &[u8], offset: usize) -> Result<(Self, usize), NameError> {
         Self::decode_inner(buf, offset, true)
     }
@@ -393,6 +400,10 @@ impl DnsName {
                 // Prevent forward and self-referencing pointers (RFC 1035 S4.1.4)
                 if ptr >= pos {
                     return Err(NameError::PointerLoop);
+                }
+                // Names start after the header; its bytes are not labels.
+                if ptr < HEADER_SIZE {
+                    return Err(NameError::PointerIntoHeader(ptr));
                 }
 
                 if bytes_consumed.is_none() {
@@ -713,20 +724,48 @@ mod tests {
 
     #[test]
     fn test_name_compression_pointer() {
-        // Build a buffer with "example.com" at offset 0, then a pointer at offset 13
-        let mut buf = Vec::new();
+        // A header, "example.com" at offset 12, then a pointer to it.
+        let mut buf = vec![0u8; HEADER_SIZE];
         let name = DnsName::from_str("example.com").unwrap();
-        name.encode(&mut buf); // bytes 0..13
+        name.encode(&mut buf); // bytes 12..25
 
-        // Now write "www" + pointer to offset 0
+        // Now write "www" + pointer to offset 12
         buf.push(3); // label length
         buf.extend_from_slice(b"www");
         buf.push(0xC0); // compression pointer
-        buf.push(0x00); // pointing to offset 0
+        buf.push(HEADER_SIZE as u8);
 
-        let (decoded, consumed) = DnsName::decode(&buf, 13).unwrap();
+        let (decoded, consumed) = DnsName::decode(&buf, 25).unwrap();
         assert_eq!(decoded.to_dotted(), "www.example.com.");
         assert_eq!(consumed, 6); // 1+3 (www label) + 2 (pointer)
+    }
+
+    /// #42: the 12-byte message header is never name data, even when its
+    /// bytes happen to parse as labels.
+    #[test]
+    fn pointer_into_header_rejected() {
+        // Bytes 0..12 read as "a.b.c.d.e." from any even offset.
+        let mut buf = b"\x01a\x01b\x01c\x01d\x01e\x00\x00".to_vec();
+        assert_eq!(buf.len(), HEADER_SIZE);
+        buf.extend_from_slice(b"\x03com\x00"); // offset 12
+        let at = buf.len();
+        buf.extend_from_slice(b"\x03www\xC0\x00");
+        for ptr in 0..HEADER_SIZE as u8 {
+            *buf.last_mut().unwrap() = ptr;
+            for decoded in [
+                DnsName::decode(&buf, at),
+                DnsName::decode_preserving_case(&buf, at),
+            ] {
+                assert!(
+                    matches!(decoded, Err(NameError::PointerIntoHeader(p)) if p == usize::from(ptr)),
+                    "pointer to {ptr}: {decoded:?}"
+                );
+            }
+        }
+        // The first byte after the header is the lowest valid target.
+        *buf.last_mut().unwrap() = HEADER_SIZE as u8;
+        let (name, _) = DnsName::decode(&buf, at).unwrap();
+        assert_eq!(name.to_dotted(), "www.com.");
     }
 
     #[test]
@@ -772,16 +811,17 @@ mod tests {
         let first = DnsName::from_str("example.com").unwrap();
         let second = DnsName::from_str("www.example.com").unwrap();
         let mut map = CompressionMap::default();
-        let mut buf = Vec::new();
+        let mut buf = vec![0u8; HEADER_SIZE];
         first.encode_compressed(&mut buf, &mut map);
         let start = buf.len();
         second.encode_compressed(&mut buf, &mut map);
-        // Second name: "\x03www" + pointer(0xC000 | 0)
-        assert_eq!(&buf[start..], b"\x03www\xC0\x00");
+        // Second name: "\x03www" + pointer(0xC000 | 12)
+        assert_eq!(&buf[start..], b"\x03www\xC0\x0C");
         // Round-trip both names from the combined buffer.
-        let (d1, n1) = DnsName::decode(&buf, 0).unwrap();
+        let (d1, n1) = DnsName::decode(&buf, HEADER_SIZE).unwrap();
         assert_eq!(d1, first);
-        let (d2, _) = DnsName::decode(&buf, n1).unwrap();
+        assert_eq!(HEADER_SIZE + n1, start);
+        let (d2, _) = DnsName::decode(&buf, start).unwrap();
         assert_eq!(d2, second);
     }
 
@@ -792,7 +832,7 @@ mod tests {
         // should shrink to a 2-byte pointer.
         let canonical = DnsName::from_str("youtube-ui.l.google.com").unwrap();
         let mut map = CompressionMap::default();
-        let mut buf = Vec::new();
+        let mut buf = vec![0u8; HEADER_SIZE];
         canonical.encode_compressed(&mut buf, &mut map);
         let after_first = buf.len();
         for _ in 0..16 {
@@ -823,12 +863,12 @@ mod tests {
         let long = DnsName::from_str("a.b.com").unwrap();
         let short = DnsName::from_str("b.com").unwrap();
         let mut map = CompressionMap::default();
-        let mut buf = Vec::new();
+        let mut buf = vec![0u8; HEADER_SIZE];
         long.encode_compressed(&mut buf, &mut map);
         let start = buf.len();
         short.encode_compressed(&mut buf, &mut map);
-        // "b.com" suffix was registered at offset 2 (after "\x01a").
-        assert_eq!(&buf[start..], b"\xC0\x02");
+        // "b.com" suffix was registered at offset 14 (after "\x01a").
+        assert_eq!(&buf[start..], b"\xC0\x0E");
         let (decoded, _) = DnsName::decode(&buf, start).unwrap();
         assert_eq!(decoded, short);
     }
@@ -996,17 +1036,17 @@ mod tests {
         // hold exactly the suffix: overwrite the bytes behind a recorded
         // suffix and the next name must be written in full.
         let mut map = CompressionMap::default();
-        let mut buf = Vec::new();
+        let mut buf = vec![0u8; HEADER_SIZE];
         DnsName::from_str("example.com")
             .unwrap()
             .encode_compressed(&mut buf, &mut map);
-        buf[1] = b'X'; // "Xxample.com" now sits at offset 0
+        buf[HEADER_SIZE + 1] = b'X'; // "Xxample.com" now sits at offset 12
         let before = buf.len();
         DnsName::from_str("www.example.com")
             .unwrap()
             .encode_compressed(&mut buf, &mut map);
-        // "com" still matches at offset 8; "example.com" no longer does.
-        assert_eq!(&buf[before..], b"\x03www\x07example\xC0\x08");
+        // "com" still matches at offset 20; "example.com" no longer does.
+        assert_eq!(&buf[before..], b"\x03www\x07example\xC0\x14");
         let (decoded, _) = DnsName::decode(&buf, before).unwrap();
         assert_eq!(decoded.to_dotted(), "www.example.com.");
     }

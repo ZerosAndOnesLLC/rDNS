@@ -1,6 +1,6 @@
 //! Query handling shared by the UDP, TCP and DoT listeners: EDNS
 //! negotiation, RPZ / authoritative / resolver dispatch, the small fixed
-//! responses (REFUSED, SERVFAIL, BADVERS), truncation and query logging.
+//! responses (REFUSED, SERVFAIL, BADVERS, NOTIMP), truncation and query logging.
 
 use super::*;
 use crate::auth::engine::AuthEngine;
@@ -282,6 +282,26 @@ pub(super) fn build_badvers_fast(
     buf
 }
 
+/// The NOTIMP reply to a request whose opcode is not QUERY (NOTIFY, UPDATE,
+/// ...), or `None` for standard queries, responses and anything shorter
+/// than a header. Only the header is sent: the sections of other opcodes
+/// don't have a query's meaning (RFC 2136 §2), so they are not parsed or
+/// echoed.
+#[inline]
+pub(super) fn build_notimp(buf: &[u8]) -> Option<Vec<u8>> {
+    const QR: u8 = 0x80;
+    const OPCODE: u8 = 0x78;
+    const RD: u8 = 0x01;
+    if buf.len() < HEADER_SIZE || buf[2] & QR != 0 || buf[2] & OPCODE == 0 {
+        return None;
+    }
+    let mut response = vec![0u8; HEADER_SIZE];
+    response[..2].copy_from_slice(&buf[..2]);
+    response[2] = QR | (buf[2] & (OPCODE | RD));
+    response[3] = u8::from(Rcode::NotImp);
+    Some(response)
+}
+
 /// Process an incoming DNS query and produce a response.
 /// Uses fast-path for cache hits to minimize allocations.
 /// `recursion_allowed` controls whether the source IP is permitted to use the resolver.
@@ -293,6 +313,9 @@ pub(crate) async fn handle_query(
     rpz: &RpzEngine,
     recursion_allowed: bool,
 ) -> Vec<u8> {
+    if let Some(response) = build_notimp(buf) {
+        return response;
+    }
     let mut response = handle_query_inner(buf, cache, resolver, auth, rpz, recursion_allowed).await;
     echo_cd(buf, &mut response);
     response
@@ -1830,5 +1853,89 @@ mod rpz_cname_chain_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod opcode_tests {
+    //! #119: only standard queries (opcode 0) are implemented; any other
+    //! opcode is answered NOTIMP, never as if it were a query.
+
+    use super::*;
+    use crate::cache::entry::{CacheEntry, CacheKey};
+    use crate::protocol::rdata::RData;
+    use crate::protocol::record::ResourceRecord;
+
+    /// "www.test A IN" with the given header flag bytes and QDCOUNT.
+    pub(crate) fn message(flags: u16, qd_count: u16) -> Vec<u8> {
+        let mut buf = vec![0xAB, 0xCD];
+        buf.extend_from_slice(&flags.to_be_bytes());
+        buf.extend_from_slice(&qd_count.to_be_bytes());
+        buf.extend_from_slice(&[0; 6]);
+        for _ in 0..qd_count {
+            buf.extend_from_slice(b"\x03www\x04test\x00\x00\x01\x00\x01");
+        }
+        buf
+    }
+
+    /// A cache holding the answer to [`message`]'s question.
+    pub(crate) fn primed_cache() -> CacheStore {
+        let name = DnsName::from_str("www.test").unwrap();
+        let cache = CacheStore::new(100, 0, 86_400, 300);
+        cache.insert(
+            CacheKey::new(name.clone(), RecordType::A, RecordClass::IN),
+            CacheEntry::new(
+                vec![ResourceRecord {
+                    name,
+                    rtype: RecordType::A,
+                    rclass: RecordClass::IN,
+                    ttl: 300,
+                    rdata: RData::A("192.0.2.1".parse().unwrap()),
+                }],
+                vec![],
+                vec![],
+                300,
+                false,
+                Rcode::NoError,
+            ),
+        );
+        cache
+    }
+
+    #[tokio::test]
+    async fn non_query_opcodes_get_notimp() {
+        let cache = primed_cache();
+        let rpz = RpzEngine::new();
+        let query = handle_query(&message(0x0100, 1), &cache, &None, &None, &rpz, true).await;
+        assert_eq!(Header::decode(&query).unwrap().an_count, 1, "primed");
+
+        for opcode in 1..16u16 {
+            // One question, several (the full-decode path), and none.
+            for qd_count in [1, 2, 0] {
+                let msg = message(opcode << 11 | 0x0100, qd_count);
+                let resp = handle_query(&msg, &cache, &None, &None, &rpz, true).await;
+                assert_eq!(resp.len(), HEADER_SIZE, "opcode {opcode}: header only");
+                let h = Header::decode(&resp).unwrap();
+                assert_eq!(h.id, 0xABCD);
+                assert!(h.qr);
+                assert_eq!(u16::from(u8::from(h.opcode)), opcode, "opcode echoed");
+                assert_eq!(h.rcode, Rcode::NotImp, "opcode {opcode} qd {qd_count}");
+                assert!(h.rd, "RD echoed");
+                assert!(!h.aa && !h.tc && !h.ra && !h.ad && !h.cd);
+                assert_eq!(
+                    (h.qd_count, h.an_count, h.ns_count, h.ar_count),
+                    (0, 0, 0, 0)
+                );
+            }
+        }
+    }
+
+    /// NOTIMP goes only to requests with another opcode.
+    #[test]
+    fn responses_and_queries_are_not_notimp() {
+        assert!(build_notimp(&message(0x8000 | 4 << 11, 1)).is_none());
+        assert!(build_notimp(&message(0x0100, 1)).is_none());
+        assert!(build_notimp(&message(5 << 11, 1)[..HEADER_SIZE - 1]).is_none());
+        assert!(build_notimp(&message(5 << 11, 0)).is_some());
     }
 }

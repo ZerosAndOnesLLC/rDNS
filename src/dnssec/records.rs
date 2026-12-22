@@ -508,7 +508,7 @@ mod tests {
             Err(ParseError::TooShort("RRSIG signature"))
         );
         let mut compressed = vec![0u8; 18];
-        compressed.extend_from_slice(&[0xC0, 0x00, 0xAA]);
+        compressed.extend_from_slice(&[0xC0, 0x0C, 0xAA]);
         assert!(Rrsig::parse(&compressed).is_err());
     }
 

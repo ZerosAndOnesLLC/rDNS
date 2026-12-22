@@ -6,6 +6,15 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+- NOTIFY, UPDATE and other messages with an opcode other than QUERY were
+  answered as if they were standard queries. They now get NOTIMP with the
+  opcode echoed, over UDP, TCP and DNS-over-TLS
+  ([#119](https://github.com/ZerosAndOnesLLC/rDNS/issues/119)).
+- Names whose compression pointer targets the 12-byte message header are now
+  rejected instead of decoding header bytes as labels
+  ([#42](https://github.com/ZerosAndOnesLLC/rDNS/issues/42)).
+
 ## [1.21.0] - 2026-12-10
 
 Security release: four vulnerabilities fixed (below). **Before upgrading:**
