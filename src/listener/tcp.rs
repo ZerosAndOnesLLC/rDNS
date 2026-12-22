@@ -115,7 +115,7 @@ pub(crate) async fn serve_listener(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::cache::CacheStore;
     use crate::cache::entry::{CacheEntry, CacheKey};
@@ -147,6 +147,15 @@ mod tests {
         limits: ConnectionLimits,
         acl: RecursionAcl,
     ) -> (SocketAddr, std::net::UdpSocket) {
+        let (ctx, blackhole) = context(acl);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_listener(listener, ctx, limits));
+        (addr, blackhole)
+    }
+
+    /// The handles behind [`start`], shared with the DoT tests.
+    pub(crate) fn context(acl: RecursionAcl) -> (Arc<StreamContext>, std::net::UdpSocket) {
         // Bound but never read: queries to it go unanswered.
         let blackhole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let cache = CacheStore::new(1000, 0, 86_400, 300);
@@ -177,13 +186,10 @@ mod tests {
             rate_limiter: RateLimiter::new(0),
             acl,
         });
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(serve_listener(listener, ctx, limits));
-        (addr, blackhole)
+        (ctx, blackhole)
     }
 
-    fn frame(id: u16, qname: &str) -> Vec<u8> {
+    pub(crate) fn frame(id: u16, qname: &str) -> Vec<u8> {
         let q = build_query(
             id,
             &name(qname),
@@ -255,6 +261,84 @@ mod tests {
             .expect("closed promptly")
             .unwrap();
         assert!(rest.is_empty());
+    }
+
+    /// Queries sent before the offending message still get their answers.
+    #[tokio::test]
+    async fn response_message_lets_earlier_queries_finish() {
+        let (addr, upstream) = start(ConnectionLimits {
+            total: 16,
+            per_source: 4,
+        })
+        .await;
+        upstream.set_nonblocking(true).unwrap();
+        let upstream = tokio::net::UdpSocket::from_std(upstream).unwrap();
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let mut msgs = frame(1, "slow.test");
+        let mut response = frame(2, "fast.test");
+        response[4] |= 0x80; // QR
+        msgs.extend(response);
+        msgs.extend(frame(3, "fast.test")); // after it: not read
+        stream.write_all(&msgs).await.unwrap();
+
+        // Answer the slow query upstream only once the server has had the
+        // offending message for a while.
+        let mut buf = [0u8; 4096];
+        let (n, from) = tokio::time::timeout(Duration::from_secs(2), upstream.recv_from(&mut buf))
+            .await
+            .expect("slow query forwarded")
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut answer = Message::decode(&buf[..n]).unwrap();
+        answer.header.qr = true;
+        answer.header.ra = true;
+        answer.answers.push(ResourceRecord {
+            name: name("slow.test"),
+            rtype: RecordType::A,
+            rclass: RecordClass::IN,
+            ttl: 300,
+            rdata: RData::A("192.0.2.8".parse().unwrap()),
+        });
+        upstream.send_to(&answer.encode(), from).await.unwrap();
+
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut rest))
+            .await
+            .expect("closed once drained")
+            .unwrap();
+        assert!(rest.len() > 2, "the earlier query was answered");
+        let len = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
+        assert_eq!(rest.len(), 2 + len, "and nothing else was");
+        let m = Message::decode(&rest[2..]).unwrap();
+        assert_eq!((m.header.id, m.answers.len()), (1, 1));
+    }
+
+    /// #119 over a stream: NOTIMP, and the connection stays usable.
+    #[tokio::test]
+    async fn non_query_opcode_gets_notimp_and_keeps_the_connection() {
+        let (addr, _blackhole) = start(ConnectionLimits {
+            total: 16,
+            per_source: 4,
+        })
+        .await;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        for (id, opcode) in [(1, 4u8), (2, 5), (3, 15)] {
+            let mut msg = frame(id, "fast.test");
+            msg[4] |= opcode << 3;
+            stream.write_all(&msg).await.unwrap();
+            let m = tokio::time::timeout(Duration::from_secs(2), read_response(&mut stream))
+                .await
+                .unwrap();
+            assert_eq!(m.header.id, id);
+            assert_eq!(m.header.rcode, Rcode::NotImp);
+            assert_eq!(u8::from(m.header.opcode), opcode);
+            assert!(m.answers.is_empty());
+        }
+        stream.write_all(&frame(4, "fast.test")).await.unwrap();
+        let m = tokio::time::timeout(Duration::from_secs(2), read_response(&mut stream))
+            .await
+            .unwrap();
+        assert_eq!((m.header.id, m.answers.len()), (4, 1));
     }
 
     #[tokio::test]

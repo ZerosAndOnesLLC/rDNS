@@ -316,7 +316,7 @@ pub(super) fn build_notimp(buf: &[u8]) -> Option<Vec<u8>> {
 /// Uses fast-path for cache hits to minimize allocations.
 /// `recursion_allowed` controls whether the source IP is permitted to use the resolver.
 /// An empty result means "send nothing" (RPZ Drop, or the message is itself
-/// a response); stream listeners then close the connection.
+/// a response, which the listeners normally filter out before this).
 pub(crate) async fn handle_query(
     buf: &[u8],
     cache: &CacheStore,

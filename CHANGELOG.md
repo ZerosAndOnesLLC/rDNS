@@ -20,6 +20,8 @@ All notable changes to rDNS are documented in this file. The format is based on
 - Names whose compression pointer targets the 12-byte message header are now
   rejected instead of decoding header bytes as labels
   ([#42](https://github.com/ZerosAndOnesLLC/rDNS/issues/42)).
+- A TCP or DNS-over-TLS connection closed because the client sent a response
+  message now first delivers the answers to that client's earlier queries.
 
 ## [1.21.0] - 2026-12-10
 

@@ -81,10 +81,18 @@ pub async fn serve(
     ctx: StreamContext,
 ) -> anyhow::Result<()> {
     let listener = TcpListener::bind(addr).await?;
+    tracing::info!(%addr, max_connections = MAX_DOT_CONNECTIONS, per_source = MAX_CONNECTIONS_PER_SOURCE, "DNS-over-TLS listener bound");
+    serve_listener(listener, acceptor, Arc::new(ctx)).await
+}
+
+async fn serve_listener(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    ctx: Arc<StreamContext>,
+) -> anyhow::Result<()> {
+    let addr = listener.local_addr()?;
     let semaphore = Arc::new(Semaphore::new(MAX_DOT_CONNECTIONS));
     let per_source = ConnectionTracker::new(MAX_CONNECTIONS_PER_SOURCE);
-    let ctx = Arc::new(ctx);
-    tracing::info!(%addr, max_connections = MAX_DOT_CONNECTIONS, per_source = MAX_CONNECTIONS_PER_SOURCE, "DNS-over-TLS listener bound");
 
     loop {
         let (stream, src) = match listener.accept().await {
@@ -168,6 +176,19 @@ pub async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::listener::tcp::tests::{context, frame};
+    use crate::protocol::message::Message;
+    use crate::protocol::rcode::Rcode;
+    use crate::security::acl::RecursionAcl;
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use rustls::server::AlwaysResolvesServerRawPublicKeys;
+    use rustls::sign::CertifiedKey;
+    use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tokio_rustls::TlsConnector;
+    use tokio_rustls::client::TlsStream;
 
     #[test]
     fn resumption_is_enabled() {
@@ -181,5 +202,116 @@ mod tests {
         enable_resumption(&mut config).unwrap();
         assert!(config.ticketer.enabled());
         assert!(config.session_storage.can_cache());
+    }
+
+    /// Accepts any server key: the test server's is made up on the spot.
+    #[derive(Debug)]
+    struct AnyServerKey;
+
+    impl ServerCertVerifier for AnyServerKey {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Err(rustls::Error::General("TLS 1.3 only".into()))
+        }
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            vec![SignatureScheme::ED25519]
+        }
+        fn requires_raw_public_keys(&self) -> bool {
+            true
+        }
+    }
+
+    /// A DoT server on loopback and a client connected to it. The server
+    /// presents a fresh raw public key (RFC 7250), so no certificate or
+    /// private key has to be checked in.
+    async fn connect() -> (TlsStream<TcpStream>, std::net::UdpSocket) {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let pair = aws_lc_rs::signature::Ed25519KeyPair::generate().unwrap();
+        let pkcs8 = pair.to_pkcs8().unwrap();
+        let key = rustls::crypto::aws_lc_rs::sign::any_eddsa_type(&pkcs8.as_ref().into()).unwrap();
+        let public = key.public_key().unwrap();
+        let certified = CertifiedKey::new(vec![CertificateDer::from(public.to_vec())], key);
+        let server = ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(Arc::new(
+                certified,
+            ))));
+        let (ctx, blackhole) = context(RecursionAcl::allow_all());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_listener(
+            listener,
+            TlsAcceptor::from(Arc::new(server)),
+            ctx,
+        ));
+
+        let client = ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AnyServerKey))
+            .with_no_client_auth();
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let tls = TlsConnector::from(Arc::new(client))
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        (tls, blackhole)
+    }
+
+    /// #119 and #121 over DoT: NOTIMP keeps the connection, a response
+    /// message ends it without a reply.
+    #[tokio::test]
+    async fn only_queries_are_answered() {
+        let (mut tls, _blackhole) = connect().await;
+        let mut notify = frame(1, "fast.test");
+        notify[4] |= 4 << 3;
+        let mut response = frame(3, "fast.test");
+        response[4] |= 0x80; // QR
+        for (msg, rcode, answers) in [
+            (notify, Rcode::NotImp, 0),
+            (frame(2, "fast.test"), Rcode::NoError, 1),
+        ] {
+            tls.write_all(&msg).await.unwrap();
+            let m = tokio::time::timeout(Duration::from_secs(2), async {
+                let mut buf = vec![0u8; tls.read_u16().await.unwrap().into()];
+                tls.read_exact(&mut buf).await.unwrap();
+                Message::decode(&buf).unwrap()
+            })
+            .await
+            .unwrap();
+            assert_eq!((m.header.rcode, m.answers.len()), (rcode, answers));
+        }
+        tls.write_all(&response).await.unwrap();
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), tls.read_to_end(&mut rest))
+            .await
+            .expect("closed promptly")
+            .expect("closed with close_notify");
+        assert!(rest.is_empty());
     }
 }
