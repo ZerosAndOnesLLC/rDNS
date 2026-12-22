@@ -713,10 +713,12 @@ mod tests {
 
     #[test]
     fn svcb_compressed_target_rejected() {
-        // "example.com" at offset 0, then SVCB rdata whose target points to it.
-        let mut buf = b"\x07example\x03com\x00".to_vec();
+        // "example.com" after the header, then SVCB rdata whose target
+        // points to it.
+        let mut buf = vec![0u8; 12];
+        buf.extend_from_slice(b"\x07example\x03com\x00");
         let start = buf.len();
-        buf.extend_from_slice(&[0x00, 0x01, 0xC0, 0x00]);
+        buf.extend_from_slice(&[0x00, 0x01, 0xC0, 0x0C]);
         let err = RData::decode(RecordType::HTTPS, &buf, start, buf.len() - start);
         assert!(err.is_err());
     }
