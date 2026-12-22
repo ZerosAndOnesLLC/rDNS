@@ -125,7 +125,8 @@ impl Drop for ConnectionGuard {
 enum Reply {
     /// A response to frame and send; the query is kept for the query log.
     Answer { query: Vec<u8>, response: Vec<u8> },
-    /// RPZ Drop: close the connection without answering.
+    /// RPZ Drop, or the client sent a response instead of a query: close
+    /// the connection without answering.
     Close,
 }
 

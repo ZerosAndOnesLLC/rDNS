@@ -7,6 +7,9 @@ All notable changes to rDNS are documented in this file. The format is based on
 ## [Unreleased]
 
 ### Fixed
+- Messages with the response (QR) bit set were answered with SERVFAIL or
+  FORMERR. They are now dropped on UDP, and close the connection on TCP and
+  DNS-over-TLS.
 - NOTIFY, UPDATE and other messages with an opcode other than QUERY were
   answered as if they were standard queries. They now get NOTIMP with the
   opcode echoed, over UDP, TCP and DNS-over-TLS

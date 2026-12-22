@@ -161,7 +161,7 @@ async fn recv_loop(socket: Arc<UdpSocket>, ctx: Arc<QueryContext>) {
 
 /// Handle one received datagram. Returns the response to send now (a
 /// synchronous answer that passed RRL); `None` when there is nothing to
-/// send now — dropped (rate limit, RPZ Drop, RRL, at capacity) or handed
+/// send now — dropped (rate limit, not a request, RPZ Drop, RRL, at capacity) or handed
 /// to a resolution task that sends its own reply.
 #[inline]
 fn process_datagram(
@@ -172,6 +172,11 @@ fn process_datagram(
 ) -> Option<Vec<u8>> {
     // Rate limit check — drop packet silently if over limit
     if !ctx.rate_limiter.check(src.ip()) {
+        return None;
+    }
+
+    // A response, not a request: never answered.
+    if super::is_response(buf) {
         return None;
     }
 
@@ -725,5 +730,38 @@ mod tests {
         }
         let resp = process_datagram(&message(0, 1), src, &ctx, &server).unwrap();
         assert_eq!(Message::decode(&resp).unwrap().answers.len(), 1);
+    }
+
+    /// A datagram with the QR bit set is dropped without a resolution task.
+    #[tokio::test]
+    async fn response_datagrams_are_dropped() {
+        use super::super::query::opcode_tests::{message, primed_cache};
+
+        let ctx = Arc::new(QueryContext {
+            cache: primed_cache(),
+            resolver: None,
+            auth: None,
+            rpz: RpzEngine::new(),
+            rate_limiter: RateLimiter::new(0),
+            acl: RecursionAcl::allow_all(),
+            inflight: Arc::new(Semaphore::new(8)),
+            rrl: ResponseRateLimiter::new(0),
+        });
+        let server = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let src = client.local_addr().unwrap();
+        for flags in [0x8180, 0x8182, 0xA000] {
+            for qd_count in [0, 1, 2] {
+                assert!(process_datagram(&message(flags, qd_count), src, &ctx, &server).is_none());
+                assert_eq!(ctx.inflight.available_permits(), 8, "no task spawned");
+            }
+        }
+        let mut buf = [0u8; 512];
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            client.recv_from(&mut buf),
+        )
+        .await;
+        assert!(reply.is_err(), "nothing sent");
     }
 }
