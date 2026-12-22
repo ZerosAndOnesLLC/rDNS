@@ -236,6 +236,27 @@ mod tests {
         }
     }
 
+    /// A client that sends a response is misbehaving: the connection is
+    /// closed without a reply.
+    #[tokio::test]
+    async fn response_message_closes_the_connection() {
+        let (addr, _blackhole) = start(ConnectionLimits {
+            total: 16,
+            per_source: 4,
+        })
+        .await;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let mut msg = frame(1, "fast.test");
+        msg[4] |= 0x80; // QR, after the length prefix and ID
+        stream.write_all(&msg).await.unwrap();
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut rest))
+            .await
+            .expect("closed promptly")
+            .unwrap();
+        assert!(rest.is_empty());
+    }
+
     #[tokio::test]
     async fn per_source_connection_cap() {
         let (addr, _blackhole) = start(ConnectionLimits {

@@ -282,6 +282,14 @@ pub(super) fn build_badvers_fast(
     buf
 }
 
+/// Whether the QR bit is set: a response, not a request. These are never
+/// answered, not even with an error — the reply would itself be a response,
+/// and a peer that also answers responses would keep the exchange going.
+#[inline]
+pub(super) fn is_response(buf: &[u8]) -> bool {
+    buf.get(2).is_some_and(|flags| flags & 0x80 != 0)
+}
+
 /// The NOTIMP reply to a request whose opcode is not QUERY (NOTIFY, UPDATE,
 /// ...), or `None` for standard queries, responses and anything shorter
 /// than a header. Only the header is sent: the sections of other opcodes
@@ -305,6 +313,8 @@ pub(super) fn build_notimp(buf: &[u8]) -> Option<Vec<u8>> {
 /// Process an incoming DNS query and produce a response.
 /// Uses fast-path for cache hits to minimize allocations.
 /// `recursion_allowed` controls whether the source IP is permitted to use the resolver.
+/// An empty result means "send nothing" (RPZ Drop, or the message is itself
+/// a response); stream listeners then close the connection.
 pub(crate) async fn handle_query(
     buf: &[u8],
     cache: &CacheStore,
@@ -313,6 +323,9 @@ pub(crate) async fn handle_query(
     rpz: &RpzEngine,
     recursion_allowed: bool,
 ) -> Vec<u8> {
+    if is_response(buf) {
+        return Vec::new();
+    }
     if let Some(response) = build_notimp(buf) {
         return response;
     }
@@ -1270,6 +1283,9 @@ mod fuzz_lite_tests {
                     *b = (v >> (i * 8)) as u8;
                 }
             }
+            // A standard query, so the parser runs: responses and other
+            // opcodes are settled from the header.
+            buf[2] &= 0x07;
             let r = drive(&buf).await;
             assert!(
                 is_valid_response(&r),
@@ -1926,6 +1942,39 @@ pub(crate) mod opcode_tests {
                     (h.qd_count, h.an_count, h.ns_count, h.ar_count),
                     (0, 0, 0, 0)
                 );
+            }
+        }
+    }
+
+    /// Messages with the QR bit set get no reply at all, whatever else is
+    /// in them: well-formed, unparseable, any opcode, any RCODE.
+    #[tokio::test]
+    async fn responses_are_never_answered() {
+        let cache = primed_cache();
+        let rpz = RpzEngine::new();
+        for opcode in 0..16u16 {
+            for rcode in 0..16u16 {
+                for qd_count in [0, 1, 2] {
+                    let msg = message(0x8180 | opcode << 11 | rcode, qd_count);
+                    let resp = handle_query(&msg, &cache, &None, &None, &rpz, true).await;
+                    assert!(resp.is_empty(), "opcode {opcode} rcode {rcode}");
+                }
+            }
+        }
+        let mut garbage = message(0x8180, 1);
+        garbage.truncate(HEADER_SIZE + 3); // question cut short
+        for msg in [&garbage[..], &garbage[..HEADER_SIZE], &garbage[..3]] {
+            let resp = handle_query(msg, &cache, &None, &None, &rpz, true).await;
+            assert!(resp.is_empty(), "{} bytes", msg.len());
+        }
+        // Our own replies are responses: feeding one back ends there.
+        for flags in [0x0100, 0x2100] {
+            for qd_count in [0, 1, 2] {
+                let msg = message(flags, qd_count);
+                let resp = handle_query(&msg, &cache, &None, &None, &rpz, true).await;
+                assert!(!resp.is_empty());
+                let again = handle_query(&resp, &cache, &None, &None, &rpz, true).await;
+                assert!(again.is_empty(), "flags {flags:04x} qd {qd_count}");
             }
         }
     }
