@@ -6,13 +6,17 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+## [1.21.1] - 2026-12-22
+
 ### Fixed
 - Messages with the response (QR) bit set were answered with SERVFAIL or
-  FORMERR. They are now dropped on UDP, and close the connection on TCP and
-  DNS-over-TLS
-  ([#121](https://github.com/ZerosAndOnesLLC/rDNS/pull/121)).
+  FORMERR. They are now dropped on UDP. On TCP and DNS-over-TLS the
+  connection is closed, after the answers to that client's earlier queries
+  have been delivered ([#121](https://github.com/ZerosAndOnesLLC/rDNS/pull/121),
+  [#123](https://github.com/ZerosAndOnesLLC/rDNS/pull/123)).
 - UDP datagrams shorter than a DNS header are now dropped. They were answered
-  with a FORMERR larger than the datagram.
+  with a FORMERR larger than the datagram
+  ([#122](https://github.com/ZerosAndOnesLLC/rDNS/pull/122)).
 - NOTIFY, UPDATE and other messages with an opcode other than QUERY were
   answered as if they were standard queries. They now get NOTIMP with the
   opcode echoed, over UDP, TCP and DNS-over-TLS
@@ -20,8 +24,11 @@ All notable changes to rDNS are documented in this file. The format is based on
 - Names whose compression pointer targets the 12-byte message header are now
   rejected instead of decoding header bytes as labels
   ([#42](https://github.com/ZerosAndOnesLLC/rDNS/issues/42)).
-- A TCP or DNS-over-TLS connection closed because the client sent a response
-  message now first delivers the answers to that client's earlier queries.
+
+### Changed
+- Dependency refresh: updated `Cargo.lock` to the latest compatible releases
+  (tokio 1.55.0, rustls 0.23.49, aws-lc-rs 1.20.0, socket2 0.6.7, mio 1.2.6,
+  tracing 0.1.45, and transitive crates).
 
 ## [1.21.0] - 2026-12-10
 
