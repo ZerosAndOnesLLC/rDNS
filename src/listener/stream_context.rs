@@ -125,8 +125,7 @@ impl Drop for ConnectionGuard {
 enum Reply {
     /// A response to frame and send; the query is kept for the query log.
     Answer { query: Vec<u8>, response: Vec<u8> },
-    /// RPZ Drop, or the client sent a response instead of a query: close
-    /// the connection without answering.
+    /// RPZ Drop: close the connection without answering.
     Close,
 }
 
@@ -227,6 +226,12 @@ where
             Ok(Ok(_)) => {}
             Ok(Err(e)) => return Err(e.into()),
             Err(_) => anyhow::bail!("{} read timeout", cfg.transport),
+        }
+
+        // A response, not a query: read nothing more from this client, but
+        // let the answers it is still owed go out before closing.
+        if super::is_response(&buf) {
+            return Ok(());
         }
 
         // Run the query until it first has to wait. Cache hits, auth, RPZ
