@@ -46,8 +46,9 @@ jobs:
           - name: linux-aarch64
             os: ubuntu-24.04-arm
           # Our own Mac: GitHub's macOS runners are often unavailable. Pull
-          # requests from forks stay on GitHub's, so outside code doesn't
-          # run on our hardware.
+          # requests from forks use GitHub's by default. That is not a
+          # security boundary (a fork can edit this file): requiring approval
+          # for outside contributors' workflow runs is.
           - name: macos-aarch64
             os: >-
               ${{ github.event_name == 'pull_request'
