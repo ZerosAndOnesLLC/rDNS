@@ -292,21 +292,23 @@ pub(super) fn is_response(buf: &[u8]) -> bool {
 
 /// The NOTIMP reply to a request whose opcode is not QUERY (NOTIFY, UPDATE,
 /// ...), or `None` for standard queries, responses and anything shorter
-/// than a header. Only the header is sent: the sections of other opcodes
-/// don't have a query's meaning (RFC 2136 §2), so they are not parsed or
-/// echoed.
+/// than a header. The reply is a header with only the ID and opcode copied
+/// (other opcodes give the sections and flags their own meaning, RFC 2136
+/// §2), plus our OPT if the request had one (RFC 6891 §6.1.1).
 #[inline]
 pub(super) fn build_notimp(buf: &[u8]) -> Option<Vec<u8>> {
     const QR: u8 = 0x80;
     const OPCODE: u8 = 0x78;
-    const RD: u8 = 0x01;
     if buf.len() < HEADER_SIZE || buf[2] & QR != 0 || buf[2] & OPCODE == 0 {
         return None;
     }
     let mut response = vec![0u8; HEADER_SIZE];
     response[..2].copy_from_slice(&buf[..2]);
-    response[2] = QR | (buf[2] & (OPCODE | RD));
+    response[2] = QR | (buf[2] & OPCODE);
     response[3] = u8::from(Rcode::NotImp);
+    if let Some(client) = parse_edns_from_query(buf) {
+        append_opt_and_bump_ar(&mut response, &server_edns_opt(client.dnssec_ok));
+    }
     Some(response)
 }
 
@@ -1930,20 +1932,41 @@ pub(crate) mod opcode_tests {
             for qd_count in [1, 2, 0] {
                 let msg = message(opcode << 11 | 0x0100, qd_count);
                 let resp = handle_query(&msg, &cache, &None, &None, &rpz, true).await;
-                assert_eq!(resp.len(), HEADER_SIZE, "opcode {opcode}: header only");
+                assert_eq!(resp.len(), HEADER_SIZE, "opcode {opcode}: no EDNS");
                 let h = Header::decode(&resp).unwrap();
                 assert_eq!(h.id, 0xABCD);
                 assert!(h.qr);
                 assert_eq!(u16::from(u8::from(h.opcode)), opcode, "opcode echoed");
                 assert_eq!(h.rcode, Rcode::NotImp, "opcode {opcode} qd {qd_count}");
-                assert!(h.rd, "RD echoed");
-                assert!(!h.aa && !h.tc && !h.ra && !h.ad && !h.cd);
+                // Query flags mean nothing here (must be zero in UPDATE).
+                assert_eq!(resp[2] & 0x07, 0, "AA, TC, RD clear");
+                assert_eq!(resp[3] & 0xF0, 0, "RA, Z, AD, CD clear");
                 assert_eq!(
                     (h.qd_count, h.an_count, h.ns_count, h.ar_count),
                     (0, 0, 0, 0)
                 );
             }
         }
+    }
+
+    /// RFC 6891 §6.1.1: a request with an OPT gets one back.
+    #[test]
+    fn notimp_carries_an_opt_when_the_request_did() {
+        for dnssec_ok in [false, true] {
+            let mut msg = message(5 << 11, 1);
+            append_opt_and_bump_ar(&mut msg, &server_edns_opt(dnssec_ok));
+            let resp = build_notimp(&msg).unwrap();
+            assert!(resp.len() <= msg.len(), "no amplification");
+            let m = Message::decode(&resp).unwrap();
+            assert_eq!(m.header.rcode, Rcode::NotImp);
+            let opt = m.edns.expect("OPT in the reply");
+            assert_eq!(opt.dnssec_ok, dnssec_ok);
+            assert_eq!((opt.version, opt.extended_rcode), (0, 0));
+        }
+        // Sections that don't parse as records: header only.
+        let mut broken = message(5 << 11, 0);
+        broken[11] = 1; // ARCOUNT 1, no record
+        assert_eq!(build_notimp(&broken).unwrap().len(), HEADER_SIZE);
     }
 
     /// Messages with the QR bit set get no reply at all, whatever else is

@@ -44,7 +44,8 @@ pub(crate) fn client_do(client_edns: Option<&EdnsOpt>) -> bool {
 }
 
 /// Fast-path: extract query name and type from raw wire format without full decode.
-/// Returns `None` if parse fails (or the message is not a one-question query).
+/// Returns `None` if parse fails (or the message is not a one-question
+/// standard query).
 pub(crate) fn parse_query_fast(buf: &[u8]) -> Option<FastQuery> {
     if buf.len() < HEADER_SIZE + 5 {
         return None;
@@ -55,6 +56,9 @@ pub(crate) fn parse_query_fast(buf: &[u8]) -> Option<FastQuery> {
     let qr = (flags >> 15) & 1 == 1;
     if qr {
         return None; // This is a response, not a query
+    }
+    if (flags >> 11) & 0xF != 0 {
+        return None; // Another opcode (NOTIFY, UPDATE, ...)
     }
     let rd = (flags >> 8) & 1 == 1;
     let ad = (flags >> 5) & 1 == 1;
@@ -673,6 +677,16 @@ mod cached_wire_tests {
         let msg = Message::decode(&resp).unwrap();
         assert_eq!(msg.header.rcode, Rcode::ServFail);
         assert!(msg.edns.is_none());
+    }
+
+    /// Other opcodes are not queries: not resolved, nor logged as queries.
+    #[test]
+    fn parse_query_fast_accepts_only_opcode_query() {
+        use crate::listener::query::opcode_tests::message;
+        assert!(parse_query_fast(&message(0x0100, 1)).is_some());
+        for opcode in 1..16u16 {
+            assert!(parse_query_fast(&message(opcode << 11, 1)).is_none());
+        }
     }
 
     #[test]
