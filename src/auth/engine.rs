@@ -1167,4 +1167,59 @@ ns1 IN  A   192.0.2.1
             "negative template must be capturable"
         );
     }
+
+    /// RFC 8020: a name with records only below it exists, so it is NODATA,
+    /// not NXDOMAIN (which would deny the names below it too).
+    #[test]
+    fn empty_non_terminal_is_nodata() {
+        let zone = parse_zone_str(
+            r#"
+$TTL 3600
+@     IN SOA ns1.example.com. admin.example.com. 1 3600 900 604800 300
+@     IN NS  ns1.example.com.
+ns1   IN A   192.0.2.1
+_sip._tcp IN SRV 0 5 5060 ns1.example.com.
+a.b.c IN A   192.0.2.2
+*     IN A   192.0.2.9
+deleg IN NS  ns.x.deleg.example.com.
+ns.x.deleg IN A 192.0.2.3
+"#,
+            &DnsName::from_str("example.com").unwrap(),
+        )
+        .unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        let engine = AuthEngine::new(catalog);
+        let ask = |name: &str, rtype| {
+            let name = DnsName::from_str(name).unwrap();
+            let AuthResult::Answer(msg) = engine.query(&name, rtype, RecordClass::IN) else {
+                panic!("{name}: not authoritative");
+            };
+            // The wire path used by the listeners agrees.
+            let wire = engine
+                .respond(&name, rtype, RecordClass::IN, 7, false, None)
+                .unwrap();
+            let wire = Message::decode(&wire).unwrap();
+            assert_eq!(wire.header.rcode, msg.header.rcode, "{name}");
+            assert_eq!(wire.answers.len(), msg.answers.len(), "{name}");
+            assert_eq!(wire.authority.len(), msg.authority.len(), "{name}");
+            msg
+        };
+
+        // Also not covered by the wildcard: the names exist (RFC 4592 §2.2.2).
+        for name in ["_tcp.example.com", "c.example.com", "b.c.example.com"] {
+            for rtype in [RecordType::A, RecordType::AAAA, RecordType::NS] {
+                let msg = ask(name, rtype);
+                assert_eq!(msg.header.rcode, Rcode::NoError, "{name} {rtype}");
+                assert!(msg.header.aa && msg.answers.is_empty(), "{name} {rtype}");
+                assert_eq!(msg.authority[0].rtype, RecordType::SOA);
+            }
+        }
+        // A name that doesn't exist still gets the wildcard.
+        assert_eq!(ask("other.example.com", RecordType::A).answers.len(), 1);
+        // Below a zone cut it is still a referral.
+        let msg = ask("x.deleg.example.com", RecordType::A);
+        assert!(!msg.header.aa && msg.answers.is_empty());
+        assert_eq!(msg.authority[0].rtype, RecordType::NS);
+    }
 }

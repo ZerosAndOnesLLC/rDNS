@@ -3,7 +3,8 @@ use super::wire::{AnswerWire, NegativeWire};
 use crate::protocol::name::DnsName;
 use crate::protocol::rdata::SoaData;
 use crate::protocol::record::{RecordClass, RecordType, ResourceRecord};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::ops::Bound;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -26,6 +27,11 @@ pub struct Zone {
     /// Owner name -> the RRsets at that name. Only names that own at least
     /// one record are present.
     nodes: HashMap<NameKey, Node>,
+    /// [`TreeKey`]s of the owner names two or more labels below the origin.
+    /// A name with one of them below it exists even if it owns nothing (an
+    /// empty non-terminal). Names directly below the origin can't create
+    /// one, so this stays empty for flat zones.
+    deep_names: BTreeSet<Box<[u8]>>,
     /// Total records across all RRsets (kept current by `add_record`).
     record_count: usize,
     /// Owner names whose leftmost label is `*`. Zero lets queries skip the
@@ -49,6 +55,44 @@ struct MemoFlag(AtomicBool);
 impl Clone for MemoFlag {
     fn clone(&self) -> Self {
         Self(AtomicBool::new(self.0.load(Ordering::Relaxed)))
+    }
+}
+
+/// A name's labels below the zone origin, topmost first, each as a length
+/// octet and lowercased octets. The key of a name is a proper prefix of the
+/// keys of exactly the names below it, which are therefore adjacent in
+/// byte order.
+struct TreeKey {
+    buf: [u8; 255],
+    len: usize,
+}
+
+impl TreeKey {
+    /// `None` if `name` is not in the zone `origin`.
+    fn new(name: &DnsName, origin: &DnsName) -> Option<Self> {
+        if !name.is_subdomain_of(origin) {
+            return None;
+        }
+        let labels = name.labels();
+        let mut key = Self {
+            buf: [0; 255],
+            len: 0,
+        };
+        for i in (0..labels.len() - origin.labels().len()).rev() {
+            let label = &labels[i];
+            let end = key.len + 1 + label.len();
+            // Never out of range: the same octets fit a wire-format name.
+            let dst = key.buf.get_mut(key.len..end)?;
+            dst[0] = label.len() as u8;
+            dst[1..].copy_from_slice(label);
+            dst[1..].make_ascii_lowercase();
+            key.len = end;
+        }
+        Some(key)
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
     }
 }
 
@@ -89,6 +133,7 @@ impl Zone {
             soa,
             soa_ttl,
             nodes: HashMap::new(),
+            deep_names: BTreeSet::new(),
             record_count: 0,
             wildcard_names: 0,
             delegation_rrsets: 0,
@@ -114,6 +159,11 @@ impl Zone {
         if !self.nodes.contains_key(&probe as &dyn LabelView) {
             if rr.name.labels().first().is_some_and(|l| l == b"*") {
                 self.wildcard_names += 1;
+            }
+            if rr.name.labels().len() > self.origin.labels().len() + 1
+                && let Some(key) = TreeKey::new(&rr.name, &self.origin)
+            {
+                self.deep_names.insert(key.as_bytes().into());
             }
             self.nodes.insert(NameKey(rr.name.clone()), Node::default());
         }
@@ -211,10 +261,29 @@ impl Zone {
             .map_or(&[], |n| n.rrsets.as_slice())
     }
 
-    /// Check if a name exists in the zone (has any records).
+    /// Check if a name exists in the zone: it, or a name below it, has
+    /// records (RFC 8020).
     pub fn name_exists(&self, name: &DnsName) -> bool {
         self.nodes
             .contains_key(&Labels(name.labels()) as &dyn LabelView)
+            || self.is_empty_non_terminal(name)
+    }
+
+    /// Whether some name below `name` owns records (RFC 4592 §2.2.2), for a
+    /// `name` that owns none itself.
+    fn is_empty_non_terminal(&self, name: &DnsName) -> bool {
+        if self.deep_names.is_empty() {
+            return false;
+        }
+        let Some(key) = TreeKey::new(name, &self.origin) else {
+            return false;
+        };
+        let key = key.as_bytes();
+        // The names below `name` directly follow it in the set.
+        self.deep_names
+            .range::<[u8], _>((Bound::Excluded(key), Bound::Unbounded))
+            .next()
+            .is_some_and(|next| next.starts_with(key))
     }
 
     /// Whether any owner name in the zone is a wildcard (`*.<name>`).
@@ -370,9 +439,87 @@ mod tests {
         assert!(zone.name_exists(&DnsName::from_str("example.com").unwrap()));
         assert!(zone.name_exists(&DnsName::from_str("www.example.com").unwrap()));
         assert!(!zone.name_exists(&DnsName::from_str("missing.example.com").unwrap()));
-        // Empty non-terminals are not "existing" names (unchanged behaviour):
-        // "example.com" and "www.example.com" own records, "com" does not.
+        // Names above the origin are not the zone's.
         assert!(!zone.name_exists(&DnsName::from_str("com").unwrap()));
+    }
+
+    /// RFC 8020 / RFC 4592 §2.2.2: a name with records below it exists,
+    /// in whatever order the records are added.
+    #[test]
+    fn empty_non_terminals_exist() {
+        let n = |s: &str| DnsName::from_str(s).unwrap();
+        let mut zone = test_zone();
+        zone.add_record(a("a.b.c.example.com", [1, 1, 1, 1]));
+        for name in ["b.c.example.com", "C.example.com"] {
+            assert!(zone.name_exists(&n(name)), "{name}");
+            assert!(zone.lookup_any(&n(name)).is_empty(), "{name}");
+        }
+        for name in ["x.c.example.com", "x.a.b.c.example.com", "a.example.com"] {
+            assert!(!zone.name_exists(&n(name)), "{name}");
+        }
+        assert_eq!(zone.record_count(), 3);
+        assert_eq!(zone.rrsets().count(), 3, "no RRsets made up");
+
+        // One of them gets its own record later.
+        zone.add_record(a("c.example.com", [1, 1, 1, 2]));
+        assert!(zone.lookup(&n("c.example.com"), RecordType::A).is_some());
+        assert!(zone.name_exists(&n("b.c.example.com")));
+
+        // A record outside the zone creates no names.
+        zone.add_record(a("a.b.other.test", [1, 1, 1, 3]));
+        assert!(!zone.name_exists(&n("b.other.test")));
+    }
+
+    /// The index agrees with a plain search, on names chosen to sit next to
+    /// each other in byte order (prefixes, hyphens, high octets, escapes).
+    #[test]
+    fn empty_non_terminals_match_a_plain_search() {
+        let labels: [&[u8]; 7] = [b"a", b"A", b"ab", b"a-b", b"b", b"\xff", b"a.b"];
+        let origin = DnsName::from_str("example.com").unwrap();
+        let mut names = vec![origin.clone()];
+        let mut level = vec![origin];
+        for _ in 0..3 {
+            level = level
+                .iter()
+                .flat_map(|n| labels.iter().map(|l| n.prepend(l).unwrap()))
+                .collect();
+            names.extend(level.iter().cloned());
+        }
+        // A sparse, repeatable choice of owners.
+        let mut zone = test_zone();
+        let mut owners = vec![];
+        for (i, name) in names.iter().enumerate() {
+            if i % 23 == 7 {
+                let mut rr = a("x.test", [1, 1, 1, 1]);
+                rr.name = name.clone();
+                assert!(zone.add_record(rr));
+                owners.push(name.clone());
+            }
+        }
+        let mut empty = 0;
+        for name in names.iter().skip(1) {
+            let want = owners.iter().any(|o| o.is_subdomain_of(name));
+            assert_eq!(zone.name_exists(name), want, "{name}");
+            empty += usize::from(want && !owners.contains(name));
+        }
+        assert!(empty > 5, "covers empty non-terminals: {empty}");
+    }
+
+    /// A wildcard name that first exists only because of a name below it
+    /// still works once it gets a record.
+    #[test]
+    fn wildcard_added_after_a_name_below_it() {
+        let mut zone = test_zone();
+        zone.add_record(a("x.*.example.com", [1, 1, 1, 1]));
+        assert!(!zone.has_wildcards());
+        zone.add_record(a("*.example.com", [1, 1, 1, 2]));
+        zone.add_record(a("*.example.com", [1, 1, 1, 3]));
+        assert!(zone.has_wildcards());
+        let q = DnsName::from_str("foo.example.com").unwrap();
+        assert_eq!(
+            zone.find_wildcard(&q, RecordType::A).unwrap().records.len(),
+            2
+        );
     }
 
     fn a(name: &str, ip: [u8; 4]) -> ResourceRecord {
