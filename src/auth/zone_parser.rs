@@ -73,8 +73,29 @@ pub fn parse_zone_str(content: &str, origin: &DnsName) -> Result<Zone, ParseErro
             continue;
         }
 
-        let (name, ttl, rclass, rtype, rdata_tokens) =
-            parse_rr_tokens(&tokens, &last_name, &current_origin, default_ttl, line_num)?;
+        // Where the line starts decides whether it has an owner name.
+        let indented = line.starts_with(char::is_whitespace);
+        let (name, ttl, rclass, rtype, rdata_tokens) = parse_rr_tokens(
+            &tokens,
+            indented,
+            &last_name,
+            &current_origin,
+            default_ttl,
+            line_num,
+        )?;
+        // "IN A ..." or "300 A ..." in the first column is a record for a
+        // host called "in" or "300". Likely a continuation line that lost
+        // its indentation, except for numbers in a reverse zone.
+        if !indented && (is_class(tokens[0]) || (is_ttl(tokens[0]) && !is_reverse(&current_origin)))
+        {
+            tracing::warn!(
+                zone = %origin,
+                line = line_num,
+                name = %name,
+                "Zone file line starts with {:?}, read as a host name; to continue the previous name, start the line with a space",
+                tokens[0]
+            );
+        }
 
         last_name = name.clone();
 
@@ -181,8 +202,14 @@ fn logical_lines(content: &str) -> Result<Vec<(usize, String)>, ParseError> {
 }
 
 /// Parse RR tokens into components: (name, ttl, class, type, rdata_tokens)
+///
+/// A line that starts in the first column starts with the owner name,
+/// whatever it looks like (RFC 1035 §5.1): `10 IN PTR ...` and `mx IN A ...`
+/// are records for hosts called "10" and "mx". An `indented` line belongs to
+/// the previous name, unless its first token can only be a name.
 fn parse_rr_tokens<'a>(
     tokens: &'a [&'a str],
+    indented: bool,
     last_name: &DnsName,
     origin: &DnsName,
     default_ttl: u32,
@@ -191,14 +218,7 @@ fn parse_rr_tokens<'a>(
     let mut idx = 0;
 
     // Determine name
-    let name = if tokens[0].starts_with(char::is_whitespace) || tokens[0] == "@" {
-        if tokens[0] == "@" {
-            idx += 1;
-            origin.clone()
-        } else {
-            last_name.clone()
-        }
-    } else if is_rr_type(tokens[0]) || is_class(tokens[0]) || tokens[0].parse::<u32>().is_ok() {
+    let name = if indented && (is_rr_type(tokens[0]) || is_class(tokens[0]) || is_ttl(tokens[0])) {
         // No name field — continuation of previous name
         last_name.clone()
     } else {
@@ -231,16 +251,24 @@ fn parse_rr_tokens<'a>(
     }
 
     // Record type
+    let hint = if !indented && is_rr_type(tokens[0]) {
+        format!(
+            " (the line starts with {:?}, read as a host name; to continue the previous name, start it with a space)",
+            tokens[0]
+        )
+    } else {
+        String::new()
+    };
     if idx >= tokens.len() {
         return Err(ParseError::Syntax {
             line: line_num,
-            message: "missing record type".into(),
+            message: format!("missing record type{hint}"),
         });
     }
 
     let rtype = parse_record_type(tokens[idx]).ok_or_else(|| ParseError::Syntax {
         line: line_num,
-        message: format!("unknown record type: {}", tokens[idx]),
+        message: format!("unknown record type: {}{hint}", tokens[idx]),
     })?;
     idx += 1;
 
@@ -420,6 +448,21 @@ fn is_rr_type(s: &str) -> bool {
     parse_record_type(s).is_some()
 }
 
+/// Whether a token can be a TTL: `300`, `1h30m`.
+fn is_ttl(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_digit()) && parse_ttl(s).is_ok()
+}
+
+/// Whether `origin` is in a reverse-mapping zone, where numeric owner names
+/// are normal.
+fn is_reverse(origin: &DnsName) -> bool {
+    origin
+        .labels()
+        .iter()
+        .last()
+        .is_some_and(|l| l.eq_ignore_ascii_case(b"arpa"))
+}
+
 fn is_class(s: &str) -> bool {
     matches!(s.to_uppercase().as_str(), "IN" | "CH" | "HS" | "ANY")
 }
@@ -568,6 +611,108 @@ ns1 A   192.0.2.1
 
         let ns1 = DnsName::from_str("ns1.example.com").unwrap();
         assert!(zone.lookup(&ns1, RecordType::A).is_some());
+    }
+
+    fn a_at(zone: &Zone, name: &str) -> Vec<Ipv4Addr> {
+        let name = DnsName::from_str(name).unwrap();
+        zone.lookup(&name, RecordType::A).map_or(vec![], |rs| {
+            rs.records
+                .iter()
+                .map(|rr| match rr.rdata {
+                    RData::A(ip) => ip,
+                    ref other => panic!("{other:?}"),
+                })
+                .collect()
+        })
+    }
+
+    /// RFC 1035 §5.1: a line starting in the first column starts with the
+    /// owner name, even if it could be a TTL, a class or a type.
+    #[test]
+    fn owner_names_that_look_like_other_fields() {
+        let names = ["a", "mx", "NS", "txt", "in", "any", "10", "1h", "0"];
+        let mut content = String::from("@ IN SOA ns1 admin 1 3600 900 604800 300\n");
+        for (i, name) in names.iter().enumerate() {
+            content += &format!("{name} IN A 192.0.2.{i}\n");
+            content += &format!("{name} 600 A 198.51.100.{i}\n");
+            content += &format!("{name}\tA\t203.0.113.{i}\n");
+        }
+        let origin = DnsName::from_str("example.com").unwrap();
+        let zone = parse_zone_str(&content, &origin).unwrap();
+        for (i, name) in names.iter().enumerate() {
+            let i = i as u8;
+            assert_eq!(
+                a_at(&zone, &format!("{name}.example.com")),
+                [
+                    Ipv4Addr::new(192, 0, 2, i),
+                    Ipv4Addr::new(198, 51, 100, i),
+                    Ipv4Addr::new(203, 0, 113, i)
+                ],
+                "{name}"
+            );
+        }
+        assert!(a_at(&zone, "example.com").is_empty());
+    }
+
+    #[test]
+    fn reverse_zone_with_relative_numeric_owners() {
+        let origin = DnsName::from_str("2.0.192.in-addr.arpa").unwrap();
+        let zone = parse_zone_str(
+            "$TTL 300\n@ IN SOA ns1.x.test. admin.x.test. 1 3600 900 604800 300\n\
+             10 IN PTR ten.x.test.\n\
+             11 3600 IN PTR eleven.x.test.\n",
+            &origin,
+        )
+        .unwrap();
+        for (owner, target, ttl) in [("10", "ten", 300), ("11", "eleven", 3600)] {
+            let name = DnsName::from_str(&format!("{owner}.2.0.192.in-addr.arpa")).unwrap();
+            let rr = &zone.lookup(&name, RecordType::PTR).unwrap().records[0];
+            assert_eq!(rr.ttl, ttl);
+            assert_eq!(
+                rr.rdata,
+                RData::PTR(DnsName::from_str(&format!("{target}.x.test")).unwrap())
+            );
+        }
+        assert!(zone.lookup(&origin, RecordType::PTR).is_none());
+    }
+
+    /// Indented lines continue the previous name; one with a name of its
+    /// own (a file indented as a whole) is accepted too.
+    #[test]
+    fn indented_lines() {
+        let origin = DnsName::from_str("example.com").unwrap();
+        let zone = parse_zone_str(
+            "@ IN SOA ns1 admin 1 3600 900 604800 300\n\
+             www IN A 192.0.2.1\n\
+             \x20   IN A 192.0.2.2\n\
+             \t600 IN A 192.0.2.3\n\
+             \tA 192.0.2.4\n\
+             \t1h IN A 192.0.2.7\n\
+             \x20 api IN A 192.0.2.5\n\
+             \x20 @ IN A 192.0.2.6\n",
+            &origin,
+        )
+        .unwrap();
+        let ip = |i| Ipv4Addr::new(192, 0, 2, i);
+        assert_eq!(
+            a_at(&zone, "www.example.com"),
+            [ip(1), ip(2), ip(3), ip(4), ip(7)]
+        );
+        assert_eq!(a_at(&zone, "api.example.com"), [ip(5)]);
+        assert_eq!(a_at(&zone, "example.com"), [ip(6)]);
+    }
+
+    /// A continuation line without its indentation says so.
+    #[test]
+    fn unindented_continuation_is_explained() {
+        let origin = DnsName::from_str("example.com").unwrap();
+        for line in ["A 192.0.2.2", "MX 10 mail", "TXT \"x\"", "NS ns1"] {
+            let content =
+                format!("@ IN SOA ns1 admin 1 3600 900 604800 300\nwww IN A 192.0.2.1\n{line}\n");
+            let err = parse_zone_str(&content, &origin).unwrap_err().to_string();
+            assert!(err.starts_with("line 3: "), "{err}");
+            assert!(err.contains("start it with a space"), "{line}: {err}");
+        }
     }
 
     #[test]
