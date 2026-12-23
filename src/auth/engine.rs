@@ -159,13 +159,15 @@ impl AuthEngine {
             return Some(Outcome::Negative(Rcode::NoError));
         }
 
-        // Check for wildcard match
-        if let Some(wildcard_rrset) = zone.find_wildcard(name, rtype) {
-            if wildcard_rrset.rtype == rtype || rtype == RecordType::CNAME {
-                return Some(Outcome::Wildcard(wildcard_rrset));
-            }
-            // Wildcard exists but not for this type -- NODATA
-            return Some(Outcome::Negative(Rcode::NoError));
+        // Wildcard: answers as an existing name with its records would.
+        if let Some(rrsets) = zone.find_wildcard(name) {
+            let of_type = |t| rrsets.iter().find(|rs| rs.rtype == t);
+            return Some(
+                match of_type(rtype).or_else(|| of_type(RecordType::CNAME)) {
+                    Some(rrset) => Outcome::Wildcard(rrset),
+                    None => Outcome::Negative(Rcode::NoError),
+                },
+            );
         }
 
         // NXDOMAIN — name does not exist
@@ -1221,5 +1223,75 @@ ns.x.deleg IN A 192.0.2.3
         let msg = ask("x.deleg.example.com", RecordType::A);
         assert!(!msg.header.aa && msg.answers.is_empty());
         assert_eq!(msg.authority[0].rtype, RecordType::NS);
+    }
+
+    /// RFC 4592: a wildcard answers only for names whose closest existing
+    /// ancestor is the wildcard's parent, and answers as if its records
+    /// were at the query name.
+    #[test]
+    fn wildcard_applies_only_at_the_closest_encloser() {
+        use RecordType::{A, AAAA, CNAME, MX, TXT};
+        let zone = parse_zone_str(
+            r#"
+$TTL 3600
+@     IN SOA ns1.example.com. admin.example.com. 1 3600 900 604800 300
+@     IN NS  ns1.example.com.
+ns1   IN A   192.0.2.1
+*     IN A   192.0.2.9
+*     IN TXT "top"
+www   IN A   192.0.2.2
+a.ent IN A   192.0.2.3
+host.sub IN A 192.0.2.4
+*.sub IN MX  10 ns1.example.com.
+*.cn  IN CNAME www.example.com.
+x.*.star IN A 192.0.2.5
+"#,
+            &DnsName::from_str("example.com").unwrap(),
+        )
+        .unwrap();
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone);
+        let engine = AuthEngine::new(catalog);
+
+        // Name, type, RCODE, type of the one answer (if any).
+        let nx = Rcode::NxDomain;
+        let ok = Rcode::NoError;
+        for (name, rtype, rcode, answer) in [
+            // Nothing between the name and the wildcard's parent exists.
+            ("foo", A, ok, Some(A)),
+            ("foo.bar.baz", A, ok, Some(A)),
+            ("foo", TXT, ok, Some(TXT)),
+            ("foo", AAAA, ok, None),
+            // Below a name that exists, with records or without.
+            ("x.www", A, nx, None),
+            ("x.y.www", A, nx, None),
+            ("x.ent", A, nx, None),
+            ("x.a.ent", A, nx, None),
+            // A closer wildcard hides the outer one, whatever its types.
+            ("x.sub", MX, ok, Some(MX)),
+            ("x.sub", A, ok, None),
+            ("x.host.sub", MX, nx, None),
+            // A wildcard CNAME answers every type.
+            ("x.cn", A, ok, Some(CNAME)),
+            ("x.cn", CNAME, ok, Some(CNAME)),
+            // A CNAME query gets a CNAME or nothing.
+            ("foo", CNAME, ok, None),
+            // The wildcard name itself, queried literally.
+            ("*", A, ok, Some(A)),
+            ("x.*", A, nx, None),
+            // A wildcard that exists only because of a name below it.
+            ("y.star", A, ok, None),
+            ("x.*.star", A, ok, Some(A)),
+        ] {
+            let m = check(
+                &engine,
+                &format!("{name}.example.com"),
+                rtype,
+                RecordClass::IN,
+            );
+            assert_eq!(m.header.rcode, rcode, "{name} {rtype}");
+            let types: Vec<_> = m.answers.iter().map(|rr| rr.rtype).collect();
+            assert_eq!(types, Vec::from_iter(answer), "{name} {rtype}");
+        }
     }
 }
