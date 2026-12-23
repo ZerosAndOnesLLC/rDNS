@@ -6,6 +6,14 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+- Authoritative zones: a name with no records of its own but with names below
+  it (an empty non-terminal, such as `_tcp.example.com` when only
+  `_sip._tcp.example.com` has records) was answered NXDOMAIN, which lets
+  resolvers treat the names below it as nonexistent too (RFC 8020). It is now
+  NODATA. Such a name is also no longer answered from a wildcard that would
+  otherwise match it (RFC 4592).
+
 ## [1.21.1] - 2026-12-22
 
 ### Fixed
