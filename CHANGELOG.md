@@ -13,6 +13,17 @@ All notable changes to rDNS are documented in this file. The format is based on
   resolvers treat the names below it as nonexistent too (RFC 8020). It is now
   NODATA. Such a name is also no longer answered from a wildcard that would
   otherwise match it (RFC 4592).
+- Authoritative zones: wildcard CNAME records now work. A query for any other
+  type at a name matching `*.example.com CNAME ...` got an empty answer; it
+  now gets the CNAME. A CNAME query matching a wildcard without a CNAME got
+  the wildcard's other records; it now gets NODATA.
+
+### Changed
+- **Check zones that use wildcards before upgrading.** A wildcard no longer
+  answers for names below a name that exists (RFC 4592 §3.3.1). With
+  `*.example.com` and `www.example.com` in a zone, `x.www.example.com` was
+  answered from the wildcard and is now NXDOMAIN, as in BIND and Knot. To
+  keep such names, add a wildcard at that level (`*.www.example.com`).
 
 ## [1.21.1] - 2026-12-22
 

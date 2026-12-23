@@ -34,8 +34,8 @@ pub struct Zone {
     deep_names: BTreeSet<Box<[u8]>>,
     /// Total records across all RRsets (kept current by `add_record`).
     record_count: usize,
-    /// Owner names whose leftmost label is `*`. Zero lets queries skip the
-    /// wildcard search entirely.
+    /// Owner names with a `*` label. Zero lets queries skip the wildcard
+    /// search entirely.
     wildcard_names: usize,
     /// NS RRsets below the apex. Zero lets queries skip the delegation
     /// search entirely.
@@ -157,7 +157,7 @@ impl Zone {
 
         let probe = Labels(rr.name.labels());
         if !self.nodes.contains_key(&probe as &dyn LabelView) {
-            if rr.name.labels().first().is_some_and(|l| l == b"*") {
+            if rr.name.labels().iter().any(|l| l == b"*") {
                 self.wildcard_names += 1;
             }
             if rr.name.labels().len() > self.origin.labels().len() + 1
@@ -272,21 +272,22 @@ impl Zone {
     /// Whether some name below `name` owns records (RFC 4592 §2.2.2), for a
     /// `name` that owns none itself.
     fn is_empty_non_terminal(&self, name: &DnsName) -> bool {
-        if self.deep_names.is_empty() {
-            return false;
-        }
-        let Some(key) = TreeKey::new(name, &self.origin) else {
-            return false;
-        };
-        let key = key.as_bytes();
-        // The names below `name` directly follow it in the set.
+        !self.deep_names.is_empty()
+            && TreeKey::new(name, &self.origin)
+                .is_some_and(|key| self.has_names_below(key.as_bytes()))
+    }
+
+    /// Whether any owner name is below the name with this [`TreeKey`].
+    fn has_names_below(&self, key: &[u8]) -> bool {
+        // They directly follow it in the set.
         self.deep_names
             .range::<[u8], _>((Bound::Excluded(key), Bound::Unbounded))
             .next()
             .is_some_and(|next| next.starts_with(key))
     }
 
-    /// Whether any owner name in the zone is a wildcard (`*.<name>`).
+    /// Whether any owner name in the zone is a wildcard (`*.<name>`) or
+    /// below one.
     pub fn has_wildcards(&self) -> bool {
         self.wildcard_names > 0
     }
@@ -315,35 +316,45 @@ impl Zone {
         None
     }
 
-    /// Find wildcard match for a name (e.g., *.example.com matches foo.example.com).
-    /// Returns the wildcard's RRset of the requested type when it has one,
-    /// otherwise one of its other RRsets (the caller then answers NODATA).
-    pub fn find_wildcard(&self, name: &DnsName, rtype: RecordType) -> Option<&RRSet> {
+    /// The RRsets of the wildcard that answers for `name`, a name in the
+    /// zone that does not exist itself. `None` if no wildcard does; empty if
+    /// the wildcard name exists but owns no records.
+    ///
+    /// Only `*.<closest encloser>` is a candidate, where the closest
+    /// encloser is the longest ancestor of `name` that exists (RFC 4592
+    /// §3.3.1): with `*.example.com` and `www.example.com` in the zone,
+    /// `x.www.example.com` matches nothing.
+    pub fn find_wildcard(&self, name: &DnsName) -> Option<&[RRSet]> {
         if self.wildcard_names == 0 {
             return None;
         }
-        let name_labels = name.labels();
-        let origin_len = self.origin.labels().len();
+        let key = TreeKey::new(name, &self.origin)?;
+        let key = key.as_bytes();
+        let labels = name.labels();
 
-        if name_labels.len() <= origin_len {
-            return None;
+        // Walk down from the origin while the names exist. `below` labels
+        // of `name` are below the encloser, whose key is `key[..end]`.
+        let mut below = labels.len() - self.origin.labels().len();
+        let mut end = 0;
+        while below > 1 {
+            let next_end = end + 1 + labels[below - 1].len();
+            if self.node(&Labels(labels.suffix(below - 1))).is_none()
+                && !self.has_names_below(&key[..next_end])
+            {
+                break;
+            }
+            below -= 1;
+            end = next_end;
+        }
+        if below == 0 {
+            return None; // the origin itself
         }
 
-        // Try wildcard at the closest enclosing name
-        // e.g., for "foo.bar.example.com", try "*.bar.example.com", then "*.example.com"
-        for i in 1..=(name_labels.len() - origin_len) {
-            let Some(node) = self.node(&WildcardLabels(name_labels.suffix(i))) else {
-                continue;
-            };
-            if let Some(rrset) = node.get(rtype) {
-                return Some(rrset);
-            }
-            if let Some(first) = node.rrsets.first() {
-                return Some(first);
-            }
+        if let Some(node) = self.node(&WildcardLabels(labels.suffix(below))) {
+            return Some(&node.rrsets);
         }
-
-        None
+        let wildcard = [&key[..end], b"\x01*"].concat();
+        self.has_names_below(&wildcard).then_some(&[])
     }
 
     /// Get the SOA record as a ResourceRecord.
@@ -510,16 +521,13 @@ mod tests {
     #[test]
     fn wildcard_added_after_a_name_below_it() {
         let mut zone = test_zone();
+        let q = DnsName::from_str("foo.example.com").unwrap();
+        assert!(zone.find_wildcard(&q).is_none());
         zone.add_record(a("x.*.example.com", [1, 1, 1, 1]));
-        assert!(!zone.has_wildcards());
+        assert!(zone.find_wildcard(&q).unwrap().is_empty());
         zone.add_record(a("*.example.com", [1, 1, 1, 2]));
         zone.add_record(a("*.example.com", [1, 1, 1, 3]));
-        assert!(zone.has_wildcards());
-        let q = DnsName::from_str("foo.example.com").unwrap();
-        assert_eq!(
-            zone.find_wildcard(&q, RecordType::A).unwrap().records.len(),
-            2
-        );
+        assert_eq!(zone.find_wildcard(&q).unwrap()[0].records.len(), 2);
     }
 
     fn a(name: &str, ip: [u8; 4]) -> ResourceRecord {
@@ -585,7 +593,7 @@ mod tests {
         let mut zone = test_zone();
         assert!(!zone.has_wildcards());
         let q = DnsName::from_str("foo.bar.example.com").unwrap();
-        assert!(zone.find_wildcard(&q, RecordType::A).is_none());
+        assert!(zone.find_wildcard(&q).is_none());
 
         zone.add_record(a("*.example.com", [10, 0, 0, 1]));
         zone.add_record(ResourceRecord {
@@ -597,19 +605,20 @@ mod tests {
         });
         assert!(zone.has_wildcards());
 
-        // Closest wildcard first; it lacks A, so its other RRset comes back.
-        let rs = zone.find_wildcard(&q, RecordType::A).unwrap();
-        assert_eq!(rs.rtype, RecordType::TXT);
-        assert_eq!(rs.name.to_dotted(), "*.bar.example.com.");
+        // The closest wildcard only, whatever types it has.
+        let rs = zone.find_wildcard(&q).unwrap();
+        assert_eq!(rs.len(), 1);
+        assert_eq!(rs[0].rtype, RecordType::TXT);
+        assert_eq!(rs[0].name.to_dotted(), "*.bar.example.com.");
 
         let rs = zone
-            .find_wildcard(&DnsName::from_str("x.example.com").unwrap(), RecordType::A)
+            .find_wildcard(&DnsName::from_str("x.example.com").unwrap())
             .unwrap();
-        assert_eq!(rs.rtype, RecordType::A);
+        assert_eq!(rs[0].rtype, RecordType::A);
 
         // The apex itself never matches a wildcard.
         assert!(
-            zone.find_wildcard(&DnsName::from_str("example.com").unwrap(), RecordType::A)
+            zone.find_wildcard(&DnsName::from_str("example.com").unwrap())
                 .is_none()
         );
     }
@@ -684,7 +693,7 @@ mod tests {
         for n in &names {
             assert!(!zone.name_exists(n));
             assert!(zone.lookup(n, RecordType::A).is_none());
-            assert!(zone.find_wildcard(n, RecordType::A).is_none());
+            assert!(zone.find_wildcard(n).is_none());
             assert!(zone.find_delegation(n).is_none());
         }
         let elapsed = start.elapsed();
