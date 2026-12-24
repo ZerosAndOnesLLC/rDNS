@@ -200,7 +200,9 @@ pub struct ResolverConfig {
     #[serde(default = "default_true")]
     pub dnssec_allow_sha1: bool,
 
-    #[serde(default = "default_true")]
+    /// QNAME minimization (RFC 9156). Not implemented yet (#134): the full
+    /// query name is always sent, and `true` only logs a warning.
+    #[serde(default)]
     pub qname_minimization: bool,
 
     #[serde(default = "default_max_recursion_depth")]
@@ -445,7 +447,7 @@ impl Default for ResolverConfig {
             dnssec_builtin_insecure_domains: true,
             dnssec_clock_skew_secs: default_dnssec_clock_skew_secs(),
             dnssec_allow_sha1: true,
-            qname_minimization: true,
+            qname_minimization: false,
             max_recursion_depth: 30,
             forward_zones: Vec::new(),
             dns64: false,
@@ -612,6 +614,18 @@ mod tests {
         let settings =
             crate::dnssec::validator::ValidatorSettings::from_config(&cfg.resolver).unwrap();
         assert!(settings.enabled);
+    }
+
+    /// #134: off until it is implemented, so only someone who asked for it
+    /// is warned that it does nothing.
+    #[test]
+    fn qname_minimization_is_off_by_default() {
+        for toml in ["", "[resolver]\n"] {
+            let cfg = Config::parse(&format!("{MINIMAL}{toml}")).unwrap();
+            assert!(!cfg.resolver.qname_minimization);
+        }
+        let on = format!("{MINIMAL}[resolver]\nqname_minimization = true\n");
+        assert!(Config::parse(&on).unwrap().resolver.qname_minimization);
     }
 
     /// The shipped example config must load as-is.

@@ -46,6 +46,12 @@ All notable changes to rDNS are documented in this file. The format is based on
 - DNS64: after a client that sent CD=1 had asked for the AAAA records of an
   IPv4-only name, UDP clients got an empty answer instead of the synthesized
   address until the cache entry expired or was replaced (#138).
+- `resolver.qname_minimization` was described as on by default, but QNAME
+  minimization isn't implemented: upstream servers have always received full
+  query names. The docs no longer claim it, the default is now `false`, and
+  `true` logs a warning at startup. Nothing else changes (#134).
+- Docs: the homelab example promised encrypted queries to upstream servers. DNS
+  over TLS is only supported for clients; upstream queries use plain UDP and TCP.
 
 ### Changed
 - **Queries with RD clear are REFUSED if the answer isn't in a local zone or the

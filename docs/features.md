@@ -13,12 +13,11 @@ description: rDNS features — recursive resolver, authoritative server, DNS-ove
   <div class="split-row">
     <div>
       <h2>{% include icons/globe.svg %} Recursive resolver</h2>
-      <p>Full iterative resolution from root hints. CNAME chain following with loop detection. Configurable recursion depth. QNAME minimization (RFC 9156) is on by default.</p>
+      <p>Full iterative resolution from root hints. CNAME chain following with loop detection. Configurable recursion depth.</p>
       <p>Optionally run as a forwarder to upstream resolvers (Cloudflare, Google, Quad9) — same binary, configuration-driven.</p>
     </div>
     <pre><code>[resolver]
 forwarders = []
-qname_minimization = true
 max_recursion_depth = 30</code></pre>
   </div>
 

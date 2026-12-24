@@ -42,7 +42,7 @@ jsonld: software-application
       <div class="feature-card">
         {% include icons/globe.svg %}
         <h3>Recursive resolver</h3>
-        <p>Full iterative resolution from root hints, with CNAME chain following and qname minimization.</p>
+        <p>Full iterative resolution from root hints, with CNAME chain following and loop detection.</p>
       </div>
       <div class="feature-card">
         {% include icons/server.svg %}
