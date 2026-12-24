@@ -45,15 +45,31 @@ const MIN_POOL_ATTEMPT: Duration = Duration::from_millis(50);
 
 /// Apply the client's DNSSEC view to an answer of `status`: AD only for
 /// Secure data and clients that sent DO or AD, CD echoed, and no DNSSEC
-/// records for clients without DO (RFC 4035 §3.2, RFC 6840 §5.8).
+/// records for clients without DO (RFC 4035 §3.2, RFC 6840 §5.8). Replaces
+/// the header flags, so none of the upstream's reach the client.
 fn shape_for_client(
     client: ClientFlags,
     message: &mut Message,
     rtype: RecordType,
     status: ValidationStatus,
 ) {
-    message.header.ad = response::ad_bit(status, client.dnssec);
-    message.header.cd = client.cd;
+    use crate::protocol::header::Header;
+    use crate::protocol::opcode::Opcode;
+
+    // The header is ours, never the upstream's: an authoritative server's
+    // reply has AA set and RA clear (#130). Only the rcode carries over.
+    message.header = Header {
+        id: 0,
+        qr: true,
+        opcode: Opcode::Query,
+        aa: false,
+        tc: false,
+        rd: true,
+        ra: true,
+        ad: response::ad_bit(status, client.dnssec),
+        cd: client.cd,
+        ..message.header
+    };
     if !client.dnssec.dnssec_ok {
         response::strip_for_non_do(message, rtype);
     }

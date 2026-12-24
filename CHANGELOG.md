@@ -35,8 +35,20 @@ All notable changes to rDNS are documented in this file. The format is based on
   type at a name matching `*.example.com CNAME ...` got an empty answer; it
   now gets the CNAME. A CNAME query matching a wildcard without a CNAME got
   the wildcard's other records; it now gets NODATA.
+- Resolver: the first (uncached) answer to a query passed on the upstream
+  server's header flags. Answers from authoritative servers, by iteration or
+  through a forward zone, had AA set and RA clear. Resolver answers now always
+  have AA clear and RA set (#130).
+- Resolver: queries with RD clear were resolved upstream. They are now answered
+  only from local zones and the cache (#131).
+- Resolver: queries in a class other than IN, such as `version.bind CH TXT`,
+  were sent upstream as class IN. They are now REFUSED (#133).
 
 ### Changed
+- **Queries with RD clear are REFUSED if the answer isn't in a local zone or the
+  cache.** This affects only clients that send such queries and relied on rDNS
+  resolving them, for example another resolver that has rDNS configured as an
+  authoritative (stub) server instead of a forwarder.
 - **Check zone files for continuation lines without a leading space before
   upgrading.** A line that starts in the first column now always starts with
   the owner name (RFC 1035 §5.1); it used to belong to the previous name if it

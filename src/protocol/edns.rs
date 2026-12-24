@@ -99,6 +99,10 @@ pub mod ede {
     pub const RRSIGS_MISSING: u16 = 10;
     /// 12 — NSEC Missing.
     pub const NSEC_MISSING: u16 = 12;
+    /// 20 — Not Authoritative: REFUSED because the query had RD clear.
+    pub const NOT_AUTHORITATIVE: u16 = 20;
+    /// 21 — Not Supported.
+    pub const NOT_SUPPORTED: u16 = 21;
     /// 27 — Unsupported NSEC3 Iterations Value (RFC 9276).
     pub const UNSUPPORTED_NSEC3_ITERATIONS: u16 = 27;
 }
