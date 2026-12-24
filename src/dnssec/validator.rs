@@ -409,4 +409,21 @@ mod tests {
             problems.join("\n")
         );
     }
+
+    /// The docs must not promise privacy features that don't exist: QNAME
+    /// minimization (#134) and encrypted upstream queries.
+    #[test]
+    fn docs_do_not_claim_missing_privacy_features() {
+        for (file, text) in USER_DOCS {
+            for (n, line) in text.to_lowercase().lines().enumerate() {
+                let at = format!("{file}:{}: {line}", n + 1);
+                assert!(
+                    !(line.contains("qname") && line.contains("minimi"))
+                        || line.contains("not implemented"),
+                    "{at}"
+                );
+                assert!(!line.contains("encrypted queries to upstream"), "{at}");
+            }
+        }
+    }
 }

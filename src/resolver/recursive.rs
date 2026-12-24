@@ -192,7 +192,6 @@ struct ResolverInner {
     max_depth: u8,
     query_timeout: Duration,
     dnssec_validator: DnssecValidator,
-    qname_minimization: bool,
     /// TTL sent to clients when we return a stale answer (RFC 8767 §5
     /// recommends a small value — default 30 s — so clients re-query
     /// soon and pick up fresh data once upstream recovers).
@@ -227,6 +226,12 @@ impl Resolver {
         qname_minimization: bool,
         stale_answer_ttl: u32,
     ) -> Self {
+        if qname_minimization {
+            tracing::warn!(
+                "resolver.qname_minimization = true has no effect: QNAME minimization is not \
+                 implemented yet, so upstream servers see full query names"
+            );
+        }
         Self {
             inner: Arc::new(ResolverInner {
                 cache,
@@ -235,7 +240,6 @@ impl Resolver {
                 max_depth,
                 query_timeout: Duration::from_secs(5),
                 dnssec_validator,
-                qname_minimization,
                 stale_answer_ttl,
                 forwarder_pool: OnceCell::new(),
                 forward_zones: Vec::new(),
@@ -947,9 +951,6 @@ impl Resolver {
             )
             .await
         } else if self.inner.forwarders.is_empty() {
-            if self.inner.qname_minimization {
-                tracing::trace!(name = %name, "QNAME minimization enabled");
-            }
             let params = self.iter_params();
             super::iterator::iterate(name, rtype, &params, self, ctx).await
         } else {
