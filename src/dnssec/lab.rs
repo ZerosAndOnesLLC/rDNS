@@ -1323,6 +1323,14 @@ impl Lab {
         Resolver::new(cache, vec![forwarder], 10, self.validator(), false, 30)
     }
 
+    /// Queries all of the lab's zone servers have received so far.
+    pub fn total_queries(&self) -> usize {
+        self.mocks
+            .values()
+            .map(|m| m.udp_count() + m.tcp_count())
+            .sum()
+    }
+
     /// The mock server of a zone (for query counts).
     pub fn server(&self, zone: &str) -> &MockServer {
         &self.mocks[&n(zone)]

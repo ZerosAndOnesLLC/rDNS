@@ -200,24 +200,23 @@ fn append_opt_and_bump_ar(buf: &mut Vec<u8>, opt: &EdnsOpt) {
     }
 }
 
-/// Build a REFUSED response for clients not allowed to use recursion.
-pub(super) fn build_refused_fast(
-    id: u16,
-    rd: bool,
-    name: &DnsName,
-    qtype: RecordType,
-    qclass: RecordClass,
+/// Build a REFUSED response. `ra` says whether this client may use
+/// recursion; `ede` is the reason to send with it, if the client used EDNS.
+fn build_refused(
+    fq: &FastQuery,
+    ra: bool,
+    ede: Option<u16>,
     client_edns: Option<&EdnsOpt>,
 ) -> Vec<u8> {
     let extra_ar = if client_edns.is_some() { 1 } else { 0 };
     let header = Header {
-        id,
+        id: fq.id,
         qr: true,
         opcode: crate::protocol::Opcode::from(0),
         aa: false,
         tc: false,
-        rd,
-        ra: false,
+        rd: fq.rd,
+        ra,
         ad: false,
         cd: false,
         rcode: Rcode::Refused,
@@ -229,13 +228,39 @@ pub(super) fn build_refused_fast(
 
     let mut buf = Vec::with_capacity(64);
     header.encode(&mut buf);
-    name.encode(&mut buf);
-    buf.extend_from_slice(&u16::from(qtype).to_be_bytes());
-    buf.extend_from_slice(&u16::from(qclass).to_be_bytes());
+    fq.name.encode(&mut buf);
+    buf.extend_from_slice(&u16::from(fq.qtype).to_be_bytes());
+    buf.extend_from_slice(&u16::from(fq.qclass).to_be_bytes());
     if client_edns.is_some() {
-        server_edns_opt(client_do(client_edns)).encode_rr(&mut buf);
+        let mut opt = server_edns_opt(client_do(client_edns));
+        opt.options
+            .extend(ede.map(edns::EdnsOption::extended_error));
+        opt.encode_rr(&mut buf);
     }
     buf
+}
+
+/// The REFUSED response for a client not allowed to use recursion.
+pub(super) fn refuse_recursion(fq: &FastQuery, client_edns: Option<&EdnsOpt>) -> Vec<u8> {
+    build_refused(fq, false, None, client_edns)
+}
+
+/// The REFUSED response for a query that must not be resolved upstream, or
+/// `None` if it may be. For queries that local zones and the cache could
+/// not answer:
+/// - RD clear: the client asked for local data only (RFC 1034 §4.3.1, #131).
+/// - A class other than IN: upstream queries are always IN, so the answer
+///   would be for a different question (#133).
+#[inline]
+pub(super) fn refuse_upstream(fq: &FastQuery, client_edns: Option<&EdnsOpt>) -> Option<Vec<u8>> {
+    let ede = if fq.qclass != RecordClass::IN {
+        edns::ede::NOT_SUPPORTED
+    } else if !fq.rd {
+        edns::ede::NOT_AUTHORITATIVE
+    } else {
+        return None;
+    };
+    Some(build_refused(fq, true, Some(ede), client_edns))
 }
 
 /// Build a BADVERS response (RFC 6891 §6.1.3) for a query carrying an EDNS
@@ -457,15 +482,20 @@ async fn handle_query_inner(
                 // resolver's cache. Same exclusions as the resolver's own
                 // cache fast path: AAAA under DNS64 (a cached NODATA may
                 // need synthesis) and CD at a Bogus entry (cached_answer).
-                if !(qtype == RecordType::AAAA && resolver.dns64_enabled())
+                // With RD clear nothing can be synthesized: the cached
+                // answer is all there is.
+                if !(rd && qtype == RecordType::AAAA && resolver.dns64_enabled())
                     && let Some(response) = cached_answer(cache, rpz, &fq, client_edns_ref, true)
                 {
+                    return response;
+                }
+                if let Some(response) = refuse_upstream(&fq, client_edns_ref) {
                     return response;
                 }
                 return resolve_encoded(resolver, rpz, &fq, client_edns_ref).await;
             } else {
                 // Client wants recursion but is not allowed — return REFUSED
-                return build_refused_fast(id, rd, name, qtype, qclass, client_edns_ref);
+                return refuse_recursion(&fq, client_edns_ref);
             }
         }
 
@@ -2009,5 +2039,200 @@ pub(crate) mod opcode_tests {
         assert!(build_notimp(&message(0x0100, 1)).is_none());
         assert!(build_notimp(&message(5 << 11, 1)[..HEADER_SIZE - 1]).is_none());
         assert!(build_notimp(&message(5 << 11, 0)).is_some());
+    }
+}
+
+#[cfg(test)]
+mod local_only_tests {
+    //! What reaches the client's header (#130), and which queries may go
+    //! upstream (#131, #133).
+
+    use super::*;
+    use crate::config::ForwardZoneConfig;
+    use crate::dnssec::DnssecValidator;
+    use crate::dnssec::lab::{Lab, LabBuilder};
+    use crate::protocol::edns::{EdnsOption, ede};
+    use crate::resolver::transport::{QueryFlags, build_query};
+
+    async fn lab() -> Lab {
+        let mut b = LabBuilder::new();
+        b.zone("test");
+        b.zone("example.test").a("www.example.test", 1);
+        b.build().await
+    }
+
+    fn cache() -> CacheStore {
+        CacheStore::new(1000, 0, 86_400, 300)
+    }
+
+    fn query(name: &str, qtype: RecordType, class: RecordClass, rd: bool) -> Vec<u8> {
+        let flags = QueryFlags {
+            rd,
+            dnssec_ok: false,
+            cd: false,
+        };
+        let mut q = build_query(0x55, &DnsName::from_str(name).unwrap(), qtype, flags);
+        q.questions[0].qclass = class;
+        q.encode()
+    }
+
+    async fn ask(wire: &[u8], cache: &CacheStore, r: &Resolver) -> Message {
+        let resp = handle_query(
+            wire,
+            cache,
+            &Some(r.clone()),
+            &None,
+            &RpzEngine::new(),
+            true,
+        )
+        .await;
+        Message::decode(&resp).unwrap()
+    }
+
+    /// A cold resolver per way of reaching upstream. All of the lab's
+    /// servers here are authoritative: they answer AA=1, RA=0.
+    async fn resolvers(lab: &Lab) -> Vec<(&'static str, CacheStore, Resolver)> {
+        let zone_server = lab.server("example.test").addr;
+        let (iter, fwd, zone) = (cache(), cache(), cache());
+        let off = || DnssecValidator::new(false);
+        vec![
+            ("iterative", iter.clone(), lab.resolver_with_cache(iter)),
+            (
+                "forwarder",
+                fwd.clone(),
+                Resolver::new(fwd, vec![zone_server], 10, off(), false, 30),
+            ),
+            (
+                "forward zone",
+                zone.clone(),
+                Resolver::with_forward_zones(
+                    zone,
+                    vec![],
+                    10,
+                    off(),
+                    false,
+                    30,
+                    &[ForwardZoneConfig {
+                        name: "example.test".to_string(),
+                        forwarders: vec![zone_server.to_string()],
+                        dnssec: false,
+                    }],
+                ),
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn resolver_answers_never_carry_upstream_flags() {
+        let lab = lab().await;
+        for (how, cache, r) in resolvers(&lab).await {
+            for (name, rcode) in [
+                ("www.example.test", Rcode::NoError),
+                ("nope.example.test", Rcode::NxDomain),
+            ] {
+                for pass in ["fresh", "cached"] {
+                    let wire = query(name, RecordType::A, RecordClass::IN, true);
+                    let h = ask(&wire, &cache, &r).await.header;
+                    let ctx = format!("{how} {name} {pass}");
+                    assert_eq!(h.rcode, rcode, "{ctx}");
+                    assert!(h.qr && h.rd && h.ra, "{ctx}: {h:?}");
+                    assert!(!h.aa && !h.tc, "{ctx}: {h:?}");
+                }
+            }
+        }
+    }
+
+    /// REFUSED with RA set (the client may recurse) and the reason.
+    fn assert_refused(m: &Message, code: u16, ctx: &str) {
+        assert_eq!(m.header.rcode, Rcode::Refused, "{ctx}");
+        assert!(m.header.ra && !m.header.aa, "{ctx}");
+        assert!(m.answers.is_empty(), "{ctx}");
+        let options = &m.edns.as_ref().expect("OPT").options;
+        assert_eq!(options, &[EdnsOption::extended_error(code)], "{ctx}");
+    }
+
+    #[tokio::test]
+    async fn rd_clear_is_answered_from_cache_only() {
+        let lab = lab().await;
+        for (how, cache, r) in resolvers(&lab).await {
+            let before = lab.total_queries();
+            let norec = query("www.example.test", RecordType::A, RecordClass::IN, false);
+            let m = ask(&norec, &cache, &r).await;
+            assert_refused(&m, ede::NOT_AUTHORITATIVE, how);
+            assert!(!m.header.rd, "{how}");
+            assert_eq!(lab.total_queries(), before, "{how}: sent upstream");
+
+            let rec = query("www.example.test", RecordType::A, RecordClass::IN, true);
+            ask(&rec, &cache, &r).await;
+            let after = lab.total_queries();
+            assert!(after > before, "{how}: the count works");
+            let m = ask(&norec, &cache, &r).await;
+            assert_eq!(m.header.rcode, Rcode::NoError, "{how}");
+            assert_eq!(m.answers.len(), 1, "{how}");
+            assert!(!m.header.rd && m.header.ra, "{how}");
+            assert_eq!(lab.total_queries(), after, "{how}: cached");
+        }
+    }
+
+    /// DNS64 needs an A lookup, so RD=0 gets only a synthesized answer that
+    /// is already cached.
+    #[tokio::test]
+    async fn rd_clear_with_dns64_never_synthesizes() {
+        let lab = lab().await;
+        let cache = cache();
+        let r = lab
+            .resolver_with_cache(cache.clone())
+            .with_dns64("64:ff9b::".parse().unwrap());
+        let aaaa = |rd| query("www.example.test", RecordType::AAAA, RecordClass::IN, rd);
+        let before = lab.total_queries();
+        let m = ask(&aaaa(false), &cache, &r).await;
+        assert_refused(&m, ede::NOT_AUTHORITATIVE, "cold");
+        assert_eq!(lab.total_queries(), before);
+
+        assert_eq!(ask(&aaaa(true), &cache, &r).await.answers.len(), 1);
+        let after = lab.total_queries();
+        assert_eq!(ask(&aaaa(false), &cache, &r).await.answers.len(), 1);
+        assert_eq!(lab.total_queries(), after);
+    }
+
+    #[tokio::test]
+    async fn other_classes_are_refused_not_sent_as_in() {
+        let lab = lab().await;
+        for (how, cache, r) in resolvers(&lab).await {
+            // The IN answer being cached makes no difference.
+            let rec = query("www.example.test", RecordType::A, RecordClass::IN, true);
+            ask(&rec, &cache, &r).await;
+            let before = lab.total_queries();
+            for class in [
+                RecordClass::CH,
+                RecordClass::HS,
+                RecordClass::ANY,
+                RecordClass::Unknown(42),
+            ] {
+                for (name, qtype) in [
+                    ("version.bind", RecordType::TXT),
+                    ("www.example.test", RecordType::A),
+                ] {
+                    let m = ask(&query(name, qtype, class, true), &cache, &r).await;
+                    assert_refused(&m, ede::NOT_SUPPORTED, how);
+                    assert_eq!(m.questions[0].qclass, class, "{how}");
+                }
+            }
+            assert_eq!(lab.total_queries(), before, "{how}: sent upstream");
+        }
+    }
+
+    /// Clients outside the recursion ACL see no recursion offered.
+    #[tokio::test]
+    async fn acl_refusal_keeps_ra_clear() {
+        let lab = lab().await;
+        let cache = cache();
+        let r = Some(lab.resolver_with_cache(cache.clone()));
+        let wire = query("www.example.test", RecordType::A, RecordClass::IN, false);
+        let resp = handle_query(&wire, &cache, &r, &None, &RpzEngine::new(), false).await;
+        let m = Message::decode(&resp).unwrap();
+        assert_eq!(m.header.rcode, Rcode::Refused);
+        assert!(!m.header.ra);
+        assert!(m.edns.unwrap().options.is_empty());
     }
 }

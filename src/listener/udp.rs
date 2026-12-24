@@ -454,14 +454,7 @@ fn try_handle_sync_inner(
 
     // If recursion is not allowed, don't check cache from resolver or fall through to resolver
     if !recursion_allowed && ctx.resolver.is_some() {
-        return Some(super::build_refused_fast(
-            id,
-            rd,
-            name,
-            qtype,
-            qclass,
-            client_edns,
-        ));
+        return Some(super::refuse_recursion(fq, client_edns));
     }
 
     // Cache
@@ -486,7 +479,9 @@ fn try_handle_sync_inner(
         ));
     }
 
-    None
+    // Not answerable locally: hand it to the resolver, unless it must not
+    // cause upstream queries.
+    super::refuse_upstream(fq, client_edns)
 }
 
 /// Bind a UDP socket with SO_REUSEPORT using the safe socket2 wrappers.
@@ -699,6 +694,55 @@ mod tests {
         assert!(
             process_datagram(&wire, "127.0.0.1:5353".parse().unwrap(), &ctx, &server).is_none()
         );
+    }
+
+    /// #131, #133: a miss with RD clear or in another class is refused on the
+    /// synchronous path; it never reaches the resolution task.
+    #[tokio::test]
+    async fn local_only_misses_are_refused_synchronously() {
+        use crate::protocol::rcode::Rcode;
+        use crate::protocol::record::RecordClass;
+
+        let mut b = LabBuilder::new();
+        b.zone("test");
+        let lab = b.build().await;
+        let cache = CacheStore::new(1000, 0, 86_400, 300);
+        let ctx = Arc::new(QueryContext {
+            cache: cache.clone(),
+            resolver: Some(lab.resolver_with_cache(cache)),
+            auth: None,
+            rpz: RpzEngine::new(),
+            rate_limiter: RateLimiter::new(0),
+            acl: RecursionAcl::allow_all(),
+            inflight: Arc::new(Semaphore::new(8)),
+            rrl: ResponseRateLimiter::new(0),
+        });
+        let server = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let src = "127.0.0.1:5353".parse().unwrap();
+        for (rd, class, refused) in [
+            (false, RecordClass::IN, true),
+            (true, RecordClass::CH, true),
+            (true, RecordClass::IN, false),
+        ] {
+            let mut q = build_query(
+                0x99,
+                &DnsName::from_str("version.bind").unwrap(),
+                RecordType::TXT,
+                QueryFlags {
+                    rd,
+                    dnssec_ok: false,
+                    cd: false,
+                },
+            );
+            q.questions[0].qclass = class;
+            let resp = process_datagram(&q.encode(), src, &ctx, &server);
+            assert_eq!(resp.is_some(), refused, "rd {rd} {class:?}");
+            if let Some(resp) = resp {
+                let h = Message::decode(&resp).unwrap().header;
+                assert_eq!(h.rcode, Rcode::Refused);
+                assert!(h.ra && h.rd == rd);
+            }
+        }
     }
 
     /// #119: NOTIFY / UPDATE for a cached name are answered NOTIMP on the
