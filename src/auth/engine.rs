@@ -54,7 +54,7 @@ impl AuthEngine {
         // Find the authoritative zone for this name; answer while borrowing
         // it from the published snapshot (no copy of the zone).
         self.catalog
-            .with_zone(name, |zone| {
+            .with_zone_for(name, rtype, |zone| {
                 Self::resolve(zone, name, rtype)
                     .map(|outcome| self.message(zone, name, rtype, rclass, outcome))
             })
@@ -80,7 +80,7 @@ impl AuthEngine {
         opt: Option<&EdnsOpt>,
     ) -> Option<Vec<u8>> {
         self.catalog
-            .with_zone(name, |zone| {
+            .with_zone_for(name, qtype, |zone| {
                 let outcome = Self::resolve(zone, name, qtype)?;
                 match outcome {
                     Outcome::Answer(rrset) => {
@@ -132,7 +132,11 @@ impl AuthEngine {
         }
 
         // Check for delegation (NS records at a point between zone apex and query name)
-        if let Some(ns_rrset) = zone.find_delegation(name) {
+        // — except DS at the delegation point itself, which is the parent's
+        // data (RFC 4035 §3.1.4.1).
+        if let Some(ns_rrset) = zone.find_delegation(name)
+            && !(rtype == RecordType::DS && ns_rrset.name == *name)
+        {
             return Some(Outcome::Referral(ns_rrset));
         }
 
@@ -1293,5 +1297,62 @@ x.*.star IN A 192.0.2.5
             let types: Vec<_> = m.answers.iter().map(|rr| rr.rtype).collect();
             assert_eq!(types, Vec::from_iter(answer), "{name} {rtype}");
         }
+    }
+
+    /// RFC 4035 §3.1.4.1: the DS RRset of a delegation belongs to the
+    /// parent, which answers for it instead of referring to the child.
+    #[test]
+    fn ds_queries_are_answered_by_the_parent() {
+        let digest = "0A".repeat(32);
+        let zone = |origin: &str, records: &str| {
+            parse_zone_str(
+                &format!(
+                    "$TTL 300\n@ IN SOA ns1 admin 1 3600 900 604800 300\n@ IN NS ns1\n{records}"
+                ),
+                &DnsName::from_str(origin).unwrap(),
+            )
+            .unwrap()
+        };
+        let catalog = ZoneCatalog::new();
+        catalog.insert(zone(
+            "example.com",
+            &format!(
+                "signed IN NS ns.x.test.\nsigned IN DS 1 13 2 {digest}\n\
+                 plain IN NS ns.x.test.\nlocal IN NS ns1\nlocal IN DS 1 13 2 {digest}\n"
+            ),
+        ));
+        // Served here too: the child of a delegation, and one the parent
+        // zone doesn't delegate.
+        catalog.insert(zone("local.example.com", ""));
+        catalog.insert(zone("loose.example.com", ""));
+        let engine = AuthEngine::new(catalog);
+        let ask = |name: &str, rtype| check(&engine, name, rtype, RecordClass::IN);
+
+        for name in ["signed.example.com", "local.example.com"] {
+            let m = ask(name, RecordType::DS);
+            assert!(m.header.aa, "{name}");
+            assert_eq!(m.answers.len(), 1, "{name}");
+            assert_eq!(m.answers[0].rtype, RecordType::DS);
+        }
+        // No DS: NODATA from the parent, with its SOA.
+        let m = ask("plain.example.com", RecordType::DS);
+        assert!(m.header.aa && m.answers.is_empty());
+        assert_eq!(m.header.rcode, Rcode::NoError);
+        assert_eq!(m.authority[0].rtype, RecordType::SOA);
+        // Below the cut, and other types: a referral as before.
+        for (name, rtype) in [
+            ("x.signed.example.com", RecordType::DS),
+            ("signed.example.com", RecordType::A),
+        ] {
+            let m = ask(name, rtype);
+            assert!(!m.header.aa, "{name} {rtype}");
+            assert_eq!(m.authority[0].rtype, RecordType::NS);
+        }
+        // The parent doesn't know the name; it must not deny it.
+        let m = ask("loose.example.com", RecordType::DS);
+        assert_eq!(m.header.rcode, Rcode::NoError);
+        // Other types at a child's apex come from the child.
+        let m = ask("local.example.com", RecordType::SOA);
+        assert_eq!(m.answers.len(), 1);
     }
 }

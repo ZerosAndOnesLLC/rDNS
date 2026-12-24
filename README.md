@@ -105,6 +105,8 @@ source = "zone-files"
 directory = "/etc/rdns/zones"
 ```
 
+Each `*.zone` file is a zone named after the file (`example.com.zone`), in the standard RFC 1035 format with `$ORIGIN`, `$TTL` and `$INCLUDE`. `$INCLUDE` paths are relative to the file they are in; name included files something other than `*.zone`. A zone with errors isn't loaded, so check the log after changing one.
+
 ### Both (Recursive + Authoritative)
 
 ```toml

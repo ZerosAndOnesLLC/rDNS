@@ -2,6 +2,7 @@ use super::zone::Zone;
 use super::zone_parser;
 use super::zone_tree::ZoneTree;
 use crate::protocol::name::DnsName;
+use crate::protocol::record::RecordType;
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use std::path::Path;
@@ -129,6 +130,28 @@ impl ZoneCatalog {
     pub fn with_zone<R>(&self, name: &DnsName, f: impl FnOnce(&Zone) -> R) -> Option<R> {
         let tree = self.inner.load();
         tree.find_zone(name).map(|zone| f(zone))
+    }
+
+    /// Like [`Self::with_zone`], for a query of type `rtype`. DS records are
+    /// in the parent zone, so a DS query at a zone's apex goes to the zone
+    /// above if we have one that delegates it.
+    pub fn with_zone_for<R>(
+        &self,
+        name: &DnsName,
+        rtype: RecordType,
+        f: impl FnOnce(&Zone) -> R,
+    ) -> Option<R> {
+        let tree = self.inner.load();
+        let zone = tree.find_zone(name)?;
+        if rtype == RecordType::DS
+            && zone.origin == *name
+            && let Some(above) = name.trim_left(1).filter(|_| !name.labels().is_empty())
+            && let Some(parent) = tree.find_zone(&above)
+            && parent.lookup(name, RecordType::NS).is_some()
+        {
+            return Some(f(parent));
+        }
+        Some(f(zone))
     }
 
     /// List all zone origins.
