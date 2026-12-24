@@ -43,6 +43,9 @@ All notable changes to rDNS are documented in this file. The format is based on
   only from local zones and the cache (#131).
 - Resolver: queries in a class other than IN, such as `version.bind CH TXT`,
   were sent upstream as class IN. They are now REFUSED (#133).
+- DNS64: after a client that sent CD=1 had asked for the AAAA records of an
+  IPv4-only name, UDP clients got an empty answer instead of the synthesized
+  address until the cache entry expired or was replaced (#138).
 
 ### Changed
 - **Queries with RD clear are REFUSED if the answer isn't in a local zone or the

@@ -396,10 +396,55 @@ impl Resolver {
         self
     }
 
-    /// Whether DNS64 synthesis is on (a cached AAAA NODATA may then
-    /// still need synthesis, so it is not a plain cache hit).
-    pub fn dns64_enabled(&self) -> bool {
+    /// Whether a cached `entry` for `rtype` is not the final answer because
+    /// DNS64 may synthesize one: a NoError AAAA result without AAAA records.
+    pub(crate) fn needs_dns64(&self, rtype: RecordType, entry: &CacheEntry) -> bool {
         self.inner.dns64_prefix.is_some()
+            && rtype == RecordType::AAAA
+            && !entry.is_bogus()
+            && !(entry.negative && entry.negative_rcode != Rcode::NoError)
+            && !entry.answers.iter().any(|r| r.rtype == RecordType::AAAA)
+    }
+
+    /// Answer an AAAA query that needs DNS64 from cached data alone (the
+    /// client doesn't want recursion). `None` unless it is known that there
+    /// are no AAAA records and what the A records are.
+    pub(crate) fn dns64_from_cache(
+        &self,
+        name: &DnsName,
+        rclass: RecordClass,
+        client: ClientFlags,
+    ) -> Option<Message> {
+        let prefix = self.inner.dns64_prefix?;
+        let cache = &self.inner.cache;
+        let aaaa = cache.lookup_hit_parts(name, RecordType::AAAA, rclass)?;
+        if !self.needs_dns64(RecordType::AAAA, &aaaa) {
+            return None;
+        }
+        let mut message = self.build_cached_response(name, RecordType::AAAA, rclass, &aaaa);
+        let mut status = aaaa.status;
+        message.edns = aaaa.ede.map(ede_opt);
+        if !self.synthesizes_itself(client) {
+            let a = cache
+                .lookup_hit_parts(name, RecordType::A, rclass)
+                .filter(|a| !a.is_bogus())?;
+            let records = synthesize_aaaa_records(&a.answers_with_adjusted_ttl(), prefix);
+            // Without A records either, the NODATA is the answer.
+            if records.iter().any(|r| r.rtype == RecordType::AAAA) {
+                message.answers = records;
+                message.authority.clear();
+                message.edns = None;
+                status = ValidationStatus::Insecure;
+            }
+        }
+        shape_for_client(client, &mut message, RecordType::AAAA, status);
+        Some(message)
+    }
+
+    /// Whether `client` validates, and so does DNS64, itself (CD and DO,
+    /// RFC 6147 §5.5): it gets real answers only. Applies when we validate.
+    fn synthesizes_itself(&self, client: ClientFlags) -> bool {
+        self.inner.dnssec_validator.is_enabled() && client.cd && client.dnssec.dnssec_ok
     }
 
     /// Upstream servers of the most specific forward zone holding `name`.
@@ -589,9 +634,7 @@ impl Resolver {
                 if let Some(prefix) = self.inner.dns64_prefix
                     && rtype == RecordType::AAAA
                     && status != ValidationStatus::Bogus
-                    && !(self.inner.dnssec_validator.is_enabled()
-                        && ctx.client.cd
-                        && ctx.client.dnssec.dnssec_ok)
+                    && !self.synthesizes_itself(ctx.client)
                     && message.header.rcode == Rcode::NoError
                     && !message.answers.iter().any(|r| r.rtype == RecordType::AAAA)
                 {
