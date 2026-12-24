@@ -9,6 +9,7 @@ use crate::protocol::header::{HEADER_SIZE, Header};
 use crate::protocol::name::DnsName;
 use crate::protocol::rcode::Rcode;
 use crate::protocol::record::{RecordClass, RecordType};
+use crate::resolver::Resolver;
 use crate::resolver::context::ClientFlags;
 
 /// The question and the header fields the fast path needs.
@@ -206,17 +207,20 @@ pub(crate) fn rpz_chain_response(
 /// Answer from the cache, if the entry may serve this client. A CD=1
 /// client gets past a Bogus SERVFAIL entry to the data, which only the
 /// resolver can fetch (plan H3) — so with a resolver, such a hit is a miss.
+/// So is an entry DNS64 has yet to synthesize AAAA records for (#138).
 /// RPZ policy is applied to the entry's CNAME chain.
 pub(crate) fn cached_answer(
     cache: &CacheStore,
     rpz: &crate::rpz::RpzEngine,
     fq: &FastQuery,
     client_edns: Option<&EdnsOpt>,
-    have_resolver: bool,
+    resolver: Option<&Resolver>,
 ) -> Option<Vec<u8>> {
     // Borrowed-parts lookup: no qname clone / CacheKey allocation per hit.
     let entry = cache.lookup_parts(&fq.name, fq.qtype, fq.qclass)?;
-    if fq.cd && entry.is_bogus() && have_resolver {
+    if let Some(resolver) = resolver
+        && ((fq.cd && entry.is_bogus()) || resolver.needs_dns64(fq.qtype, &entry))
+    {
         return None;
     }
     if let Some(response) = rpz_chain_response(rpz, fq, &entry.answers, client_edns) {

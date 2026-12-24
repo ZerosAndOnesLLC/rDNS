@@ -83,7 +83,13 @@ async fn ask(cache: &CacheStore, r: &Resolver, name: &str, rtype: RecordType, a:
 }
 
 /// Through the cached-wire fast path the UDP listener uses.
-fn ask_fast(cache: &CacheStore, name: &str, rtype: RecordType, a: Ask) -> Option<Message> {
+fn ask_fast(
+    cache: &CacheStore,
+    r: &Resolver,
+    name: &str,
+    rtype: RecordType,
+    a: Ask,
+) -> Option<Message> {
     let wire = query_wire(name, rtype, a);
     let fq = parse_query_fast(&wire).unwrap();
     let edns = parse_edns_from_query(&wire);
@@ -92,7 +98,7 @@ fn ask_fast(cache: &CacheStore, name: &str, rtype: RecordType, a: Ask) -> Option
         &crate::rpz::RpzEngine::new(),
         &fq,
         edns.as_ref(),
-        true,
+        Some(r),
     )
     .map(|r| Message::decode(&r).unwrap())
 }
@@ -165,7 +171,7 @@ async fn do_ad_cd_matrix() {
             check_positive(&fresh, a, secure, "fresh");
             let cached = ask(&cache, &r, name, RecordType::A, a).await;
             check_positive(&cached, a, secure, "cached");
-            let fast = ask_fast(&cache, name, RecordType::A, a).expect("cache hit");
+            let fast = ask_fast(&cache, &r, name, RecordType::A, a).expect("cache hit");
             check_positive(&fast, a, secure, "fast path");
         }
     }
@@ -180,11 +186,11 @@ async fn fast_path_keeps_do_and_non_do_wire_forms_apart() {
     // Alternate: each variant is built once and never leaks into the other.
     for _ in 0..2 {
         assert!(!has(
-            &ask_fast(&cache, "www.example.test", RecordType::A, EDNS).unwrap(),
+            &ask_fast(&cache, &r, "www.example.test", RecordType::A, EDNS).unwrap(),
             RecordType::RRSIG
         ));
         assert!(has(
-            &ask_fast(&cache, "www.example.test", RecordType::A, DO).unwrap(),
+            &ask_fast(&cache, &r, "www.example.test", RecordType::A, DO).unwrap(),
             RecordType::RRSIG
         ));
     }
@@ -230,13 +236,13 @@ async fn denial_records_only_for_do_clients() {
             "{round}"
         );
     }
-    let m = ask_fast(&cache, "foo.wild.example.test", RecordType::A, DO).unwrap();
+    let m = ask_fast(&cache, &r, "foo.wild.example.test", RecordType::A, DO).unwrap();
     assert!(m.authority.iter().any(|x| x.rtype == RecordType::NSEC));
-    let m = ask_fast(&cache, "foo.wild.example.test", RecordType::A, EDNS).unwrap();
+    let m = ask_fast(&cache, &r, "foo.wild.example.test", RecordType::A, EDNS).unwrap();
     assert!(m.authority.is_empty() && !has(&m, RecordType::RRSIG));
-    let m = ask_fast(&cache, "nope.example.test", RecordType::A, DO).unwrap();
+    let m = ask_fast(&cache, &r, "nope.example.test", RecordType::A, DO).unwrap();
     assert!(has(&m, RecordType::NSEC) && m.header.ad);
-    let m = ask_fast(&cache, "nope.example.test", RecordType::A, PLAIN).unwrap();
+    let m = ask_fast(&cache, &r, "nope.example.test", RecordType::A, PLAIN).unwrap();
     assert!(has(&m, RecordType::SOA) && !has(&m, RecordType::NSEC) && !m.header.ad);
 
     // Asked for explicitly, a DNSSEC type is never stripped.
@@ -263,7 +269,7 @@ async fn bogus_data_never_reaches_a_second_client() {
         let m = ask(&cache, &r, "www.example.test", RecordType::A, a).await;
         assert_eq!(m.header.rcode, Rcode::ServFail, "{a:?}");
         assert!(m.answers.is_empty(), "{a:?}");
-        let m = ask_fast(&cache, "www.example.test", RecordType::A, a).unwrap();
+        let m = ask_fast(&cache, &r, "www.example.test", RecordType::A, a).unwrap();
         assert_eq!(m.header.rcode, Rcode::ServFail, "{a:?}");
         assert!(m.answers.is_empty(), "{a:?}");
         if a.edns {
@@ -272,7 +278,7 @@ async fn bogus_data_never_reaches_a_second_client() {
     }
     // The fast path hands CD clients to the resolver, which still gives
     // them the data.
-    assert!(ask_fast(&cache, "www.example.test", RecordType::A, CD).is_none());
+    assert!(ask_fast(&cache, &r, "www.example.test", RecordType::A, CD).is_none());
     let m = ask(&cache, &r, "www.example.test", RecordType::A, CD).await;
     assert!(!m.answers.is_empty() && !m.header.ad);
 }
@@ -318,7 +324,7 @@ async fn reporters_forged_forwarder_poc_is_servfail() {
             if a.edns {
                 assert_eq!(ede_codes(&m), vec![want_ede]);
             }
-            let m = ask_fast(&cache, "www.example.test", RecordType::A, a).unwrap();
+            let m = ask_fast(&cache, &r, "www.example.test", RecordType::A, a).unwrap();
             assert_eq!(m.header.rcode, Rcode::ServFail);
         }
     }
@@ -345,7 +351,7 @@ async fn dns64_answers_are_never_ad() {
     assert_eq!(m.header.rcode, Rcode::NoError);
     assert!(m.answers.iter().any(|x| x.rtype == RecordType::AAAA));
     assert!(!m.header.ad && !has(&m, RecordType::RRSIG));
-    let m = ask_fast(&cache, "v4only.example.test", RecordType::AAAA, DO).unwrap();
+    let m = ask_fast(&cache, &r, "v4only.example.test", RecordType::AAAA, DO).unwrap();
     assert!(m.answers.iter().any(|x| x.rtype == RecordType::AAAA) && !m.header.ad);
 
     // CD + DO: the client validates and synthesizes itself (RFC 6147
@@ -390,6 +396,60 @@ async fn dns64_answers_are_never_ad() {
     let m = ask(&cache, &r, "v4only.example.test", RecordType::AAAA, DO).await;
     assert_eq!(m.header.rcode, Rcode::ServFail, "{m:?}");
     assert_eq!(ede_codes(&m), vec![ede::DNSSEC_BOGUS]);
+}
+
+/// #138: a cached AAAA NODATA is not the final answer under DNS64, on any
+/// path. RD=0 gets a synthesis from cached A data, never an upstream query.
+#[tokio::test]
+async fn cached_nodata_does_not_hide_dns64() {
+    const V4: &str = "v4only.example.test";
+    let lab = lab().await;
+    let cache = new_cache();
+    let r = lab
+        .resolver_with_cache(cache.clone())
+        .with_dns64("64:ff9b::".parse().unwrap());
+    let norec = async |a: Ask| {
+        let mut wire = query_wire(V4, RecordType::AAAA, a);
+        wire[2] &= !1; // RD
+        let resolver = Some(r.clone());
+        let resp = handle_query(&wire, &cache, &resolver, &None, &RpzEngine::new(), true).await;
+        Message::decode(&resp).unwrap()
+    };
+    let synthesized = |m: &Message| {
+        assert_eq!(m.header.rcode, Rcode::NoError);
+        assert!(!m.header.ad && !m.header.aa && m.header.ra);
+        assert!(!has(m, RecordType::SOA), "a positive answer");
+        m.answers.iter().any(|x| x.rtype == RecordType::AAAA)
+    };
+
+    // A self-validating client leaves the bare NODATA in the cache.
+    let m = ask(&cache, &r, V4, RecordType::AAAA, DO_CD).await;
+    assert!(m.answers.is_empty());
+    assert!(ask_fast(&cache, &r, V4, RecordType::AAAA, PLAIN).is_none());
+
+    // The A records aren't known yet: RD=0 can't be answered honestly,
+    // except to that client, which gets the NODATA with its proof.
+    let before = lab.total_queries();
+    assert_eq!(norec(PLAIN).await.header.rcode, Rcode::Refused);
+    let m = norec(DO_CD).await;
+    assert_eq!(m.header.rcode, Rcode::NoError);
+    assert!(m.answers.is_empty() && has(&m, RecordType::NSEC));
+    assert_eq!(lab.total_queries(), before);
+
+    // With them cached, RD=0 gets the synthesis.
+    ask(&cache, &r, V4, RecordType::A, PLAIN).await;
+    let before = lab.total_queries();
+    for a in [PLAIN, DO] {
+        assert!(synthesized(&norec(a).await));
+    }
+    assert_eq!(lab.total_queries(), before);
+
+    // RD=1 synthesizes, and the cached result is then a plain hit.
+    assert!(synthesized(
+        &ask(&cache, &r, V4, RecordType::AAAA, PLAIN).await
+    ));
+    let m = ask_fast(&cache, &r, V4, RecordType::AAAA, PLAIN).expect("cached");
+    assert!(synthesized(&m));
 }
 
 #[tokio::test]
@@ -497,7 +557,7 @@ async fn iteration_limited_insecure_answers_carry_ede_27() {
             vec![ede::UNSUPPORTED_NSEC3_ITERATIONS],
             "{a:?}"
         );
-        let m = ask_fast(&cache, "nope.example.test", RecordType::A, a).unwrap();
+        let m = ask_fast(&cache, &r, "nope.example.test", RecordType::A, a).unwrap();
         assert_eq!(
             ede_codes(&m),
             vec![ede::UNSUPPORTED_NSEC3_ITERATIONS],
@@ -505,6 +565,6 @@ async fn iteration_limited_insecure_answers_carry_ede_27() {
         );
     }
     // A client without EDNS gets no OPT at all.
-    let m = ask_fast(&cache, "nope.example.test", RecordType::A, PLAIN).unwrap();
+    let m = ask_fast(&cache, &r, "nope.example.test", RecordType::A, PLAIN).unwrap();
     assert!(m.edns.is_none());
 }

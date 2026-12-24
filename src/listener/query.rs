@@ -245,17 +245,28 @@ pub(super) fn refuse_recursion(fq: &FastQuery, client_edns: Option<&EdnsOpt>) ->
     build_refused(fq, false, None, client_edns)
 }
 
-/// The REFUSED response for a query that must not be resolved upstream, or
-/// `None` if it may be. For queries that local zones and the cache could
-/// not answer:
+/// The response to a query that must not be resolved upstream, or `None` if
+/// it may be. For queries that local zones and the cache could not answer
+/// directly; REFUSED, unless DNS64 can synthesize from cached data:
 /// - RD clear: the client asked for local data only (RFC 1034 §4.3.1, #131).
 /// - A class other than IN: upstream queries are always IN, so the answer
 ///   would be for a different question (#133).
 #[inline]
-pub(super) fn refuse_upstream(fq: &FastQuery, client_edns: Option<&EdnsOpt>) -> Option<Vec<u8>> {
+pub(super) fn answer_without_upstream(
+    resolver: &Resolver,
+    rpz: &RpzEngine,
+    fq: &FastQuery,
+    client_edns: Option<&EdnsOpt>,
+) -> Option<Vec<u8>> {
     let ede = if fq.qclass != RecordClass::IN {
         edns::ede::NOT_SUPPORTED
     } else if !fq.rd {
+        if fq.qtype == RecordType::AAAA
+            && let Some(message) =
+                resolver.dns64_from_cache(&fq.name, fq.qclass, fq.client_flags(client_edns))
+        {
+            return Some(encode_resolved(rpz, fq, message, client_edns));
+        }
         edns::ede::NOT_AUTHORITATIVE
     } else {
         return None;
@@ -371,9 +382,19 @@ pub(crate) async fn resolve_encoded(
     client_edns: Option<&EdnsOpt>,
 ) -> Vec<u8> {
     let client = fq.client_flags(client_edns);
-    let mut response = resolver
+    let response = resolver
         .resolve(&fq.name, fq.qtype, fq.qclass, client)
         .await;
+    encode_resolved(rpz, fq, response, client_edns)
+}
+
+/// Apply RPZ to the resolver's `response` and encode it for the client.
+fn encode_resolved(
+    rpz: &RpzEngine,
+    fq: &FastQuery,
+    mut response: Message,
+    client_edns: Option<&EdnsOpt>,
+) -> Vec<u8> {
     // RPZ on the CNAME chain: the query name was checked before resolving.
     if let Some(rewritten) = rpz_chain_response(rpz, fq, &response.answers, client_edns) {
         return rewritten;
@@ -479,17 +500,14 @@ async fn handle_query_inner(
                 // Cache hit: answer from the entry's precomputed wire form
                 // (the UDP fast path's answer) instead of rebuilding the
                 // message in the resolver. The listener's cache is the
-                // resolver's cache. Same exclusions as the resolver's own
-                // cache fast path: AAAA under DNS64 (a cached NODATA may
-                // need synthesis) and CD at a Bogus entry (cached_answer).
-                // With RD clear nothing can be synthesized: the cached
-                // answer is all there is.
-                if !(rd && qtype == RecordType::AAAA && resolver.dns64_enabled())
-                    && let Some(response) = cached_answer(cache, rpz, &fq, client_edns_ref, true)
+                // resolver's cache.
+                if let Some(response) =
+                    cached_answer(cache, rpz, &fq, client_edns_ref, Some(resolver))
                 {
                     return response;
                 }
-                if let Some(response) = refuse_upstream(&fq, client_edns_ref) {
+                if let Some(response) = answer_without_upstream(resolver, rpz, &fq, client_edns_ref)
+                {
                     return response;
                 }
                 return resolve_encoded(resolver, rpz, &fq, client_edns_ref).await;
@@ -500,7 +518,7 @@ async fn handle_query_inner(
         }
 
         // Direct cache lookup (no resolver mode)
-        if let Some(response) = cached_answer(cache, rpz, &fq, client_edns_ref, false) {
+        if let Some(response) = cached_answer(cache, rpz, &fq, client_edns_ref, None) {
             return response;
         }
 
@@ -1556,7 +1574,7 @@ mod perf_path_tests {
                 let fq = parse_query_fast(&wire).unwrap();
                 let client_edns = parse_edns_from_query(&wire);
                 assert!(
-                    cached_answer(&cache, &rpz, &fq, client_edns.as_ref(), true).is_some(),
+                    cached_answer(&cache, &rpz, &fq, client_edns.as_ref(), Some(&r)).is_some(),
                     "{name} cached"
                 );
                 let wire_path = handle_query(&wire, &cache, &resolver, &None, &rpz, true).await;
@@ -1732,8 +1750,8 @@ mod rpz_cname_chain_tests {
         assert_eq!(m.answers.len(), 1);
     }
 
-    /// AAAA under DNS64 always skips the listener's cache fast path; the
-    /// synthesized answer for a blocked chain target must be rewritten too.
+    /// The synthesized answer for a blocked chain target must be rewritten
+    /// too, both fresh and from the listener's cache fast path.
     #[tokio::test]
     async fn dns64_answer_via_blocked_cname_is_rewritten() {
         let mut b = crate::dnssec::lab::LabBuilder::new();
@@ -2251,10 +2269,9 @@ mod local_only_tests {
         assert_eq!(lab.total_queries(), before, "sent upstream");
     }
 
-    /// DNS64 needs an A lookup, so RD=0 gets only a synthesized answer that
-    /// is already cached.
+    /// With neither AAAA nor A cached, DNS64 has nothing to work with.
     #[tokio::test]
-    async fn rd_clear_with_dns64_never_synthesizes() {
+    async fn rd_clear_with_dns64_never_asks_upstream() {
         let lab = lab().await;
         let cache = cache();
         let r = lab

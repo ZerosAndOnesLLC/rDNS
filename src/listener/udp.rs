@@ -458,17 +458,13 @@ fn try_handle_sync_inner(
     }
 
     // Cache
-    if let Some(response) = super::cached_answer(
-        &ctx.cache,
-        &ctx.rpz,
-        fq,
-        client_edns,
-        ctx.resolver.is_some(),
-    ) {
+    if let Some(response) =
+        super::cached_answer(&ctx.cache, &ctx.rpz, fq, client_edns, ctx.resolver.as_ref())
+    {
         return Some(response);
     }
 
-    if ctx.resolver.is_none() {
+    let Some(resolver) = &ctx.resolver else {
         return Some(super::build_servfail_fast(
             id,
             rd,
@@ -477,11 +473,11 @@ fn try_handle_sync_inner(
             qclass,
             client_edns,
         ));
-    }
+    };
 
-    // Not answerable locally: hand it to the resolver, unless it must not
+    // Not a plain cache hit: hand it to the resolver, unless it must not
     // cause upstream queries.
-    super::refuse_upstream(fq, client_edns)
+    super::answer_without_upstream(resolver, &ctx.rpz, fq, client_edns)
 }
 
 /// Bind a UDP socket with SO_REUSEPORT using the safe socket2 wrappers.
