@@ -13,12 +13,32 @@ All notable changes to rDNS are documented in this file. The format is based on
   resolvers treat the names below it as nonexistent too (RFC 8020). It is now
   NODATA. Such a name is also no longer answered from a wildcard that would
   otherwise match it (RFC 4592).
+- Zone files: owner names that look like a TTL, class or record type were
+  misread. In a reverse zone, `10 IN PTR host.example.com.` was silently
+  added to the previous name instead of `10`, and a host called `a`, `mx` or
+  `ns` stopped the whole zone from loading.
 - Authoritative zones: wildcard CNAME records now work. A query for any other
   type at a name matching `*.example.com CNAME ...` got an empty answer; it
   now gets the CNAME. A CNAME query matching a wildcard without a CNAME got
   the wildcard's other records; it now gets NODATA.
 
 ### Changed
+- **Check zone files for continuation lines without a leading space before
+  upgrading.** A line that starts in the first column now always starts with
+  the owner name (RFC 1035 §5.1); it used to belong to the previous name if it
+  started with a TTL, class or record type. To continue the previous name,
+  start the line with a space. Without one:
+  - `IN A 192.0.2.1` and `300 IN A 192.0.2.1` are now records for hosts called
+    `in` and `300`. The log has one warning per zone with the line numbers,
+    except for numbers in reverse zones, where they are normal names.
+  - `A 192.0.2.1` is now an error that says what to do. As with any zone file
+    error, that zone is not loaded and the server runs without it, so check the
+    log after upgrading.
+- Zone files: on an indented line, a first word such as `10m` or `1h` is now a
+  TTL, not a host name. This matters only for files where every line is
+  indented.
+- Zone files: a TXT record without any text is now an error (`""` is still
+  accepted).
 - **Check zones that use wildcards before upgrading.** A wildcard no longer
   answers for names below a name that exists (RFC 4592 §3.3.1). With
   `*.example.com` and `www.example.com` in a zone, `x.www.example.com` was
