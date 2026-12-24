@@ -2048,10 +2048,13 @@ mod local_only_tests {
     //! upstream (#131, #133).
 
     use super::*;
+    use crate::cache::entry::{CacheEntry, CacheKey};
     use crate::config::ForwardZoneConfig;
     use crate::dnssec::DnssecValidator;
     use crate::dnssec::lab::{Lab, LabBuilder};
     use crate::protocol::edns::{EdnsOption, ede};
+    use crate::protocol::rdata::RData;
+    use crate::protocol::record::ResourceRecord;
     use crate::resolver::transport::{QueryFlags, build_query};
 
     async fn lab() -> Lab {
@@ -2172,6 +2175,80 @@ mod local_only_tests {
             assert!(!m.header.rd && m.header.ra, "{how}");
             assert_eq!(lab.total_queries(), after, "{how}: cached");
         }
+    }
+
+    /// Serve-stale (RFC 8767 §5) is for failed resolutions, and RD=0 never
+    /// starts one: an expired entry is a miss.
+    #[tokio::test]
+    async fn rd_clear_does_not_get_expired_data() {
+        // An upstream that never answers, so RD=1 falls back to stale data.
+        let blackhole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let cache = cache();
+        cache.set_stale_window(86_400);
+        let name = DnsName::from_str("www.example.test").unwrap();
+        let mut entry = CacheEntry::new(
+            vec![ResourceRecord {
+                name: name.clone(),
+                rtype: RecordType::A,
+                rclass: RecordClass::IN,
+                ttl: 60,
+                rdata: RData::A("192.0.2.1".parse().unwrap()),
+            }],
+            vec![],
+            vec![],
+            60,
+            false,
+            Rcode::NoError,
+        );
+        entry.backdate(120);
+        cache.insert(CacheKey::new(name, RecordType::A, RecordClass::IN), entry);
+        let r = Resolver::new(
+            cache.clone(),
+            vec![blackhole.local_addr().unwrap()],
+            10,
+            DnssecValidator::new(false),
+            false,
+            30,
+        );
+
+        let ask_rd = |rd| query("www.example.test", RecordType::A, RecordClass::IN, rd);
+        let m = ask(&ask_rd(false), &cache, &r).await;
+        assert_refused(&m, ede::NOT_AUTHORITATIVE, "expired");
+        blackhole.set_nonblocking(true).unwrap();
+        assert!(blackhole.recv(&mut [0; 512]).is_err(), "sent upstream");
+
+        // The entry really was usable as stale data.
+        let m = ask(&ask_rd(true), &cache, &r).await;
+        assert_eq!(m.header.rcode, Rcode::NoError);
+        assert_eq!(m.answers.len(), 1);
+    }
+
+    /// A cached Bogus result: RD=0 gets the SERVFAIL and its reason; with CD
+    /// it would need the data, which only upstream has.
+    #[tokio::test]
+    async fn rd_clear_at_a_bogus_entry_stays_local() {
+        let lab = lab().await;
+        let cache = cache();
+        let r = lab.resolver_with_cache(cache.clone());
+        let name = DnsName::from_str("www.example.test").unwrap();
+        cache.insert(
+            CacheKey::new(name, RecordType::A, RecordClass::IN),
+            CacheEntry::bogus(60, ede::SIGNATURE_EXPIRED),
+        );
+        let before = lab.total_queries();
+        let mut wire = query("www.example.test", RecordType::A, RecordClass::IN, false);
+        let m = ask(&wire, &cache, &r).await;
+        assert_eq!(m.header.rcode, Rcode::ServFail);
+        assert_eq!(
+            m.edns.unwrap().options,
+            [EdnsOption::extended_error(ede::SIGNATURE_EXPIRED)]
+        );
+
+        wire[3] |= 0x10; // CD
+        let m = ask(&wire, &cache, &r).await;
+        assert_refused(&m, ede::NOT_AUTHORITATIVE, "CD");
+        assert!(m.header.cd);
+        assert_eq!(lab.total_queries(), before, "sent upstream");
     }
 
     /// DNS64 needs an A lookup, so RD=0 gets only a synthesized answer that

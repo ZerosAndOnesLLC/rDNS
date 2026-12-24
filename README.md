@@ -81,9 +81,9 @@ rDNS uses TOML for server configuration. See `rdns.toml.example` for all options
 Recursion is limited to loopback unless `security.allow_recursion` lists your
 client networks, so every resolver config that serves other machines needs it.
 
-Queries that don't ask for recursion (RD=0, `dig +norec`) are answered only from
-local zones and the cache, and REFUSED otherwise. Queries in a class other
-than IN are never resolved upstream either.
+In the `resolver` and `both` modes, queries that don't ask for recursion (RD=0,
+`dig +norec`) are answered only from local zones and the cache, and REFUSED
+otherwise. Queries in a class other than IN are never resolved upstream either.
 
 ### Resolver / Forwarder
 
