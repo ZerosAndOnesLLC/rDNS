@@ -6,6 +6,13 @@ All notable changes to rDNS are documented in this file. The format is based on
 
 ## [Unreleased]
 
+### Added
+- Zone files: `$INCLUDE`, with an optional origin. Paths are relative to the
+  file they are in. It used to be ignored without a warning.
+- Zone files: DS records. A DS query at a delegation is now answered from the
+  parent zone, with the DS records or NODATA, instead of with a referral
+  (RFC 4035 §3.1.4.1).
+
 ### Fixed
 - Authoritative zones: a name with no records of its own but with names below
   it (an empty non-terminal, such as `_tcp.example.com` when only
@@ -17,6 +24,13 @@ All notable changes to rDNS are documented in this file. The format is based on
   misread. In a reverse zone, `10 IN PTR host.example.com.` was silently
   added to the previous name instead of `10`, and a host called `a`, `mx` or
   `ns` stopped the whole zone from loading.
+- Zone files: DNSKEY, RRSIG, NSEC and NSEC3 records were loaded without their
+  data and served as malformed answers. rDNS doesn't serve signed zones, so
+  they are now left out, with one error per zone in the log. The rest of the
+  zone is served as before.
+- Zone files: `$ttl` and `$origin` in lower case were read as host names. An
+  invalid name is now reported with its line number, and relative names work in
+  the root zone.
 - Authoritative zones: wildcard CNAME records now work. A query for any other
   type at a name matching `*.example.com CNAME ...` got an empty answer; it
   now gets the CNAME. A CNAME query matching a wildcard without a CNAME got
@@ -37,6 +51,10 @@ All notable changes to rDNS are documented in this file. The format is based on
 - Zone files: on an indented line, a first word such as `10m` or `1h` is now a
   TTL, not a host name. This matters only for files where every line is
   indented.
+- **Zones with `$INCLUDE` lines load the included files after upgrading.** If a
+  file is missing or has an error, the zone is not loaded.
+- Zone files: other `$` directives, such as `$GENERATE`, are an error that
+  names the directive.
 - Zone files: a TXT record without any text is now an error (`""` is still
   accepted).
 - **Check zones that use wildcards before upgrading.** A wildcard no longer

@@ -67,6 +67,7 @@ directory = "/etc/rdns/zones"
 [authoritative.database]
 connection = "postgresql://rdns:password@localhost:5432/rdns"</code></pre>
     <p>PostgreSQL backend requires building with <code>--features postgres</code>.</p>
+    <p>With <code>zone-files</code>, every <code>*.zone</code> file in the directory is a zone named after the file: <code>example.com.zone</code> is <code>example.com</code>. Files are in the standard format (RFC 1035) with <code>$ORIGIN</code>, <code>$TTL</code> and <code>$INCLUDE</code>. <code>$INCLUDE</code> paths are relative to the file they are in; give included files another extension, such as <code>.inc</code>, so they aren't loaded as zones. A line starting in the first column starts with a host name; start it with a space to continue the previous name. Record types: A, AAAA, CAA, CNAME, DS, MX, NS, PTR, SOA, SRV and TXT. rDNS doesn't serve signed zones: DNSKEY, RRSIG, NSEC and NSEC3 records are left out, with an error in the log. A zone with any other error isn't loaded; the log says why.</p>
 
     <h2><code>[cache]</code></h2>
     <pre><code>[cache]

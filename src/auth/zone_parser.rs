@@ -1,4 +1,6 @@
 use crate::auth::zone::Zone;
+use crate::dnssec::records::Ds;
+use crate::dnssec::trust_anchor::parse_hex;
 use crate::protocol::name::DnsName;
 use crate::protocol::rdata::{CaaData, RData, SoaData, SrvData};
 use crate::protocol::record::{RecordClass, RecordType, ResourceRecord};
@@ -13,144 +15,254 @@ pub enum ParseError {
     #[error("line {line}: {message}")]
     Syntax { line: usize, message: String },
 
+    #[error("line {line}: included file {path}: {source}")]
+    Include {
+        line: usize,
+        path: String,
+        source: Box<ParseError>,
+    },
+
+    #[error("$INCLUDE nested too deeply (does a file include itself?)")]
+    IncludeDepth,
+
     #[error("no SOA record found in zone file")]
     NoSoa,
 }
 
-/// Parse an RFC 1035 zone file into a Zone.
+/// Parse an RFC 1035 zone file into a Zone. `$INCLUDE` paths are relative to
+/// the directory of the file they are in.
 pub fn parse_zone_file(path: &Path, origin: &DnsName) -> Result<Zone, ParseError> {
     let content = std::fs::read_to_string(path)?;
-    parse_zone_str(&content, origin)
+    Loader::load(&content, origin, Some(path))?.into_zone(origin)
 }
 
-/// Parse a zone file from a string.
+/// Parse a zone file from a string. `$INCLUDE` is an error.
+#[cfg(test)]
 pub fn parse_zone_str(content: &str, origin: &DnsName) -> Result<Zone, ParseError> {
-    let (zone, lookalikes) = parse_records(content, origin)?;
-    if !lookalikes.is_empty() {
-        tracing::warn!(
-            zone = %origin,
-            count = lookalikes.len(),
-            lines = %line_list(&lookalikes),
-            "Zone file lines start with a class or TTL (such as IN or 300), read as a host name; to continue the previous name, start the line with a space"
-        );
-    }
-    Ok(zone)
+    Loader::load(content, origin, None)?.into_zone(origin)
 }
 
 /// The first few line numbers, and how many more there are.
-fn line_list(lines: &[usize]) -> String {
+fn line_list(lines: &[String]) -> String {
     const SHOWN: usize = 5;
-    let first: Vec<String> = lines.iter().take(SHOWN).map(usize::to_string).collect();
-    let mut list = first.join(", ");
+    let mut list = lines[..lines.len().min(SHOWN)].join(", ");
     if lines.len() > SHOWN {
         list += &format!(" and {} more", lines.len() - SHOWN);
     }
     list
 }
 
-/// Parse a zone file. Also returns the lines whose owner name may be a
-/// misread continuation line (see [`is_lookalike_owner`]).
-fn parse_records(content: &str, origin: &DnsName) -> Result<(Zone, Vec<usize>), ParseError> {
-    let mut lookalikes = Vec::new();
-    let mut current_origin = origin.clone();
-    let mut default_ttl: u32 = 3600;
-    let mut last_name = origin.clone();
-    let mut records: Vec<ResourceRecord> = Vec::new();
-    let mut soa: Option<(SoaData, u32)> = None;
+/// How deep `$INCLUDE`s can nest. Also what stops a file including itself.
+const MAX_INCLUDE_DEPTH: usize = 10;
 
-    for (line_num, line) in logical_lines(content)? {
-        let line = line.as_str();
+/// What reading a zone file and the files it includes builds up.
+struct Loader {
+    default_ttl: u32,
+    /// The owner name a line without one belongs to.
+    last_name: DnsName,
+    records: Vec<ResourceRecord>,
+    soa: Option<(SoaData, u32)>,
+    /// Lines whose owner name may be a misread continuation line (see
+    /// [`is_lookalike_owner`]): `12`, or `hosts.inc:12` in an included file.
+    lookalikes: Vec<String>,
+    /// Lines with DNSSEC records that were left out.
+    skipped: Vec<String>,
+}
 
-        // Handle directives
-        if line.starts_with("$ORIGIN") {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() < 2 {
-                return Err(ParseError::Syntax {
-                    line: line_num,
-                    message: "$ORIGIN requires a domain name".into(),
-                });
-            }
-            current_origin = resolve_name(parts[1], &current_origin)?;
-            continue;
+impl Loader {
+    fn load(content: &str, origin: &DnsName, file: Option<&Path>) -> Result<Self, ParseError> {
+        let mut loader = Self {
+            default_ttl: 3600,
+            last_name: origin.clone(),
+            records: Vec::new(),
+            soa: None,
+            lookalikes: Vec::new(),
+            skipped: Vec::new(),
+        };
+        loader.read(content, origin, file, 0)?;
+        Ok(loader)
+    }
+
+    fn into_zone(self, origin: &DnsName) -> Result<Zone, ParseError> {
+        if !self.lookalikes.is_empty() {
+            tracing::warn!(
+                zone = %origin,
+                count = self.lookalikes.len(),
+                lines = %line_list(&self.lookalikes),
+                "Zone file lines start with a class or TTL (such as IN or 300), read as a host name; to continue the previous name, start the line with a space"
+            );
         }
+        if !self.skipped.is_empty() {
+            tracing::error!(
+                zone = %origin,
+                count = self.skipped.len(),
+                lines = %line_list(&self.skipped),
+                "Zone file has DNSKEY, RRSIG, NSEC or NSEC3 records, which were left out: rDNS can't serve signed zones. If the parent zone has a DS record for this zone, validating resolvers will reject its answers"
+            );
+        }
+        let (soa_data, soa_ttl) = self.soa.ok_or(ParseError::NoSoa)?;
+        let mut zone = Zone::new(origin.clone(), soa_data, soa_ttl);
+        for rr in self.records {
+            let _ = zone.add_record(rr);
+        }
+        Ok(zone)
+    }
 
-        if line.starts_with("$TTL") {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() < 2 {
-                return Err(ParseError::Syntax {
-                    line: line_num,
-                    message: "$TTL requires a value".into(),
-                });
-            }
-            default_ttl = parse_ttl(parts[1]).map_err(|e| ParseError::Syntax {
+    /// Read one file, `depth` includes below the zone file itself.
+    fn read(
+        &mut self,
+        content: &str,
+        origin: &DnsName,
+        file: Option<&Path>,
+        depth: usize,
+    ) -> Result<(), ParseError> {
+        let mut current_origin = origin.clone();
+        // How a line of this file is named in the log.
+        let location = |line: usize| match file {
+            Some(file) if depth > 0 => format!("{}:{line}", file.display()),
+            _ => line.to_string(),
+        };
+
+        for (line_num, line) in logical_lines(content)? {
+            let line = line.as_str();
+            let syntax = |message: String| ParseError::Syntax {
                 line: line_num,
-                message: format!("invalid TTL: {}", e),
-            })?;
-            continue;
-        }
+                message,
+            };
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            if tokens.is_empty() {
+                continue;
+            }
 
-        if line.starts_with("$INCLUDE") {
-            // Skip $INCLUDE for now
-            continue;
-        }
+            // Directives start in the first column.
+            if line.starts_with('$') {
+                match tokens[0].to_ascii_uppercase().as_str() {
+                    "$ORIGIN" => {
+                        let name = tokens
+                            .get(1)
+                            .ok_or_else(|| syntax("$ORIGIN requires a domain name".into()))?;
+                        current_origin = resolve_name(name, &current_origin).map_err(syntax)?;
+                    }
+                    "$TTL" => {
+                        let ttl = tokens
+                            .get(1)
+                            .ok_or_else(|| syntax("$TTL requires a value".into()))?;
+                        self.default_ttl =
+                            parse_ttl(ttl).map_err(|e| syntax(format!("invalid TTL: {e}")))?;
+                    }
+                    "$INCLUDE" => {
+                        let (path, name) =
+                            parse_include(&line[tokens[0].len()..]).map_err(syntax)?;
+                        let included_origin = match name {
+                            Some(name) => resolve_name(name, &current_origin).map_err(syntax)?,
+                            None => current_origin.clone(),
+                        };
+                        self.include(path, &included_origin, file, depth)
+                            .map_err(|source| ParseError::Include {
+                                line: line_num,
+                                path: path.to_string(),
+                                source: Box::new(source),
+                            })?;
+                    }
+                    _ => return Err(syntax(format!("unsupported directive: {}", tokens[0]))),
+                }
+                continue;
+            }
 
-        // Parse resource record
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        if tokens.is_empty() {
-            continue;
-        }
+            // Where the line starts decides whether it has an owner name.
+            let indented = line.starts_with(char::is_whitespace);
+            let (name, ttl, rclass, rtype, rdata_tokens) = parse_rr_tokens(
+                &tokens,
+                indented,
+                &self.last_name,
+                &current_origin,
+                self.default_ttl,
+                line_num,
+            )?;
+            if !indented && is_lookalike_owner(&tokens, &current_origin) {
+                self.lookalikes.push(location(line_num));
+            }
 
-        // Where the line starts decides whether it has an owner name.
-        let indented = line.starts_with(char::is_whitespace);
-        let (name, ttl, rclass, rtype, rdata_tokens) = parse_rr_tokens(
-            &tokens,
-            indented,
-            &last_name,
-            &current_origin,
-            default_ttl,
-            line_num,
-        )?;
-        if !indented && is_lookalike_owner(&tokens, &current_origin) {
-            lookalikes.push(line_num);
-        }
+            self.last_name = name.clone();
 
-        last_name = name.clone();
+            if matches!(
+                rtype,
+                RecordType::DNSKEY | RecordType::RRSIG | RecordType::NSEC | RecordType::NSEC3
+            ) {
+                self.skipped.push(location(line_num));
+                continue;
+            }
 
-        let rdata =
-            parse_rdata(rtype, &rdata_tokens, &current_origin).map_err(|e| ParseError::Syntax {
-                line: line_num,
-                message: format!(
+            let rdata = parse_rdata(rtype, &rdata_tokens, &current_origin).map_err(|e| {
+                syntax(format!(
                     "invalid rdata for {}: {}{}",
                     rtype,
                     e,
                     continuation_hint(indented, tokens[0])
-                ),
+                ))
             })?;
 
-        // Capture SOA
-        if rtype == RecordType::SOA
-            && let RData::SOA(ref soa_data) = rdata
-        {
-            soa = Some((soa_data.clone(), ttl));
+            // Capture SOA
+            if rtype == RecordType::SOA
+                && let RData::SOA(ref soa_data) = rdata
+            {
+                self.soa = Some((soa_data.clone(), ttl));
+            }
+
+            self.records.push(ResourceRecord {
+                name,
+                rtype,
+                rclass,
+                ttl,
+                rdata,
+            });
         }
-
-        records.push(ResourceRecord {
-            name,
-            rtype,
-            rclass,
-            ttl,
-            rdata,
-        });
+        Ok(())
     }
 
-    let (soa_data, soa_ttl) = soa.ok_or(ParseError::NoSoa)?;
-    let mut zone = Zone::new(origin.clone(), soa_data, soa_ttl);
-
-    for rr in records {
-        let _ = zone.add_record(rr);
+    /// Read an included file. It starts with the current owner name, which
+    /// is restored afterwards; a `$TTL` in it stays in effect (as in BIND).
+    fn include(
+        &mut self,
+        path: &str,
+        origin: &DnsName,
+        from: Option<&Path>,
+        depth: usize,
+    ) -> Result<(), ParseError> {
+        if depth >= MAX_INCLUDE_DEPTH {
+            return Err(ParseError::IncludeDepth);
+        }
+        let dir = from
+            .and_then(Path::parent)
+            .ok_or_else(|| std::io::Error::other("only possible in a zone file on disk"))?;
+        let path = dir.join(path);
+        let content = std::fs::read_to_string(&path)?;
+        let last_name = self.last_name.clone();
+        self.read(&content, origin, Some(&path), depth + 1)?;
+        self.last_name = last_name;
+        Ok(())
     }
+}
 
-    Ok((zone, lookalikes))
+/// The arguments of `$INCLUDE`: a file name, in quotes if it has spaces, and
+/// optionally the origin to read it with.
+fn parse_include(args: &str) -> Result<(&str, Option<&str>), String> {
+    let args = args.trim();
+    let (path, rest) = match args.strip_prefix('"') {
+        Some(quoted) => quoted
+            .split_once('"')
+            .ok_or("$INCLUDE file name has no closing quote")?,
+        None => args.split_once(char::is_whitespace).unwrap_or((args, "")),
+    };
+    if path.is_empty() {
+        return Err("$INCLUDE requires a file name".into());
+    }
+    let mut rest = rest.split_whitespace();
+    let origin = rest.next();
+    if rest.next().is_some() {
+        return Err("$INCLUDE takes a file name and an origin, nothing more".into());
+    }
+    Ok((path, origin))
 }
 
 /// Split zone content into logical records, returned with the 1-indexed line
@@ -245,7 +357,10 @@ fn parse_rr_tokens<'a>(
         last_name.clone()
     } else {
         idx += 1;
-        resolve_name(tokens[0], origin)?
+        resolve_name(tokens[0], origin).map_err(|message| ParseError::Syntax {
+            line: line_num,
+            message,
+        })?
     };
 
     // Parse optional TTL and class (can appear in either order)
@@ -340,21 +455,21 @@ fn parse_rdata(rtype: RecordType, tokens: &[&str], origin: &DnsName) -> Result<R
             if tokens.is_empty() {
                 return Err("missing nameserver".into());
             }
-            let name = resolve_name(tokens[0], origin).map_err(|e| format!("{}", e))?;
+            let name = resolve_name(tokens[0], origin)?;
             Ok(RData::NS(name))
         }
         RecordType::CNAME => {
             if tokens.is_empty() {
                 return Err("missing canonical name".into());
             }
-            let name = resolve_name(tokens[0], origin).map_err(|e| format!("{}", e))?;
+            let name = resolve_name(tokens[0], origin)?;
             Ok(RData::CNAME(name))
         }
         RecordType::PTR => {
             if tokens.is_empty() {
                 return Err("missing pointer name".into());
             }
-            let name = resolve_name(tokens[0], origin).map_err(|e| format!("{}", e))?;
+            let name = resolve_name(tokens[0], origin)?;
             Ok(RData::PTR(name))
         }
         RecordType::MX => {
@@ -362,7 +477,7 @@ fn parse_rdata(rtype: RecordType, tokens: &[&str], origin: &DnsName) -> Result<R
                 return Err("MX requires preference and exchange".into());
             }
             let preference: u16 = tokens[0].parse().map_err(|e| format!("{}", e))?;
-            let exchange = resolve_name(tokens[1], origin).map_err(|e| format!("{}", e))?;
+            let exchange = resolve_name(tokens[1], origin)?;
             Ok(RData::MX {
                 preference,
                 exchange,
@@ -372,8 +487,8 @@ fn parse_rdata(rtype: RecordType, tokens: &[&str], origin: &DnsName) -> Result<R
             if tokens.len() < 7 {
                 return Err("SOA requires mname rname serial refresh retry expire minimum".into());
             }
-            let mname = resolve_name(tokens[0], origin).map_err(|e| format!("{}", e))?;
-            let rname = resolve_name(tokens[1], origin).map_err(|e| format!("{}", e))?;
+            let mname = resolve_name(tokens[0], origin)?;
+            let rname = resolve_name(tokens[1], origin)?;
             let serial: u32 = tokens[2].parse().map_err(|e| format!("{}", e))?;
             let refresh: u32 = parse_ttl(tokens[3]).map_err(|e| e.to_string())?;
             let retry: u32 = parse_ttl(tokens[4]).map_err(|e| e.to_string())?;
@@ -405,7 +520,7 @@ fn parse_rdata(rtype: RecordType, tokens: &[&str], origin: &DnsName) -> Result<R
             let priority: u16 = tokens[0].parse().map_err(|e| format!("{}", e))?;
             let weight: u16 = tokens[1].parse().map_err(|e| format!("{}", e))?;
             let port: u16 = tokens[2].parse().map_err(|e| format!("{}", e))?;
-            let target = resolve_name(tokens[3], origin).map_err(|e| format!("{}", e))?;
+            let target = resolve_name(tokens[3], origin)?;
             Ok(RData::SRV(SrvData {
                 priority,
                 weight,
@@ -423,13 +538,23 @@ fn parse_rdata(rtype: RecordType, tokens: &[&str], origin: &DnsName) -> Result<R
             let value = value.trim_matches('"').as_bytes().to_vec();
             Ok(RData::CAA(CaaData { flags, tag, value }))
         }
-        _ => {
-            // Unknown type — store as raw
+        RecordType::DS => {
+            if tokens.len() < 4 {
+                return Err("DS requires key-tag algorithm digest-type digest".into());
+            }
+            let key_tag: u16 = tokens[0].parse().map_err(|e| format!("key tag: {e}"))?;
+            let algorithm: u8 = tokens[1].parse().map_err(|e| format!("algorithm: {e}"))?;
+            let digest_type: u8 = tokens[2].parse().map_err(|e| format!("digest type: {e}"))?;
+            let mut data = key_tag.to_be_bytes().to_vec();
+            data.extend([algorithm, digest_type]);
+            data.extend(parse_hex(&tokens[3..].concat()).ok_or("digest is not hexadecimal")?);
+            Ds::parse(&data).map_err(|e| e.to_string())?;
             Ok(RData::Raw {
                 type_code: u16::from(rtype),
-                data: Vec::new(),
+                data,
             })
         }
+        _ => Err("not supported in zone files".into()),
     }
 }
 
@@ -470,23 +595,18 @@ fn parse_txt_rdata(text: &str) -> Result<Vec<Vec<u8>>, String> {
 }
 
 /// Resolve a name relative to the origin. Names ending with "." are absolute.
-fn resolve_name(name: &str, origin: &DnsName) -> Result<DnsName, ParseError> {
+fn resolve_name(name: &str, origin: &DnsName) -> Result<DnsName, String> {
     if name == "@" {
         return Ok(origin.clone());
     }
-    if name.ends_with('.') {
-        DnsName::from_str(name).map_err(|e| ParseError::Syntax {
-            line: 0,
-            message: format!("invalid name '{}': {}", name, e),
-        })
+    let full = if name.ends_with('.') {
+        name.to_string()
+    } else if origin.labels().is_empty() {
+        format!("{name}.")
     } else {
-        // Relative name — append origin
-        let full = format!("{}.{}", name, origin.to_dotted());
-        DnsName::from_str(&full).map_err(|e| ParseError::Syntax {
-            line: 0,
-            message: format!("invalid name '{}': {}", full, e),
-        })
-    }
+        format!("{name}.{}", origin.to_dotted())
+    };
+    DnsName::from_str(&full).map_err(|e| format!("invalid name '{full}': {e}"))
 }
 
 fn is_rr_type(s: &str) -> bool {
@@ -495,7 +615,7 @@ fn is_rr_type(s: &str) -> bool {
 
 /// Whether a token can be a TTL: `300`, `1h30m`.
 fn is_ttl(s: &str) -> bool {
-    s.starts_with(|c: char| c.is_ascii_digit()) && parse_ttl(s).is_ok()
+    parse_ttl(s).is_ok()
 }
 
 /// Whether `origin` is in a reverse-mapping zone, where numeric owner names
@@ -547,6 +667,10 @@ fn parse_record_type(s: &str) -> Option<RecordType> {
 fn parse_ttl(s: &str) -> Result<u32, String> {
     const MAX_TTL: u32 = 604800; // 1 week
 
+    // Not a bare unit: "DS" is a record type and "HS" a class.
+    if !s.starts_with(|c: char| c.is_ascii_digit()) {
+        return Err(format!("'{s}' is not a number"));
+    }
     if let Ok(n) = s.parse::<u32>() {
         return Ok(n.min(MAX_TTL));
     }
@@ -767,12 +891,13 @@ ns1 A   192.0.2.1
         let lines = |origin: &str, records: &str| {
             let origin = DnsName::from_str(origin).unwrap();
             let content = format!("@ IN SOA ns1 admin 1 3600 900 604800 300\n{records}");
-            parse_records(&content, &origin).unwrap().1
+            let loader = Loader::load(&content, &origin, None).unwrap();
+            loader.lookalikes
         };
         let ptr = "10 IN PTR a.x.test.\n300 PTR b.x.test.\n";
         assert!(lines("2.0.192.in-addr.arpa", ptr).is_empty());
         assert!(lines("8.b.d.0.1.0.0.2.IP6.ARPA", ptr).is_empty());
-        assert_eq!(lines("example.com", ptr), [2, 3]);
+        assert_eq!(lines("example.com", ptr), ["2", "3"]);
         assert_eq!(
             lines(
                 "example.com",
@@ -785,18 +910,16 @@ ns1 A   192.0.2.1
                  \x20 IN A 192.0.2.1\n\
                  \x20 300 IN A 192.0.2.1\n"
             ),
-            [3, 4, 5]
+            ["3", "4", "5"]
         );
     }
 
     #[test]
     fn lookalike_summary_counts_all_and_lists_the_first() {
-        assert_eq!(line_list(&[7]), "7");
-        assert_eq!(line_list(&[1, 2, 3, 4, 5]), "1, 2, 3, 4, 5");
-        assert_eq!(
-            line_list(&[1, 2, 3, 4, 5, 6, 7]),
-            "1, 2, 3, 4, 5 and 2 more"
-        );
+        let list = |n: usize| line_list(&(1..=n).map(|i| i.to_string()).collect::<Vec<_>>());
+        assert_eq!(list(1), "1");
+        assert_eq!(list(5), "1, 2, 3, 4, 5");
+        assert_eq!(list(7), "1, 2, 3, 4, 5 and 2 more");
     }
 
     /// `$ORIGIN` doesn't change what a blank owner means, and CRLF files
@@ -816,6 +939,204 @@ ns1 A   192.0.2.1
         let ip = |i| Ipv4Addr::new(192, 0, 2, i);
         assert_eq!(a_at(&zone, "10.example.com"), [ip(1), ip(2)]);
         assert_eq!(a_at(&zone, "mx.sub.example.com"), [ip(3)]);
+    }
+
+    /// A temporary directory of zone files, removed on drop.
+    struct ZoneDir(std::path::PathBuf);
+
+    impl ZoneDir {
+        fn new(test: &str, files: &[(&str, &str)]) -> Self {
+            let dir = std::env::temp_dir().join(format!("rdns-{test}-{}", std::process::id()));
+            for (file, content) in files {
+                let path = dir.join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, content).unwrap();
+            }
+            Self(dir)
+        }
+
+        fn parse(&self) -> Result<Zone, ParseError> {
+            let origin = DnsName::from_str("example.com").unwrap();
+            parse_zone_file(&self.0.join("main.zone"), &origin)
+        }
+    }
+
+    impl Drop for ZoneDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const SOA: &str = "@ IN SOA ns1 admin 1 3600 900 604800 300\n";
+
+    /// As BIND does: the included file starts with the current owner name
+    /// and origin, both are restored after it, and a `$TTL` in it stays.
+    #[test]
+    fn include() {
+        let dir = ZoneDir::new(
+            "include",
+            &[
+                (
+                    "main.zone",
+                    &format!(
+                        "$TTL 300\n{SOA}www IN A 192.0.2.1\n\
+                         $INCLUDE sub/one.inc ; comment\n\
+                         \x20 IN A 192.0.2.2\n\
+                         after IN A 192.0.2.3\n\
+                         $include \"with space.inc\" other\n\
+                         last IN A 192.0.2.4\n"
+                    ),
+                ),
+                (
+                    "sub/one.inc",
+                    "  IN A 192.0.2.10\n$ORIGIN deep.example.com.\nx IN A 192.0.2.11\n\
+                     $TTL 777\n$INCLUDE two.inc\n",
+                ),
+                // Relative to the file that includes it.
+                ("sub/two.inc", "two IN A 192.0.2.12\n"),
+                ("with space.inc", "@ IN A 192.0.2.20\nh IN A 192.0.2.21\n"),
+            ],
+        );
+        let zone = dir.parse().unwrap();
+        let ip = |i| Ipv4Addr::new(192, 0, 2, i);
+        for (name, want) in [
+            ("www", vec![ip(1), ip(10), ip(2)]),
+            ("x.deep", vec![ip(11)]),
+            ("two.deep", vec![ip(12)]),
+            ("after", vec![ip(3)]),
+            ("other", vec![ip(20)]),
+            ("h.other", vec![ip(21)]),
+            ("last", vec![ip(4)]),
+        ] {
+            assert_eq!(a_at(&zone, &format!("{name}.example.com")), want, "{name}");
+        }
+        let after = DnsName::from_str("after.example.com").unwrap();
+        assert_eq!(zone.lookup(&after, RecordType::A).unwrap().ttl, 777);
+    }
+
+    #[test]
+    fn include_errors_name_the_file_and_line() {
+        let error = |test: &str, files: &[(&str, &str)], line: &str| {
+            let main = format!("{SOA}{line}\n");
+            let mut files = files.to_vec();
+            files.push(("main.zone", &main));
+            ZoneDir::new(test, &files).parse().unwrap_err().to_string()
+        };
+        let e = error("inc-missing", &[], "$INCLUDE nope.inc");
+        assert!(e.contains("line 2") && e.contains("nope.inc"), "{e}");
+        let e = error(
+            "inc-bad",
+            &[("bad.inc", "a IN A 192.0.2.1\nb IN A x\n")],
+            "$INCLUDE bad.inc",
+        );
+        assert!(
+            e.contains("line 2: ") && e.contains("bad.inc") && e.contains(": line 2: invalid"),
+            "{e}"
+        );
+        let e = error("inc-loop", &[], "$INCLUDE main.zone");
+        assert!(e.contains("nested too deeply"), "{e}");
+        for line in ["$INCLUDE", "$INCLUDE \"a", "$INCLUDE a b c"] {
+            let e = error("inc-syntax", &[], line);
+            assert!(e.starts_with("line 2: $INCLUDE"), "{line}: {e}");
+        }
+        // Not from a file: nothing to resolve the path against.
+        let origin = DnsName::from_str("example.com").unwrap();
+        assert!(parse_zone_str(&format!("{SOA}$INCLUDE x\n"), &origin).is_err());
+    }
+
+    #[test]
+    fn directives_ignore_case_and_unknown_ones_are_errors() {
+        let origin = DnsName::from_str("example.com").unwrap();
+        let zone = parse_zone_str(
+            &format!("$ttl 120\n{SOA}$Origin sub\nwww IN A 192.0.2.1\n"),
+            &origin,
+        )
+        .unwrap();
+        let www = DnsName::from_str("www.sub.example.com").unwrap();
+        assert_eq!(zone.lookup(&www, RecordType::A).unwrap().ttl, 120);
+
+        let err = parse_zone_str(&format!("{SOA}$GENERATE 1-9 h$ A 10.0.0.$\n"), &origin)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "line 2: unsupported directive: $GENERATE");
+    }
+
+    #[test]
+    fn invalid_names_report_their_line() {
+        let origin = DnsName::from_str("example.com").unwrap();
+        for line in ["a..b IN A 192.0.2.1", "$ORIGIN a..b", "www IN CNAME a..b"] {
+            let err = parse_zone_str(&format!("{SOA}{line}\n"), &origin)
+                .unwrap_err()
+                .to_string();
+            assert!(err.starts_with("line 2: "), "{err}");
+            assert!(!err.contains("line 0"), "{err}");
+        }
+    }
+
+    #[test]
+    fn relative_names_in_the_root_zone() {
+        let zone = parse_zone_str(&format!("{SOA}test IN A 192.0.2.1\n"), &DnsName::root());
+        assert_eq!(a_at(&zone.unwrap(), "test"), [Ipv4Addr::new(192, 0, 2, 1)]);
+    }
+
+    #[test]
+    fn ds_records() {
+        let origin = DnsName::from_str("example.com").unwrap();
+        let sub = DnsName::from_str("sub.example.com").unwrap();
+        let parse = |rdata: &str| {
+            parse_zone_str(
+                &format!("{SOA}sub IN NS ns.x.test.\nsub 60 IN DS {rdata}\nsub DS {rdata}\n"),
+                &origin,
+            )
+        };
+        let digest = "0A".repeat(32);
+        let zone = parse(&format!(
+            "12345 13 2 ( {}\n {} )",
+            &digest[..10],
+            &digest[10..]
+        ))
+        .unwrap();
+        let set = zone.lookup(&sub, RecordType::DS).unwrap();
+        assert_eq!(set.records.len(), 2);
+        let mut want = vec![0x30, 0x39, 13, 2];
+        want.extend([0x0A; 32]);
+        assert_eq!(
+            set.records[0].rdata,
+            RData::Raw {
+                type_code: 43,
+                data: want
+            }
+        );
+        for bad in [
+            "".to_string(),
+            "12345 13 2".to_string(),
+            "12345 13 2 0A0B".to_string(),
+            format!("99999 13 2 {digest}"),
+            format!("12345 13 2 {}ZZ", &digest[2..]),
+        ] {
+            assert!(parse(&bad).is_err(), "{bad}");
+        }
+    }
+
+    /// rDNS doesn't serve signed zones: these are left out, and reported.
+    #[test]
+    fn dnssec_records_are_skipped() {
+        let origin = DnsName::from_str("example.com").unwrap();
+        let content = format!(
+            "{SOA}@ IN DNSKEY 257 3 13 AAAA\n\
+             www IN A 192.0.2.1\n\
+             \x20 IN RRSIG A 13 3 300 20300101000000 20260101000000 1 @ AAAA\n\
+             \x20 IN NSEC @ A RRSIG NSEC\n\
+             \x20 IN A 192.0.2.2\n\
+             abc IN NSEC3 1 0 0 - abd A\n"
+        );
+        let loader = Loader::load(&content, &origin, None).unwrap();
+        assert_eq!(loader.skipped, ["2", "4", "5", "7"]);
+        let zone = parse_zone_str(&content, &origin).unwrap();
+        assert_eq!(a_at(&zone, "www.example.com").len(), 2);
+        assert_eq!(zone.record_count(), 3, "SOA and two A");
+        let abc = DnsName::from_str("abc.example.com").unwrap();
+        assert!(!zone.name_exists(&abc));
     }
 
     /// A continuation line without its indentation says so.

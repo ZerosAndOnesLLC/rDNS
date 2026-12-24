@@ -215,7 +215,7 @@ fn parse_anchor_text(text: &str) -> anyhow::Result<Vec<TrustAnchor>> {
     Ok(anchors)
 }
 
-fn parse_hex(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn parse_hex(text: &str) -> Option<Vec<u8>> {
     if text.is_empty() || !text.len().is_multiple_of(2) {
         return None;
     }
