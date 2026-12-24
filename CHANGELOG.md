@@ -25,11 +25,20 @@ All notable changes to rDNS are documented in this file. The format is based on
 ### Changed
 - **Check zone files for continuation lines without a leading space before
   upgrading.** A line that starts in the first column now always starts with
-  the owner name (RFC 1035 §5.1). `IN A 192.0.2.1` there used to belong to the
-  previous name; it now belongs to a host called `in`, with a warning in the
-  log. A line starting with a record type (`A 192.0.2.1`) is now an error that
-  says what to do. Indented lines work as before, and may now also start with a
-  TTL such as `1h`.
+  the owner name (RFC 1035 §5.1); it used to belong to the previous name if it
+  started with a TTL, class or record type. To continue the previous name,
+  start the line with a space. Without one:
+  - `IN A 192.0.2.1` and `300 IN A 192.0.2.1` are now records for hosts called
+    `in` and `300`. The log has one warning per zone with the line numbers,
+    except for numbers in reverse zones, where they are normal names.
+  - `A 192.0.2.1` is now an error that says what to do. As with any zone file
+    error, that zone is not loaded and the server runs without it, so check the
+    log after upgrading.
+- Zone files: on an indented line, a first word such as `10m` or `1h` is now a
+  TTL, not a host name. This matters only for files where every line is
+  indented.
+- Zone files: a TXT record without any text is now an error (`""` is still
+  accepted).
 - **Check zones that use wildcards before upgrading.** A wildcard no longer
   answers for names below a name that exists (RFC 4592 §3.3.1). With
   `*.example.com` and `www.example.com` in a zone, `x.www.example.com` was
