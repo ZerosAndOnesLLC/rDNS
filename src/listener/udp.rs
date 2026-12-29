@@ -195,7 +195,19 @@ fn process_datagram(
 
     // EDNS / buffer-size negotiation — parsed once and reused for the
     // fast path, the resolution task and truncation.
-    let client_edns = super::parse_edns_from_query(buf);
+    let client_edns = match super::parse_edns_from_query_strict(buf) {
+        super::QueryEdns::None => None,
+        super::QueryEdns::One(opt) => Some(opt),
+        super::QueryEdns::MultipleOpt => {
+            let mut response = super::build_formerr_with_opt(buf);
+            super::echo_cd(buf, &mut response);
+            if !ctx.rrl.check(&src, buf, &response) {
+                return None;
+            }
+            super::log_query(src, buf, &response, "udp");
+            return Some(response);
+        }
+    };
     let fq = super::parse_query_fast(buf);
 
     // Sync fast path: cache hit, auth, RPZ — no task spawn
