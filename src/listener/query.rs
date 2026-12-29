@@ -100,64 +100,123 @@ pub(crate) fn minimal_keep_authority(is_negative: bool) -> bool {
 /// header rcode; high 8 bits (1) go in the OPT TTL's extended-rcode byte.
 const BADVERS_EXTENDED_RCODE_HI: u8 = 1;
 
-/// Extract the client's OPT pseudo-record from a raw DNS query, if any.
+/// Result of inspecting a query's additional section for EDNS0 OPT records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum QueryEdns {
+    /// No valid OPT record found (or packet is truncated/malformed).
+    None,
+    /// Exactly one OPT record found.
+    One(EdnsOpt),
+    /// More than one OPT record found — RFC 6891 §6.1.1 requires FORMERR.
+    MultipleOpt,
+}
+
+/// Extract the client's OPT pseudo-record from a raw DNS query, detecting
+/// duplicate OPT records per RFC 6891 §6.1.1.
 ///
-/// Walks the question and RR sections just enough to locate records in
-/// additional and picks out the first OPT. Queries in the wild nearly
-/// always have qd=1, an=ns=0, and ar∈{0,1} so the walk is short. Malformed
-/// packets yield `None` and the caller treats the query as non-EDNS — the
-/// listener's normal FORMERR / SERVFAIL paths take over if the packet is
-/// actually broken.
-pub(crate) fn parse_edns_from_query(buf: &[u8]) -> Option<EdnsOpt> {
+/// Walks the question and RR sections just enough to inspect every record in
+/// additional. Queries in the wild nearly always have qd=1, an=ns=0, and
+/// ar∈{0,1} so the walk is short. Malformed/truncated packets yield
+/// `QueryEdns::None` and the listener's normal FORMERR / SERVFAIL paths take
+/// over if the packet is actually broken.
+pub(crate) fn parse_edns_from_query_strict(buf: &[u8]) -> QueryEdns {
     if buf.len() < HEADER_SIZE {
-        return None;
+        return QueryEdns::None;
     }
     let qd = u16::from_be_bytes([buf[4], buf[5]]);
     let an = u16::from_be_bytes([buf[6], buf[7]]);
     let ns = u16::from_be_bytes([buf[8], buf[9]]);
     let ar = u16::from_be_bytes([buf[10], buf[11]]);
     if ar == 0 {
-        return None;
+        return QueryEdns::None;
     }
 
     // Names are skipped, not decoded: no allocation on the per-packet path.
     let mut offset = HEADER_SIZE;
     for _ in 0..qd {
-        offset = skip_name_wire(buf, offset)?.checked_add(4)?; // qtype + qclass
+        let Some(next) = skip_name_wire(buf, offset).and_then(|o| o.checked_add(4)) else {
+            return QueryEdns::None;
+        };
+        offset = next;
     }
     for _ in 0..(an as u32 + ns as u32) {
-        offset = skip_name_wire(buf, offset)?;
-        if offset.checked_add(10)? > buf.len() {
-            return None;
+        let Some(name_end) = skip_name_wire(buf, offset) else {
+            return QueryEdns::None;
+        };
+        let Some(hdr_end) = name_end.checked_add(10) else {
+            return QueryEdns::None;
+        };
+        if hdr_end > buf.len() {
+            return QueryEdns::None;
         }
-        let rdlen = u16::from_be_bytes([buf[offset + 8], buf[offset + 9]]) as usize;
-        offset = offset.checked_add(10)?.checked_add(rdlen)?;
+        let rdlen = u16::from_be_bytes([buf[name_end + 8], buf[name_end + 9]]) as usize;
+        let Some(next) = hdr_end.checked_add(rdlen) else {
+            return QueryEdns::None;
+        };
+        offset = next;
     }
+
+    let mut found: Option<EdnsOpt> = None;
+    let mut opt_count: usize = 0;
     for _ in 0..ar {
-        offset = skip_name_wire(buf, offset)?;
-        if offset.checked_add(10)? > buf.len() {
-            return None;
+        let Some(name_end) = skip_name_wire(buf, offset) else {
+            return QueryEdns::None;
+        };
+        let Some(rdata_start) = name_end.checked_add(10) else {
+            return QueryEdns::None;
+        };
+        if rdata_start > buf.len() {
+            return QueryEdns::None;
         }
-        let rtype = u16::from_be_bytes([buf[offset], buf[offset + 1]]);
-        let class = u16::from_be_bytes([buf[offset + 2], buf[offset + 3]]);
+        let rtype = u16::from_be_bytes([buf[name_end], buf[name_end + 1]]);
+        let class = u16::from_be_bytes([buf[name_end + 2], buf[name_end + 3]]);
         let ttl = u32::from_be_bytes([
-            buf[offset + 4],
-            buf[offset + 5],
-            buf[offset + 6],
-            buf[offset + 7],
+            buf[name_end + 4],
+            buf[name_end + 5],
+            buf[name_end + 6],
+            buf[name_end + 7],
         ]);
-        let rdlen = u16::from_be_bytes([buf[offset + 8], buf[offset + 9]]) as usize;
-        let rdata_start = offset + 10;
-        let rdata_end = rdata_start.checked_add(rdlen)?;
+        let rdlen = u16::from_be_bytes([buf[name_end + 8], buf[name_end + 9]]) as usize;
+        let Some(rdata_end) = rdata_start.checked_add(rdlen) else {
+            return QueryEdns::None;
+        };
         if rdata_end > buf.len() {
-            return None;
+            return QueryEdns::None;
         }
         if rtype == u16::from(RecordType::OPT) {
-            return EdnsOpt::from_rr_fields(class, ttl, &buf[rdata_start..rdata_end]).ok();
+            opt_count += 1;
+            if opt_count > 1 {
+                return QueryEdns::MultipleOpt;
+            }
+            found = EdnsOpt::from_rr_fields(class, ttl, &buf[rdata_start..rdata_end]).ok();
         }
         offset = rdata_end;
     }
-    None
+    match found {
+        Some(opt) => QueryEdns::One(opt),
+        None => QueryEdns::None,
+    }
+}
+
+/// Extract the client's OPT pseudo-record from a raw DNS query, if there is
+/// a single valid OPT record.
+pub(crate) fn parse_edns_from_query(buf: &[u8]) -> Option<EdnsOpt> {
+    match parse_edns_from_query_strict(buf) {
+        QueryEdns::One(opt) => Some(opt),
+        QueryEdns::None | QueryEdns::MultipleOpt => None,
+    }
+}
+
+/// Build a FORMERR response carrying one server OPT record (RFC 6891 §6.1.1, §7).
+pub(crate) fn build_formerr_with_opt(buf: &[u8]) -> Vec<u8> {
+    let id = if buf.len() >= 2 {
+        u16::from_be_bytes([buf[0], buf[1]])
+    } else {
+        0
+    };
+    let mut msg = Message::formerr(id);
+    msg.edns = Some(server_edns_opt(false));
+    msg.encode()
 }
 
 /// Effective UDP response size for this query: honor the client's EDNS
@@ -430,7 +489,11 @@ async fn handle_query_inner(
     rpz: &RpzEngine,
     recursion_allowed: bool,
 ) -> Vec<u8> {
-    let client_edns = parse_edns_from_query(buf);
+    let client_edns = match parse_edns_from_query_strict(buf) {
+        QueryEdns::None => None,
+        QueryEdns::One(opt) => Some(opt),
+        QueryEdns::MultipleOpt => return build_formerr_with_opt(buf),
+    };
 
     // BADVERS short-circuit (RFC 6891 §6.1.3): an EDNS version we don't
     // implement is answered only with an OPT that advertises our highest
@@ -922,6 +985,28 @@ mod edns_listener_tests {
         let wire = build_query_with_opt(0xAB, "example.com", &expected);
         let got = parse_edns_from_query(&wire).expect("must find OPT");
         assert_eq!(got, expected);
+    }
+
+    #[tokio::test]
+    async fn multiple_opt_records_return_formerr_with_single_opt() {
+        // RFC 6891 §6.1.1: more than one OPT in a request must be rejected with FORMERR.
+        let opt = EdnsOpt::default();
+        let mut wire = build_query_with_opt(0x4242, "example.com", &opt);
+        // Append a second OPT pseudo-RR and bump ARCOUNT from 1 to 2.
+        append_opt_and_bump_ar(&mut wire, &opt);
+
+        let cache = CacheStore::new(1000, 60, 86400, 60);
+        let rpz = RpzEngine::new();
+        let resp = handle_query(&wire, &cache, &None, &None, &rpz, true).await;
+        let decoded = Message::decode(&resp).expect("valid DNS response");
+
+        assert_eq!(decoded.header.id, 0x4242);
+        assert_eq!(decoded.header.rcode, Rcode::FormErr);
+        assert!(
+            decoded.edns.is_some(),
+            "FORMERR reply should include one server OPT"
+        );
+        assert_eq!(decoded.header.ar_count, 1);
     }
 
     #[test]
